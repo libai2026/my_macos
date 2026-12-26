@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: OPD2409
+on:
+  push:
+    branches: [main]
+    paths: [upstream, .gitmodules, 'tests/**', '.github/workflows/opd2409.yml', PREBUILT.sha256]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: opd2409-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Test the 256 GB layout without writing a disk
+        run: python3 tests/test_opd2409.py -v
+      - name: Compile and test the memory map against synthetic 12 GB input
+        run: python3 upstream/tests/boot/test_dynamic_memory.py -v
+  installer:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      ERHAI_BUILD_JOBS: '4'
+      ERHAI_PULL_IMAGE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Verify pinned upstream release metadata
+        run: |
+          version=$(cat upstream/VERSION)
+          git -C upstream rev-parse HEAD
+          curl --fail --location --retry 3 --output PREBUILT-SHA256SUMS \
+            "https://github.com/yzddmr6/onepluspad-2pro-macos/releases/download/v$version/PREBUILT-SHA256SUMS"
+          sha256sum --check PREBUILT.sha256
+          df -h "$RUNNER_TEMP"
+      - name: Build the ARM64 installer on the hosted runner
+        run: |
+          mkdir -p "$RUNNER_TEMP/inputs"
+          upstream/tools/installer-build --inputs "$RUNNER_TEMP/inputs" \
+            --output "$RUNNER_TEMP/installer" --prebuilt-sums "$PWD/PREBUILT-SHA256SUMS"
+      - name: Report the build without publishing firmware or disk images
+        run: |
+          cd "$RUNNER_TEMP/installer"
+          test -s installer.img
+          test -s build.json
+          {
+            echo '### OPD2409 · ARM64 installer build'
+            echo 'Generated on the runner only. Hardware validation is pending.'
+            echo '~~~'
+            sha256sum installer.img
+            cat build.json
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
