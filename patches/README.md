@@ -1,6 +1,16 @@
 # 本地源码补丁
 
-本目录保存可公开的源码差异。当前的 `0001-installer-model.patch` 只修正安装界面的页眉和型号显示，沿用上游文件的 BSD-2-Clause-Patent 许可。只在此目录顶层放置按顺序编号的 `*.patch`，例如 `0002-installer-ui.patch`。不收录固件、镜像、设备信息或密钥。
+本目录按编号保存源码补丁，沿用所改文件的 [BSD-2-Clause-Patent 许可](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。
+
+| 编号 | 来源 | 验证范围 |
+| --- | --- | --- |
+| 0001 | 本仓库的安装界面修正 | 页眉和后端报告的型号显示 |
+| 0002 | cyq1017 · [PR #667](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/667) · [73d6cfa9](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/73d6cfa9cbcdaf5fdc07a5ee06fda7dbda638ea1) | 模拟电脑安装后缺少 `EFI/erhai-installer` 时，更新会在下载前创建目录。 |
+| 0003 | cyq1017 · [PR #696 的维护者说明](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/696#issuecomment-8077515243) · [c945fe22](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c945fe2230f71a9f1f06116d58a2af33787152af) | 模拟首次写入 `boot_a` 抛出 `OSError` 时尝试恢复备份。系统已替换时不恢复旧 ESP 文件。持续写入故障仍可能使恢复失败。 |
+
+0002 和 0003 是上游 `dev` 的原始提交补丁，包含回归测试。升级子模块时逐项确认新版本已包含等效修复和测试，再移除对应补丁并复跑检查。PR #696 显示已关闭，维护者另行收录了作者的提交。
+
+目录测试使用模拟下载。[构建脚本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/tools/installer-build#L609-L612)默认指向上游发布的安装镜像。[镜像校验](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/boot/installer/erhai-self-image#L49-L65)要求内核、初始内存盘和设备树与运行环境匹配。定制补丁会改变初始内存盘，端到端验证需要匹配的安装镜像。以上测试无法判断 [OPD2409 升级后卡开机的报告 #726](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/726) 的原因。
 
 ## 修改现有源码
 
@@ -17,8 +27,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0002-installer-ui.patch
-git add patches/0002-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0004-installer-ui.patch
+git add patches/0004-installer-ui.patch
 git diff --cached --stat
 ```
 

@@ -24,13 +24,15 @@ This independent community project has no affiliation with or endorsement from A
 
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
-| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、同版本更新、空间不足及中断恢复 | 测试记录 |
+| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、同版本更新、缺少安装目录、空间不足、中断恢复及启动分区写入失败 | 测试记录 |
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，4 张模拟截图保留 7 天 |
 | `installer` | 在主分支同时执行预览和 ARM64 安装环境编译 | 摘要记录大小和 SHA-256，不上传镜像 |
 
 主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 
 更新事务测试使用上游的 OPD2413 模拟分区。OPD2409 的容量测试和界面预览独立运行。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
+
+**定制安装器的在线更新尚未验证。** 安装器需要补齐本地环境时，默认从上游下载 `installer.img`。如果下载镜像与运行中的定制环境不匹配，安装器会拒绝使用。详见[补丁来源与验证范围](patches/README.md)。
 
 ## 已安装 macOS 后核对版本
 
