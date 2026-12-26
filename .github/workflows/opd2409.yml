@@ -52,6 +52,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools
           python3 upstream/tests/installer/test_tablet.py -v \
+            Protocol.test_usb_session_blocks_touch_update \
+            Protocol.test_an_error_shows_the_step_and_retry_carries_on \
+            Protocol.test_the_interface_samples_have_this_format \
+            Protocol.test_a_fault_outside_the_transaction_shows_the_error_screen \
             TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
             TabletFlows.test_update_from_computer_without_esp_installer_dir_creates_it \
             TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
