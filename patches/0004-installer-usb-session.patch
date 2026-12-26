@@ -1,0 +1,212 @@
+From 20f6b9d24e6483461b26037d2b58f08196ca6b53 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:30:00 +0800
+Subject: [PATCH] installer: show a read-only notice for a USB host session
+
+A host command marks the whole boot. Report that fact before any local
+progress, leave the previous ESP log alone and ignore queued touch
+actions on the notice. Exercise the marked and unmarked paths offline.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ boot/installer/ui/samples.jsonl |  1 +
+ boot/installer/ui/test-protocol |  1 +
+ boot/installer/ui/ui.c          | 22 +++++++++++++++-
+ tests/installer/test_tablet.py  | 46 ++++++++++++++++++++++++++-------
+ tools/installer/setup_server.py | 14 ++++++----
+ 5 files changed, 68 insertions(+), 16 deletions(-)
+
+diff --git a/boot/installer/ui/samples.jsonl b/boot/installer/ui/samples.jsonl
+index 9b6945b7..8bed1caf 100644
+--- a/boot/installer/ui/samples.jsonl
++++ b/boot/installer/ui/samples.jsonl
+@@ -20,3 +20,4 @@
+ {"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"unmarked":false}
+ {"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/erhai-installer/install.log"}
+ {"screen":"error","step":"partition","detail":"sgdisk: the partition table could not be read","log":null}
++{"screen":"host"}
+diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
+index fede8e08..00d85c55 100755
+--- a/boot/installer/ui/test-protocol
++++ b/boot/installer/ui/test-protocol
+@@ -67,6 +67,7 @@ def main():
+         {'screen': 'done', 'reboot_in': 2}, {'wait': 2500},
+         *(step for m, versions in zip(changes, ['27.3 (26C62) → 27.3.1 (26C91)', '27.3.1 (26C91)'])
+           for step in (m, {'tap': f'macOS {versions}，需要两段各 24 GiB 的空闲空间'})),
++        first['host'], {'tap': '请在电脑上查看进度'},
+         *restore, errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
+         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
+         {'screen': 7}, 'not json', '[1,2]',
+diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
+index 936b1d9d..29abe28d 100644
+--- a/boot/installer/ui/ui.c
++++ b/boot/installer/ui/ui.c
+@@ -39,7 +39,7 @@ enum {
+     S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_ERASE, S_KEEP,
+     S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
+     S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_REBOOT, S_REBOOT_ANDROID, S_REBOOT_IN, S_UNMARKED, S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY,
+-    S_POWEROFF, S_COUNT
++    S_POWEROFF, S_HOST_TITLE, S_HOST_NOTE, S_HOST_WAIT, S_COUNT
+ };
+ 
+ static const char *const STR[S_COUNT][2] = {
+@@ -128,6 +128,11 @@ static const char *const STR[S_COUNT][2] = {
+                      "Please open an issue at " REPO_URL "/issues with the reason above." },
+     [S_RETRY] = { "重试", "Try again" },
+     [S_POWEROFF] = { "关机", "Power off" },
++    [S_HOST_TITLE] = { "请在电脑上查看进度", "Check progress on the computer" },
++    [S_HOST_NOTE] = { "电脑已在本次启动期间通过 USB 操作过这台平板。触屏安装已停用。",
++                      "A computer has used USB to control this tablet since startup. Touch installation is disabled." },
++    [S_HOST_WAIT] = { "请先在电脑上确认操作已结束，再断开 USB 或关机。",
++                      "Confirm the operation has finished on the computer before disconnecting USB or powering off." },
+ };
+ 
+ struct name { const char *id, *zh, *en; };
+@@ -1126,6 +1131,19 @@ static void build_done(const cJSON *m)
+     button(col, 720, 150, T(restored ? S_REBOOT_ANDROID : S_REBOOT), 1, on_reboot, NULL);
+ }
+ 
++/* ---- computer session ---- */
++
++static void build_host(void)
++{
++    lv_obj_t *col = stack(root, LV_FLEX_FLOW_COLUMN, 40);
++    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_center(col);
++    text(col, T(S_HOST_TITLE), F96, C_FG, 0);
++    lv_obj_t *note = text(col, T(S_HOST_NOTE), F52, C_MUTED, 2400);
++    lv_obj_set_style_text_align(note, LV_TEXT_ALIGN_CENTER, 0);
++    text(col, T(S_HOST_WAIT), F44, C_AMBER, 0);
++}
++
+ /* ---- error ---- */
+ 
+ static void build_error(const cJSON *m)
+@@ -1187,6 +1205,8 @@ static void draw(const cJSON *m, int entering)
+         build_progress(m);
+     else if (!strcmp(s, "done"))
+         build_done(m);
++    else if (!strcmp(s, "host"))
++        build_host();
+     else if (!strcmp(s, "error"))
+         build_error(m);
+ }
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 02112fa6..cd0460ea 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1218,6 +1218,7 @@ class Protocol(unittest.TestCase):
+                     'change': (dict, type(None))},
+         'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list},
+         'done': {'mode': str, 'reboot_in': int, 'reserved': list, 'unmarked': bool},
++        'host': {},
+         'error': {'step': str, 'detail': str, 'log': (str, type(None))},
+     }
+     DEVICE = {'model': str, 'ram_gb': int, 'disk_gb': int, 'battery': (int, type(None)), 'charging': bool,
+@@ -1389,6 +1390,24 @@ class Protocol(unittest.TestCase):
+         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
+         self.assertIn('erhai-net', error['detail'])
+ 
++    def test_usb_session_blocks_touch_update(self):
++        sent, power = [], []
++        make = mock.Mock()
++        server = setup.Server(sent.append, installer=make, reboot=power.append, mark=lambda: None)
++        server.mode = 'update'
++        server.probe = mock.Mock()
++        server.probe.path.return_value.exists.return_value = True
++        server.send(dict(screen='confirm'))
++        server.handle(dict(action='confirm'))
++        server.worker.join()
++        server.probe.path.assert_called_once_with(setup.HOST)
++        self.assertEqual([self.check(line) for line in sent[1:]], [dict(screen='host')])
++        for action in ('poweroff', 'reboot', 'back', 'retry', 'confirm'):
++            server.handle(dict(action=action))
++        self.assertEqual(len(sent), 2)
++        self.assertEqual(power, [])
++        make.assert_not_called()
++
+     def test_an_error_shows_the_step_and_retry_carries_on(self):
+         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
+         TabletFlows.setUpClass()
+@@ -1438,24 +1457,31 @@ class Protocol(unittest.TestCase):
+         driven = shell.path(setup.HOST)
+         driven.touch()
+         before = list(t.events)
++        log = flows.esp_files(t)[tablet.LOG]
++        start = len(sent)
+         server.handle(dict(action='confirm'))
+         server.worker.join()
+-        self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('error', before))
+-        self.assertIn('over USB', json.loads(sent[-1])['detail'])
+-        server.handle(dict(action='back'))
++        self.assertEqual([self.check(line) for line in sent[start:]], [dict(screen='host')])
++        self.assertEqual(t.events, before)
++        self.assertEqual(flows.esp_files(t)[tablet.LOG], log)
++        self.assertTrue(driven.exists())
++        # In a separate session without the host mark the original error is still recoverable.
+         driven.unlink()
+-        server.handle(dict(action='confirm'))
+-        server.worker.join()
+-        self.assertEqual(json.loads(sent[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))
++        again.online = lambda: True
++        again.handle(dict(action='layout', id='macos', region='en_GB'))
++        again.handle(dict(action='default_account'))
++        again.handle(dict(action='confirm'))
++        again.worker.join()
++        self.assertEqual(json.loads(shown[-1]), dict(screen='done', mode='install', reboot_in=setup.REBOOT_SECONDS, reserved=[], unmarked=False))
+         # The retry carried on from the ESP: the GPT and the ESP format were not done twice.
+         self.assertEqual([e for e in t.events if e[0] in ('table', 'format')], [('table', 'gpt'), ('format', 'macos_esp',
+                                                                                     str(t.table.part('macos_esp').first))])
+         # A slot that could not be marked is a note on the last screen, which then waits for the user.
+         t.mark_report = 'WARNING boot_a is not marked'
+-        server.mode = 'update'
+-        server.run()
+-        self.assertEqual(json.loads(sent[-1]), dict(screen='done', mode='update', reboot_in=0, reserved=[], unmarked=True))
+-        for line in sent:
++        again.mode = 'update'
++        again.run()
++        self.assertEqual(json.loads(shown[-1]), dict(screen='done', mode='update', reboot_in=0, reserved=[], unmarked=True))
++        for line in sent + shown:
+             self.check(line)
+ 
+     def test_resume_after_assemble_completed_when_esp_files_fail(self):
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 71c130f8..3062cfa0 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -19,7 +19,7 @@ import traceback
+ import urllib.request
+ 
+ import tablet
+-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, MACOS_NAME, need, plan
++from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, MACOS_NAME, plan
+ import seed_settings  # in image/, which main puts on the path
+ 
+ RELEASE = Path('/opt/erhai/release.json')
+@@ -416,11 +416,12 @@ class Server(tablet.Events):
+     # The transaction.
+ 
+     def run(self):
+-        self.progress = self.new_progress()
+-        self.show_progress()
+         try:
+-            need(not self.probe.path(HOST).exists(), 'A computer is working on this tablet over USB (tools/install). '
+-                 'Finish there, or restart the tablet to install here')
++            if self.probe.path(HOST).exists():
++                self.send(dict(screen='host'))
++                return
++            self.progress = self.new_progress()
++            self.show_progress()
+             with contextlib.redirect_stdout(self.log):
+                 options = dict(self.options, events=self)
+                 options['layout'] = self.layout
+@@ -468,6 +469,9 @@ class Server(tablet.Events):
+         if self.worker and self.worker.is_alive() and kind not in ('lang',):
+             return
+         screen = (self.current() or {}).get('screen')
++        # The host mark lasts until the next boot. Ignore queued touch actions on its notice.
++        if screen == 'host':
++            return
+         if kind == 'lang':
+             # The interface switches by itself; the language goes into the log only.
+             self.lang = action.get('value', self.lang)

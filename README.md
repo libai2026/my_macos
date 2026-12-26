@@ -6,7 +6,7 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，保留完整来源和许可。
 
-当前[下游源码标签 `v0.16.0-opd2409.1`](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1) 基于[上游预览版 `v0.16.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，包含[本仓库的补丁](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1/patches)。`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
+查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.16.0-opd2409.1` 为例，`v0.16.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
 ## Apple 权利声明与关停承诺
 
@@ -27,7 +27,7 @@ This independent community project has no affiliation with or endorsement from A
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
 | `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、同版本更新、缺少安装目录、空间不足、中断恢复及启动分区写入失败 | 测试记录 |
-| `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，4 张模拟截图保留 7 天 |
+| `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，6 张模拟截图保留 7 天 |
 | `installer` | 在主分支同时执行预览和 ARM64 安装环境编译 | 摘要记录大小和 SHA-256，不上传镜像 |
 
 主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
