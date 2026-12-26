@@ -1,0 +1,165 @@
+From ef2e92adce3a572010c115ca178e50936db374ab Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 16:10:03 +0800
+Subject: [PATCH] image: include the backup GPT on a full disk and invalidate
+ old caches
+
+Use the whole disk as the write limit unless assembly is staged. Keep
+the initial offline check for staged writes as well as the later full
+readback assertion. Test cache invalidation when the writer changes.
+
+Upstream b541988e616aa3b8a72cb663dcdf00082fddd042 by yzddmr6
+Upstream 3495f9054bf332f330ba3d6d3e53203a0f0c967d by cyq1017
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: GPT 6.3 <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ image/system_disk.py                |  2 +-
+ tests/build/test_build_cache.py     |  3 ++
+ tests/image/test_system_swap.py     |  4 +++
+ tests/image/test_tablet_assembly.py | 53 +++++++++++++++++++++++++++++
+ tools/build-support/volumes.py      |  3 +-
+ 5 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/image/system_disk.py b/image/system_disk.py
+index 5bf4772e..95643bad 100644
+--- a/image/system_disk.py
++++ b/image/system_disk.py
+@@ -143,11 +143,11 @@ def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=Non
+     isc, main = geometry(logical)
+     tools = volume_tools(mkapfs)
+     if not Path(disk).exists():
+         with open(disk, 'xb') as handle:
+             handle.truncate(logical)
+-    end = main[0] + (container or main[1])
++    end = main[0] + container if container else logical
+     with open(disk, 'r+b') as handle:
+         for offset, data in gpt(logical):
+             if offset < end:
+                 handle.seek(offset)
+                 handle.write(data)
+diff --git a/tests/build/test_build_cache.py b/tests/build/test_build_cache.py
+index 95128287..743a1654 100755
+--- a/tests/build/test_build_cache.py
++++ b/tests/build/test_build_cache.py
+@@ -578,10 +578,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
+             bv = repo / 'image/build_volumes.py'
+             bv.write_text(bv.read_text().replace('return max(64, (content * 4 // 3 >> 20) + 32)',
+                                                  'return max(64, (content * 4 // 3 >> 20) + 33)'))
+             id1 = root_inputs.identity(False)
+             key1 = vol_mod['disk_cache_key'](id1, 'd' * 64, 102400, tools)
++            writer = repo / 'image/system_disk.py'
++            writer.write_text(writer.read_text() + '\n')
++            self.assertNotEqual(key1, vol_mod['disk_cache_key'](id1, 'd' * 64, 102400, tools))
+         # root_identity stays untouched (upgrade compatibility), while the disk's cache key changes.
+         self.assertEqual(id0, id1)
+         self.assertNotEqual(key0, key1)
+         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
+ 
+diff --git a/tests/image/test_system_swap.py b/tests/image/test_system_swap.py
+index 68399710..ba635cc3 100644
+--- a/tests/image/test_system_swap.py
++++ b/tests/image/test_system_swap.py
+@@ -155,10 +155,14 @@ class Replace(unittest.TestCase):
+         (_, _, block, apsb), = tools.Container(container).volumes()
+         struct.pack_into('<H', apsb, tools.APSB_ROLE, tools.ROLES['S'])
+         container.put(block, apsb)
+         container.map.flush()
+         layout = system_disk.assemble(image, cls.root / name, size, UUIDS, cls.mkapfs)
++        with open(cls.root / name, 'rb') as disk:
++            for offset, data in system_disk.gpt(size):
++                disk.seek(offset)
++                assert disk.read(len(data)) == data, f'the partition table at {offset}'
+         main = system_disk.geometry(size)[1]
+         # longer than one read of the copy (system_disk.RUN) in the System volume
+         contents = {slot: b''.join(f'{system} {slot} {i}'.encode().ljust(PAGE, b'.') for i in range(blocks))
+                     for slot, blocks in enumerate((system_disk.RUN + 3, 5, 7, 2))}
+         disk = tools.Image(cls.root / name, *main)
+diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
+index 677ff6c6..a5600037 100644
+--- a/tests/image/test_tablet_assembly.py
++++ b/tests/image/test_tablet_assembly.py
+@@ -63,10 +63,63 @@ class PartitionTableEnd(unittest.TestCase):
+                 self.assertEqual(bytes(disk[at:at + len(data)]), data)
+                 disk[at:at + len(data)] = bytes(len(data))
+         self.assertEqual(bytes(disk), bytes(len(disk)))   # nothing else in those pages
+         self.assertEqual(max(pages), logical // PAGE - 1)
+ 
++    def test_assemble_writes_backup_gpt_unless_staged(self):
++        logical = 64 << 30
++        _, main = system_disk.geometry(logical)
++        expected = {offset: data for offset, data in system_disk.gpt(logical)}
++
++        def capture(container):
++            writes = {}
++
++            class FakeHandle:
++                def __init__(self, *a, **kw):
++                    self.pos = 0
++
++                def __enter__(self):
++                    return self
++
++                def __exit__(self, *a):
++                    return False
++
++                def seek(self, offset):
++                    self.pos = offset
++
++                def write(self, data):
++                    writes[self.pos] = bytes(data)
++
++                def truncate(self, size):
++                    pass
++
++                def close(self):
++                    pass
++
++            fake_tools = types.SimpleNamespace(
++                ROLES={'D': 1, 'B': 2, 'V': 3},
++                Image=lambda *a, **kw: types.SimpleNamespace(
++                    map=types.SimpleNamespace(flush=lambda: None),
++                    handle=FakeHandle(),
++                ),
++                add_volumes=lambda *a, **kw: None,
++            )
++            with tempfile.TemporaryDirectory() as folder:
++                disk = Path(folder) / 'disk.img'
++                with mock.patch.object(system_disk, 'volume_tools', return_value=fake_tools), \
++                        mock.patch.object(system_disk, 'isc_container'), \
++                        mock.patch.object(system_disk, 'copy_into'), \
++                        mock.patch.object(system_disk, 'volumes', return_value={}), \
++                        mock.patch('builtins.open', side_effect=lambda *a, **kw: FakeHandle()):
++                    system_disk.assemble(None, disk, logical, {'Data': 'd', 'Preboot': 'p', 'VM': 'v'},
++                                         'mkapfs', container=container)
++            return writes
++
++        self.assertEqual(capture(None), expected)
++        staged = capture(main[1])
++        self.assertEqual(staged, {offset: data for offset, data in expected.items() if offset < main[0] + main[1]})
++
+ 
+ class VolumeJob(unittest.TestCase):
+     def test_own_volume_mounts_after_the_written_one(self):
+         with mock.patch.object(apfs_vm, 'job', return_value='') as job:
+             apfs_vm.volume_job(None, 'Data', ('disk', 4096, 8192), 1, 'true', 'log',
+diff --git a/tools/build-support/volumes.py b/tools/build-support/volumes.py
+index 7d6a9fbd..912515e4 100644
+--- a/tools/build-support/volumes.py
++++ b/tools/build-support/volumes.py
+@@ -39,11 +39,12 @@ def disk_cache_key(root_identity, data_digest, size_mib, tools):
+     """The system disk: its system part (root_inputs), what fills its Data volume, its size and the tools that write it."""
+     board = runpy.run_path(str(REPO / 'tools/board.py'))['CONFIG']
+     meta = {'root_identity': root_identity, 'data_digest': data_digest, 'size_mib': size_mib,
+             'keyboard_types': board['desktop']['keyboard_types'], 'tools': _image_tools_digest(tools)}
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+-    for name in ('image/build_volumes.py', 'image/data-template.sh', 'image/seed_settings.py', 'tools/build-support/volumes.py'):
++    for name in ('image/build_volumes.py', 'image/system_disk.py', 'image/data-template.sh', 'image/seed_settings.py',
++                 'tools/build-support/volumes.py'):
+         state.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
+     return state.hexdigest()
+ 
+ 
+ def project_cache_key(project_digest, tools):

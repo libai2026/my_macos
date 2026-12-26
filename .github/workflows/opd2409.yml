@@ -50,6 +50,12 @@ jobs:
         run: |
           python3 tests/build/test_build_cache.py -v SystemDiskOptionsTest
           python3 tests/build/test_preflight.py -v
+      - name: Check backup GPT, cache invalidation and tablet workspace
+        working-directory: upstream
+        run: |
+          python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse
+          python3 tests/build/test_build_cache.py -v \
+            ScopedKeysAndInputVerificationTest.test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity
       - name: Test power source events with ASan and UBSan
         working-directory: upstream
         run: |
@@ -75,6 +81,7 @@ jobs:
             TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
             TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
           python3 upstream/tests/installer/test_install.py -v \
+            Acceptance.test_installer_pack_native_stages_esp_for_macos_and_linux_layouts \
             Acceptance.test_update_boot_rolls_back_on_oserror
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'

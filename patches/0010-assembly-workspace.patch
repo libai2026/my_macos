@@ -1,0 +1,113 @@
+From 9c16838b05d60ef91aa390e31753567fb7d823be Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:01:20 +0800
+Subject: [PATCH] installer: leave room for downloads on the smallest macOS
+ partition
+
+Cap the workspace after subtracting the bitmap, header and scratch space.
+Check the board minimum before allowing any device writes. Adapt the test
+to the tagged layout config, which predates the touchscreen size picker.
+Keep the separate UI and its documentation out of this backport.
+
+Upstream 8cbc202725c5405303e51d6f6a4baa6a322665d9 by yzddmr6
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/image/test_tablet_assembly.py | 21 +++++++++++++++++++++
+ tools/build-support/tablet.py       | 22 ++++++++++++++--------
+ 2 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
+index a5600037..de1cdf97 100644
+--- a/tests/image/test_tablet_assembly.py
++++ b/tests/image/test_tablet_assembly.py
+@@ -47,6 +47,27 @@ class StoreCommit(unittest.TestCase):
+             self.assertEqual(read([0])[0], system_disk.store_header(pages, present))
+ 
+ 
++class Workspace(unittest.TestCase):
++    def test_the_least_partition_holds_the_disk_and_the_downloads(self):
++        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['CFG']['macos_gib']
++        for gib in (least, 221):
++            size = gib << 30
++            first, workspace = TABLET['workspace_of'](size, system_disk.store_pages(size))
++            self.assertGreaterEqual(size - (first + workspace) * PAGE, TABLET['SCRATCH'])
++            self.assertGreater(workspace * PAGE, 32 << 30)   # macOS with the default account ends at 22.2 GiB
++        self.assertEqual(workspace * PAGE, TABLET['WORKSPACE'])
++
++    def test_undersized_partition_is_rejected_before_opening_for_write(self):
++        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['CFG']['macos_gib']
++        with tempfile.TemporaryDirectory() as out, \
++                mock.patch.object(system_disk, 'size_of', return_value=(least << 30) - PAGE), \
++                mock.patch('subprocess.run') as command, mock.patch('os.open') as opened:
++            with self.assertRaisesRegex(ValueError, 'at least'):
++                TABLET['assemble']('fake-device', 'macos', None, out, out=out)
++            command.assert_not_called()
++            opened.assert_not_called()
++
++
+ class PartitionTableEnd(unittest.TestCase):
+     def test_whole_pages_of_the_backup(self):
+         logical = 64 << 30
+diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
+index d556a9e5..b2cfb541 100644
+--- a/tools/build-support/tablet.py
++++ b/tools/build-support/tablet.py
+@@ -7,11 +7,11 @@ The partition holds the disk as its store (image/system_disk.py): block 0 the he
+ at block 1 + bitmap blocks + i. Its page area is a loop device here, and the build writes the disk there the way it writes
+ disk.img on a host (apfs_vm.Local runs the jobs on this kernel), with two differences that keep the store's pages the host's:
+ 
+-- pages [0, WORKSPACE) of the disk are zeroed first and the main container grows only to them while it is filled; the downloads
++- pages [0, workspace) of the disk are zeroed first and the main container grows only to them while it is filled; the downloads
+   live in a scratch ext4 on the rest of the partition, which the container does not reach. A later attempt on the same
+   geometry for the same macOS build mounts it again (MARKER), so a failed installation does not download again;
+ - when the scratch filesystem is gone, system_disk.finish grows the container to the whole partition and writes the end of the
+-  partition table, and the bitmap marks [0, WORKSPACE) and the pages finish wrote. A clear bit reads as zero, as a hole of
++  partition table, and the bitmap marks [0, workspace) and the pages finish wrote. A clear bit reads as zero, as a hole of
+   disk.img does. The bitmap is written before the header, which comes last, as store_image and store_header_image write them.
+ 
+ Beside an installed system (assemble_beside), the new disk is a small one of its own, whole, in blocks that are free in the
+@@ -49,7 +49,7 @@ import system_disk  # noqa: E402
+ import trust_gate  # noqa: E402
+ 
+ PAGE, MIB, GIB = 4096, 1 << 20, 1 << 30
+-# The pages the system disk fills before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
++# Upper bound for the workspace before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
+ WORKSPACE = 40 * GIB
+ # The scratch filesystem: Apple's encrypted OS image (10.5 GiB), the OS cryptex encrypted and plain (5.0 GiB), the rest of the
+ # Apple files and the prebuilt archives unpacked (under 1 GiB), the scan's outputs and the filesystem's own.
+@@ -578,6 +578,15 @@ def macos_build():
+     return _build()['PIN']['desktop_collection']['build']
+ 
+ 
++def workspace_of(partition_bytes, pages):
++    """The store's first page on the partition and the pages from it to assemble in, which leave SCRATCH after them."""
++    least = runpy.run_path(str(REPO / 'tools/board.py'))['CONFIG']['installer']['macos_gib']
++    if partition_bytes < least * GIB:
++        raise ValueError(f'The macos partition needs at least {least} GiB')
++    first = 1 + system_disk.bitmap_blocks(pages)
++    return first, min(WORKSPACE, partition_bytes - first * PAGE - SCRATCH) // PAGE
++
++
+ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS, **sources):
+     """Download the Apple files and the prebuilt archives and assemble the system disk on the macos partition DEVICE (a
+     block device) for install layout LAYOUT; RECIPE: a recipe file as tools/build --recipe takes, None for the default
+@@ -592,15 +601,12 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
+     partition_bytes = system_disk.size_of(partition)
+     pages = system_disk.store_pages(partition_bytes)
+     logical = pages * PAGE
+-    first = 1 + system_disk.bitmap_blocks(pages)
+-    workspace = min(WORKSPACE, logical) // PAGE
++    first, workspace = workspace_of(partition_bytes, pages)
+     _, main = system_disk.geometry(logical)
+     grown = (workspace * PAGE - main[0]) // CHUNK * CHUNK
+     tail = partition_bytes - (first + workspace) * PAGE
+-    if tail < SCRATCH:
+-        raise ValueError(f'the macos partition of {partition_bytes} bytes leaves {tail} for the downloads, {SCRATCH} needed')
+     stats = dict(partition_bytes=partition_bytes, logical=logical, workspace=workspace * PAGE, grown=grown)
+-    # No header (a store stopped from here on does not open), [0, WORKSPACE) zeros, the scratch filesystem on the rest.
++    # No header (a store stopped from here on does not open), [0, workspace) zeros, the scratch filesystem on the rest.
+     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only
+     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
+     try:
