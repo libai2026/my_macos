@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-本目录按编号保存源码补丁，沿用所改文件的 [BSD-2-Clause-Patent 许可](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。
+本目录按编号保存源码补丁，逐文件沿用上游许可。0012 中的 `tools/installer/layout.py` 沿用 [GPL-2.0-only](../LICENSE)，其余改动沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -14,6 +14,10 @@
 | 0008 | cyq1017、yzddmr6 · [#694](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/694) · `31a078eb`、`9482002a` | 按文件身份判断是否需要复制，测试软链接输出目录。 |
 | 0009 | cyq1017、yzddmr6 · [#695](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/695) · `3495f905`、`b541988e` | 主机整盘同时写备份 GPT，分阶段仍由 finish 收尾。缓存键在原有 root_identity 间接覆盖的基础上显式纳入写盘脚本。 |
 | 0010 | yzddmr6 · [8cbc2027](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8cbc202725c5405303e51d6f6a4baa6a322665d9) | 扣除头、位图和 24 GiB 下载区后，按页计算最多 40 GiB 的工作区。组装函数按板级配置拒绝不足 64 GiB 的分区。 |
+| 0011 | yzddmr6 · [#721](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/721) · [eb9659ba](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/eb9659ba89c3d1021c868fda248ccd9644bd151c) | 两个欢迎页提供重启，检查 USB、忙碌状态和过期事件。 |
+| 0012 | yzddmr6 · [#732](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/732) · [d7aff8f2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d7aff8f2edccd2b8fd72963f6c1c68cc58cc4231)、`8cbc2027` | 全新安装时选择系统分区大小，同步回移界面、协议、服务端、文档与中断恢复检查。 |
+
+0011 沿用已有重启动作。0012 将缺省值与当前屏幕显示的容量对齐，拒绝非法输入和重装时调整大小。读取 ESP 记录时先比对当前分区表，避免改布局后断电时把旧记录当作续装依据。触屏按整数 GiB 选择，Ubuntu 的默认值可能与电脑端按对齐单位均分的结果略有不同。更新和重装不重新划分容量。任一补丁都不包含上游安装器自更新功能。
 
 0008、0009 各自整合原始修复和维护者后续修订。0009 保留模拟写入断言，增加缓存测试。0010 使用本版已有的板级配置和最小容量检查。测试覆盖恰好 64 GiB、低于下限和 221 GiB 的合成输入。OPD2409 的 256 GB 默认双系统分区大于 64 GiB。这里的 GPT 指 macOS 系统盘内部的分区表，没有更改平板物理盘的分区布局。CI 不运行需要真实 APFS 工具的系统卷替换测试。
 
@@ -40,8 +44,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0011-installer-ui.patch
-git add patches/0011-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0013-installer-ui.patch
+git add patches/0013-installer-ui.patch
 git diff --cached --stat
 ```
 

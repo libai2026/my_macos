@@ -72,6 +72,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools
           python3 upstream/tests/installer/test_tablet.py -v \
+            Protocol.test_welcome_reboot_requires_an_idle_tablet \
+            Protocol.test_layout_sizes_follow_the_displayed_option \
+            Protocol.test_old_esp_at_the_same_sectors_does_not_select_a_missing_linux \
+            TabletFlows.test_another_layout_stopped_before_its_esp_can_still_go_back \
+            Protocol.test_invalid_sizes_do_not_start_a_transaction \
+            Protocol.test_a_fresh_installation_message_by_message \
+            TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others \
+            TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
             Protocol.test_usb_session_blocks_touch_update \
             Protocol.test_an_error_shows_the_step_and_retry_carries_on \
             Protocol.test_the_interface_samples_have_this_format \
