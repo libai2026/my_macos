@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Decide from the complete push range, including merged commits and deleted patches.
+set -euo pipefail
+case "$1" in
+    pull_request) echo check ;;
+    workflow_dispatch)
+        case "$2" in check|preview|installer) echo "$2" ;; *) exit 2 ;; esac ;;
+    push)
+        if ! git cat-file -e "$3^{commit}" 2>/dev/null; then
+            echo installer
+        elif ! git diff --quiet "$3" HEAD -- upstream .gitmodules 'patches/*.patch' scripts/apply-patches PREBUILT.sha256; then
+            echo installer
+        elif ! git diff --quiet "$3" HEAD -- scripts/preview-installer.py .github/workflows/opd2409.yml; then
+            echo preview
+        else
+            echo check
+        fi ;;
+    *) exit 2 ;;
+esac

@@ -3,35 +3,83 @@ name: OPD2409
 on:
   push:
     branches: [main]
-    paths: [upstream, .gitmodules, 'patches/*.patch', scripts/apply-patches, 'tests/**', '.github/workflows/opd2409.yml', PREBUILT.sha256]
+    paths: [upstream, .gitmodules, 'patches/*.patch', 'scripts/**', 'tests/**', '.github/workflows/opd2409.yml', PREBUILT.sha256]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check 仅测试 · preview 增加模拟界面 · installer 同时构建安装环境'
+        type: choice
+        options: [check, preview, installer]
+        default: preview
+        required: true
 
 permissions:
   contents: read
 concurrency:
-  group: opd2409-${{ github.ref }}
-  cancel-in-progress: true
+  group: opd2409-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select verification scope
+        id: scope
+        env:
+          MODE: ${{ inputs.mode }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mode=$(scripts/ci-scope "$GITHUB_EVENT_NAME" "$MODE" "$BEFORE")
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Selected mode: $mode" >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply local source patches
+        run: scripts/apply-patches
+      - name: Test project scripts and the 256 GB layout
+        run: python3 -m unittest discover -s tests -v
+      - name: Compile and test the memory map against synthetic 12 GB input
+        run: python3 upstream/tests/boot/test_dynamic_memory.py -v
+      - name: Exercise updates, insufficient space and recovery with fake partitions
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mtools
+          python3 upstream/tests/installer/test_tablet.py -v \
+            TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
+            TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
+            TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
+  preview:
+    if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           submodules: true
           persist-credentials: false
-      - name: Apply local source patches
-        run: scripts/apply-patches
-      - name: Test patch order and local edit protection
-        run: python3 tests/test_patches.py -v
-      - name: Test the 256 GB layout without writing a disk
-        run: python3 tests/test_opd2409.py -v
-      - name: Compile and test the memory map against synthetic 12 GB input
-        run: python3 upstream/tests/boot/test_dynamic_memory.py -v
+      - run: scripts/apply-patches
+      - name: Test the installer frontend with simulated input
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build python3-pil
+          upstream/boot/installer/ui/test-protocol "$RUNNER_TEMP/ui"
+          /usr/bin/python3 scripts/preview-installer.py "$RUNNER_TEMP/ui" "$RUNNER_TEMP/previews"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: simulated-OPD2409-12-256
+          path: ${{ runner.temp }}/previews/*.png
+          if-no-files-found: error
+          retention-days: 7
   installer:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.check.outputs.mode == 'installer'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 75

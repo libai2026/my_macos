@@ -1,0 +1,41 @@
+diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
+index 4db88d9b..936b1d9d 100644
+--- a/boot/installer/ui/ui.c
++++ b/boot/installer/ui/ui.c
+@@ -31,7 +31,7 @@
+ 
+ enum {
+     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
+-    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
++    S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
+     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
+     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
+     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
+@@ -43,7 +43,7 @@ enum {
+ };
+ 
+ static const char *const STR[S_COUNT][2] = {
+-    [S_HEADER] = { "一加平板 2 Pro · macOS 安装", "OnePlus Pad 2 Pro · macOS Installer" },
++    [S_HEADER] = { "macOS 安装", "macOS Installer" },
+     [S_FOOTER] = { "© yzddmr6 · " REPO_URL, "© yzddmr6 · " REPO_URL },
+     [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
+     [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
+@@ -51,7 +51,6 @@ static const char *const STR[S_COUNT][2] = {
+     [S_OTHER_LANG] = { "English", "中文" },
+     [S_THIS_TABLET] = { "这台平板", "This tablet" },
+     [S_MODEL] = { "型号", "Model" },
+-    [S_PRODUCT] = { "一加平板 2 Pro", "OnePlus Pad 2 Pro" },
+     [S_MEMORY] = { "内存与存储", "Memory and storage" },
+     [S_SYSTEMS] = { "现有系统", "Installed systems" },
+     [S_NONE] = { "无", "None" },
+@@ -457,8 +456,8 @@ static void build_welcome(const cJSON *m)
+     lv_obj_align(card, LV_ALIGN_RIGHT_MID, -M, 0);
+     lv_obj_t *t = text(card, T(S_THIS_TABLET), F44, C_MUTED, 0);
+     lv_obj_set_style_pad_bottom(t, 24, 0);
+-    snprintf(a, sizeof a, "%s · %s", T(S_PRODUCT), jstr(dev, "model") ? jstr(dev, "model") : "");
+-    device_row(card, T(S_MODEL), a, C_FG);
++    const char *model = jstr(dev, "model");
++    device_row(card, T(S_MODEL), model ? model : "", C_FG);
+     hline(card, 1112);
+     snprintf(a, sizeof a, "%d GB · %d GB", (int)jnum(dev, "ram_gb", 0), (int)jnum(dev, "disk_gb", 0));
+     device_row(card, T(S_MEMORY), a, C_FG);

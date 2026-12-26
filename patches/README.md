@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-本目录保存可公开的源码差异。当前没有设备补丁，构建使用固定的上游源码。只在此目录顶层放置按顺序编号的 `*.patch`，例如 `0001-installer-ui.patch`。不收录固件、镜像、设备信息或密钥。
+本目录保存可公开的源码差异。当前的 `0001-installer-model.patch` 只修正安装界面的页眉和型号显示，沿用上游文件的 BSD-2-Clause-Patent 许可。只在此目录顶层放置按顺序编号的 `*.patch`，例如 `0002-installer-ui.patch`。不收录固件、镜像、设备信息或密钥。
 
 ## 修改现有源码
 
@@ -17,8 +17,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0001-installer-ui.patch
-git add patches/0001-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0002-installer-ui.patch
+git add patches/0002-installer-ui.patch
 git diff --cached --stat
 ```
 
