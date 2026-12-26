@@ -4,6 +4,8 @@
 
 目标机型为 **OPD2409，12 GB + 256 GB**。当前处于离线验证阶段，尚未在该配置上确认开机、触控、充电或恢复。请勿凭绿色构建状态刷机。
 
+**启动风险**　[上游发布后复测](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7097223c803309e8a0502406b485eb72861110bb)发现，v0.16.0 仍可能因 CPU 核心未唤醒，在开机后约一分钟内或首次睡眠后重启。尚未确认 OPD2409 上的发生频率。详见[逐项审查记录](docs/upstream-03aee499.md)。
+
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，保留完整来源和许可。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.16.0-opd2409.1` 为例，`v0.16.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
@@ -26,7 +28,7 @@ This independent community project has no affiliation with or endorsement from A
 
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
-| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、同版本更新、缺少安装目录、空间不足、中断恢复及启动分区写入失败 | 测试记录 |
+| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、系统盘参数、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、中断恢复及启动分区写入失败 | 测试记录 |
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，6 张模拟截图保留 7 天 |
 | `installer` | 在主分支同时执行预览和 ARM64 安装环境编译 | 摘要记录大小和 SHA-256，不上传镜像 |
 
