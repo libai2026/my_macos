@@ -44,27 +44,31 @@ git -C upstream rev-parse "$tag^{commit}"
 
 ## 源码标签
 
-两个仓库沿用同一个 `vX.Y.Z`。本仓库的标签指向通过完整构建的 `main` 提交，其中的 `upstream` 子模块必须指向上游同名标签对应的提交。两个仓库的提交号不同。上游的预览版状态照常保留，标签不代表真机验证或镜像发布。
+本仓库使用 `vX.Y.Z-opd2409.N`。前缀 `vX.Y.Z` 与上游标签一致，`opd2409` 表示目标机型，`N` 是该基线下从 1 开始的修订号。同一基线的下一次发布用 `v0.16.0-opd2409.2`，升级到上游 `v0.17.0` 后从 `v0.17.0-opd2409.1` 开始。上游下载地址和 `upstream/VERSION` 仍使用原版版本号。
+
+本仓库旧标签 `v0.16.0` 作为历史别名保留，与 `v0.16.0-opd2409.1` 指向同一提交。后续只发布带后缀的源码标签。标签不代表真机验证或镜像发布。
 
 | 本仓库标签 | 本仓库提交 | 上游提交 | 完整构建 |
 | --- | --- | --- | --- |
-| [v0.16.0](https://github.com/libai2026/my_macos/tree/v0.16.0) | [7167f21](https://github.com/libai2026/my_macos/commit/7167f216ebf09bb58a2cd9ffa4f0a3eef683cfb6) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51918010590) |
+| [v0.16.0-opd2409.1](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1) | [7167f21](https://github.com/libai2026/my_macos/commit/7167f216ebf09bb58a2cd9ffa4f0a3eef683cfb6) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51918010590) |
 
 1. 只回移上游修复时，用 PR 和本仓库提交号记录差异，保留原标签。上游发布新版本后，先按上节流程审查升级，移除已被新版本包含的补丁。
 2. 升级 PR 合入后，在同一笔 `main` 提交上确认 `check`、`preview`、`installer` 全部成功。仅通过 PR 检查或有任务跳过时，先运行完整构建。
-3. 核对下列命令的结果。例中使用首个已验证的版本。发布新版本时，将 `commit` 换为对应完整构建的提交号。命令只读，从目标提交取版本，不依赖当前工作区切到了哪个版本。
+3. 核对下列命令的结果。例中使用首个已验证的版本。发布新版本时，设置对应完整构建的 `commit` 和修订号 `revision`。命令只读，从目标提交取版本，不依赖当前工作区切到了哪个版本。
 
 ```sh
 (
   set -eu
   commit=7167f216ebf09bb58a2cd9ffa4f0a3eef683cfb6
+  revision=1
   pin=$(git rev-parse --verify "$commit:upstream")
   version=$(git -C upstream show "$pin:VERSION")
-  tag="v$version"
-  source=$(git -C upstream rev-parse --verify "refs/tags/$tag^{commit}")
+  upstream_tag="v$version"
+  tag="$upstream_tag-opd2409.$revision"
+  source=$(git -C upstream rev-parse --verify "refs/tags/$upstream_tag^{commit}")
   test "$pin" = "$source"
   printf '%s  main=%s  upstream=%s\n' "$tag" "$commit" "$pin"
 )
 ```
 
-4. 在目标提交上创建同名附注标签，写明上游提交、下游补丁、构建链接和验证范围。只推送这个标签，然后复核远端标签指向。若同名标签已存在，先核对记录，禁止强推或移动标签。不要把上游本身的 Git 标签批量推到本仓库。
+4. 在目标提交上按输出的带后缀名称创建附注标签，写明上游提交、下游补丁、构建链接和验证范围。只推送这个标签，然后复核远端标签指向。若同名标签已存在，先核对记录，禁止强推或移动标签。不要把上游本身的 Git 标签批量推到本仓库。

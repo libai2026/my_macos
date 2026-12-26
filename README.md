@@ -6,7 +6,7 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，保留完整来源和许可。
 
-本仓库的[源码标签](https://github.com/libai2026/my_macos/tags)沿用上游版本号。[本仓库 v0.16.0](https://github.com/libai2026/my_macos/tree/v0.16.0) 固定了[上游同名预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，另含[本仓库的补丁](https://github.com/libai2026/my_macos/tree/v0.16.0/patches)。后续回移修复可在 `main` 跟进，已发布的标签保持不变。详见[标签规则](CONTRIBUTING.md#源码标签)。
+当前[下游源码标签 `v0.16.0-opd2409.1`](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1) 基于[上游预览版 `v0.16.0`](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，包含[本仓库的补丁](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1/patches)。`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
 ## Apple 权利声明与关停承诺
 
