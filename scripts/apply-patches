@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Stage our patches so a subsequent "git -C upstream diff" shows only fresh edits.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+if [[ ! -e upstream/.git ]]; then
+    echo 'Missing upstream checkout. Run git submodule update --init --recursive.' >&2
+    exit 1
+fi
+if [[ $(git -C upstream rev-parse HEAD) != "$(git rev-parse :upstream)" ]]; then
+    echo 'Submodule HEAD differs from the pinned upstream commit.' >&2
+    exit 1
+fi
+shopt -s nullglob
+patches=(patches/*.patch)
+echo "Upstream $(git -C upstream rev-parse HEAD), patches: ${#patches[@]}"
+if (( ${#patches[@]} )); then
+    if [[ -n $(git -C upstream status --porcelain) ]]; then
+        echo 'Apply patches once to a clean checkout. Existing edits were left intact.' >&2
+        exit 1
+    fi
+    for patch in "${patches[@]}"; do
+        echo "Applying $patch"
+        git -C upstream apply --index "$PWD/$patch"
+    done
+fi

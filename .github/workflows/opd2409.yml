@@ -3,7 +3,7 @@ name: OPD2409
 on:
   push:
     branches: [main]
-    paths: [upstream, .gitmodules, 'tests/**', '.github/workflows/opd2409.yml', PREBUILT.sha256]
+    paths: [upstream, .gitmodules, 'patches/*.patch', scripts/apply-patches, 'tests/**', '.github/workflows/opd2409.yml', PREBUILT.sha256]
   pull_request:
   workflow_dispatch:
 
@@ -22,6 +22,10 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Apply local source patches
+        run: scripts/apply-patches
+      - name: Test patch order and local edit protection
+        run: python3 tests/test_patches.py -v
       - name: Test the 256 GB layout without writing a disk
         run: python3 tests/test_opd2409.py -v
       - name: Compile and test the memory map against synthetic 12 GB input
@@ -39,6 +43,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Apply local source patches
+        run: scripts/apply-patches
       - name: Verify pinned upstream release metadata
         run: |
           version=$(cat upstream/VERSION)
