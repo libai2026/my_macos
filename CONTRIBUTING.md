@@ -34,7 +34,7 @@ gh release list --repo yzddmr6/onepluspad-2pro-macos --limit 5
 选定标签后，核对源码差异、许可和发布说明，确认对应的 `PREBUILT-SHA256SUMS`。上游版本可能被标为预览版，请用明确的标签查询。
 
 ```sh
-tag=v0.16.0
+tag=v0.17.0
 gh api "repos/yzddmr6/onepluspad-2pro-macos/releases/tags/$tag" \
   --jq '.assets[] | select(.name == "PREBUILT-SHA256SUMS") | .digest'
 git -C upstream rev-parse "$tag^{commit}"
@@ -54,6 +54,7 @@ git -C upstream rev-parse "$tag^{commit}"
 | [v0.16.0-opd2409.2](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.2) | [5072023](https://github.com/libai2026/my_macos/commit/5072023bb55678cd695e116797383ae35de26735) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51922616477) |
 | [v0.16.0-opd2409.3](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.3) | [5943c3a](https://github.com/libai2026/my_macos/commit/5943c3a2055e90a9927635ce8f57681a20c4d283) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51929177631) |
 | [v0.16.0-opd2409.4](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.4) | [99bcb52](https://github.com/libai2026/my_macos/commit/99bcb525789915121a15fc55323b81d9ccd77248) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51942943629) |
+| [v0.16.0-opd2409.5](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.5) | [b982e98](https://github.com/libai2026/my_macos/commit/b982e98c69f2c7a85399882a3a1609237eff7209) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51945606084) |
 
 1. 只回移上游修复时，用 PR 和本仓库提交号记录差异，保留原标签。上游发布新版本后，先按上节流程审查升级，移除已被新版本包含的补丁。
 2. 升级 PR 合入后，在同一笔 `main` 提交上确认 `check`、`preview`、`installer` 全部成功。仅通过 PR 检查或有任务跳过时，先运行完整构建。

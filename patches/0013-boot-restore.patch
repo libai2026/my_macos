@@ -1,0 +1,71 @@
+From b4fc93a8c09157e0d8340b4723602665ea5bd0a3 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:13:23 +0800
+Subject: [PATCH] installer: attempt boot_a recovery even if ESP restoration
+ fails
+
+Always attempt the saved image after a failed tablet boot write or readback. Preserve the original ESP condition and the exception chain if either restore fails.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 26 ++++++++++++++++++++++++++
+ tools/installer/tablet.py      |  9 ++++++---
+ 2 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index a7a293ba..6f98992f 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1213,6 +1213,32 @@ def collapse(items):
+     return out
+ 
+ 
++class BootRollback(unittest.TestCase):
++    def test_esp_failure_does_not_prevent_the_boot_restore(self):
++        for fail_backup in (False, True):
++            with self.subTest(fail_backup=fail_backup), tempfile.TemporaryDirectory() as tmp:
++                app = object.__new__(tablet.TabletInstaller)
++                app.work = Path(tmp)
++                backup = app.work / 'backup'
++                sealed = app.work / 'boot-sealed.img'
++                written = OSError('boot write failed')
++                esp = RuntimeError('ESP restore failed')
++                restore = ValueError('boot readback failed') if fail_backup else None
++                app.fb = mock.Mock()
++                app.fb.flash.side_effect = [written, restore]
++                app.install_files = mock.Mock(side_effect=esp)
++                with mock.patch.object(tablet.runpy, 'run_path', return_value={'seal_boot_version': lambda *a: sealed}), \
++                        self.assertRaises(type(restore or esp)) as caught:
++                    app.update_boot(app.work / 'target', backup, ['old'], False, '/dev/esp')
++                self.assertIs(caught.exception, restore or esp)
++                if fail_backup:
++                    self.assertIs(restore.__context__, esp)
++                self.assertIs(esp.__context__, written)
++                app.install_files.assert_called_once_with(['old'], '/dev/esp')
++                self.assertEqual(app.fb.flash.call_args_list,
++                                 [mock.call('boot_a', sealed), mock.call('boot_a', backup / 'boot_a.img')])
++
++
+ class SparseWriter(unittest.TestCase):
+     def test_raw_fill_and_dont_care_are_written_and_read_back(self):
+         with tempfile.TemporaryDirectory() as directory:
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 464e7c57..dd6d3dd5 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -855,9 +855,12 @@ class TabletInstaller(main.Installer):
+         try:
+             self.fb.flash('boot_a', sealed)
+         except (ValueError, OSError):
+-            if backed_up and not replaced:
+-                self.install_files(backed_up, esp_device)
+-            self.fb.flash('boot_a', backup / 'boot_a.img')
++            try:
++                if backed_up and not replaced:
++                    self.install_files(backed_up, esp_device)
++            finally:
++                # An ESP restore failure must not leave a partially written boot_a without a restore attempt.
++                self.fb.flash('boot_a', backup / 'boot_a.img')
+             raise
+ 
+     def restore_android(self):

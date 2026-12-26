@@ -1,17 +1,29 @@
+From 61f2c33e9109b5ad46add19360ae3dc14e7c9317 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:12:27 +0800
+Subject: [PATCH] installer: show the detected model on the welcome screen
+
+Avoid presenting OPD2409 as a OnePlus tablet. Keep the model from the device probe in both languages.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ boot/installer/ui/ui.c | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
 diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
-index 4db88d9b..936b1d9d 100644
+index 1f35cbe6..676c8469 100644
 --- a/boot/installer/ui/ui.c
 +++ b/boot/installer/ui/ui.c
-@@ -31,7 +31,7 @@
+@@ -32,7 +32,7 @@
  
  enum {
      S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
 -    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
 +    S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
-     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
+     S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
+     S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
      S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
-     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
-@@ -43,7 +43,7 @@ enum {
+@@ -46,7 +46,7 @@ enum {
  };
  
  static const char *const STR[S_COUNT][2] = {
@@ -20,7 +32,7 @@ index 4db88d9b..936b1d9d 100644
      [S_FOOTER] = { "© yzddmr6 · " REPO_URL, "© yzddmr6 · " REPO_URL },
      [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
      [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
-@@ -51,7 +51,6 @@ static const char *const STR[S_COUNT][2] = {
+@@ -54,7 +54,6 @@ static const char *const STR[S_COUNT][2] = {
      [S_OTHER_LANG] = { "English", "中文" },
      [S_THIS_TABLET] = { "这台平板", "This tablet" },
      [S_MODEL] = { "型号", "Model" },
@@ -28,7 +40,7 @@ index 4db88d9b..936b1d9d 100644
      [S_MEMORY] = { "内存与存储", "Memory and storage" },
      [S_SYSTEMS] = { "现有系统", "Installed systems" },
      [S_NONE] = { "无", "None" },
-@@ -457,8 +456,8 @@ static void build_welcome(const cJSON *m)
+@@ -505,8 +504,8 @@ static void build_welcome(const cJSON *m)
      lv_obj_align(card, LV_ALIGN_RIGHT_MID, -M, 0);
      lv_obj_t *t = text(card, T(S_THIS_TABLET), F44, C_MUTED, 0);
      lv_obj_set_style_pad_bottom(t, 24, 0);
