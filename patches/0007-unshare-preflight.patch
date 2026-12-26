@@ -1,4 +1,4 @@
-From 4be33384446c47335defaa9f6a42f0ccc5f919ba Mon Sep 17 00:00:00 2001
+From 30e5a1ed595e3328db4b20ea494e146737916124 Mon Sep 17 00:00:00 2001
 From: cyq1017 <cyq1017@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 23:17:29 +0800
 Subject: [PATCH] build: check unshare -r in preflight before downloading Apple
@@ -17,22 +17,24 @@ when that file reads 1. Add offline unit tests in tests/build/test_preflight.py.
 Downstream adaptation of 59df5e7763b0059c1e4a2c92668b194673f27c1a.
 Report the observed AppArmor setting without recommending a host-wide
 policy change. Check both the diagnostic and the absence of that advice.
+Exercise the prebuilt probe and missing-package message through check()
+instead of inspecting the program list.
 
 Co-Authored-By: Gemini 4 Neon <noreply@google.com>
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/build/test_preflight.py    | 146 +++++++++++++++++++++++++++++++
+ tests/build/test_preflight.py    | 144 +++++++++++++++++++++++++++++++
  tests/host-tests.toml            |   5 ++
  tools/build-support/preflight.py |  18 ++++
- 3 files changed, 169 insertions(+)
+ 3 files changed, 167 insertions(+)
  create mode 100644 tests/build/test_preflight.py
 
 diff --git a/tests/build/test_preflight.py b/tests/build/test_preflight.py
 new file mode 100644
-index 00000000..a1d07a86
+index 00000000..a3856b85
 --- /dev/null
 +++ b/tests/build/test_preflight.py
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,144 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Offline tests for tools/build-support/preflight.py."""
@@ -57,14 +59,6 @@ index 00000000..a1d07a86
 +
 +
 +class TestPreflightUnshare(unittest.TestCase):
-+    def test_unshare_required_in_prebuilt(self):
-+        mod = _load_preflight()
-+        entries = [row for row in mod['PROGRAMS'] if row[0] == 'unshare']
-+        self.assertEqual(len(entries), 1)
-+        _, package, _, in_prebuilt = entries[0]
-+        self.assertEqual(package, 'util-linux')
-+        self.assertTrue(in_prebuilt)
-+
 +    def test_unshare_problems_passes_when_unshare_succeeds(self):
 +        mod = _load_preflight()
 +        ok = subprocess.CompletedProcess(['unshare', '-r', 'true'], 0, '', '')
@@ -158,6 +152,11 @@ index 00000000..a1d07a86
 +                problems = mod['check'](output, inputs, pin, lambda _p: '', prebuilt=True)
 +        return problems, calls
 +
++    def test_check_accepts_working_unshare_in_prebuilt(self):
++        problems, calls = self._run_check(platform_name='linux', which_unshare=True, unshare_returncode=0)
++        self.assertEqual(calls.count(['unshare', '-r', 'true']), 1)
++        self.assertFalse(any('unshare' in p for p in problems), problems)
++
 +    def test_check_skips_unshare_probe_on_non_linux(self):
 +        problems, calls = self._run_check(platform_name='darwin', which_unshare=True, unshare_returncode=1)
 +        self.assertNotIn(['unshare', '-r', 'true'], calls)
@@ -168,6 +167,7 @@ index 00000000..a1d07a86
 +        self.assertNotIn(['unshare', '-r', 'true'], calls)
 +        missing = [p for p in problems if 'not found' in p and 'unshare' in p]
 +        self.assertEqual(len(missing), 1, problems)
++        self.assertIn('Debian/Ubuntu package util-linux', missing[0])
 +        self.assertFalse(any('unshare -r' in p for p in problems), problems)
 +
 +    def test_check_reports_unshare_probe_failure_on_linux(self):
