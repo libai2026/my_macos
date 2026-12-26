@@ -1,0 +1,181 @@
+From bdf4912484fa90ac72b2990f09bb1f78dd01fbcc Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 04:47:35 -0800
+Subject: [PATCH] build: require --esp for an image with the system disk
+
+Only firmware built with --esp has the UFS driver that reads the tablet's
+identity from the ESP. desktop, and boot with a seed, accepted
+--persistent-data without it: the image then booted the persistent Data
+volume with the build's placeholder ECID, and at every change between the
+two identities bluetoothd deleted all Bluetooth pairing keys from the System
+keychain. docs/BUILD gave that command for packing an existing desktop.
+
+Require both options. A build without --esp now never has a seed, so
+pack_boot() no longer mounts the seed's files into its container.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ docs/BUILD.en.md                |  6 +++---
+ docs/BUILD.md                   |  6 +++---
+ tests/build/test_build_cache.py | 29 +++++++++++++++++++++++++++++
+ tools/build                     | 15 +++++++--------
+ 4 files changed, 42 insertions(+), 14 deletions(-)
+
+diff --git a/docs/BUILD.en.md b/docs/BUILD.en.md
+index 26b9d197..8f7eb1c7 100644
+--- a/docs/BUILD.en.md
++++ b/docs/BUILD.en.md
+@@ -795,7 +795,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
+   --reset-after 0 --layout linux-macos
+ ```
+ 
+-`desktop` requires `--persistent-data`: the system disk is read from and written to the store on the `macos` partition. `--esp` makes the boot image read `BOOT.BIN` from the ESP; `--reset-after 0` turns the timed reset off and the boot guard on, which is how the system in a bundle is built (without it the system resets after 300 seconds, for experiments). `--layout` sizes the system disk for a layout; instead of a layout, `--disk-size-mib` (default 102400) can be given.
++`desktop` requires `--persistent-data` and `--esp`: the system disk is read from and written to the store on the `macos` partition, and `BOOT.BIN` and the tablet's identity are read from the ESP; `--reset-after 0` turns the timed reset off and the boot guard on, which is how the system in a bundle is built (without it the system resets after 300 seconds, for experiments). `--layout` sizes the system disk for a layout; instead of a layout, `--disk-size-mib` (default 102400) can be given.
+ 
+ Products:
+ 
+@@ -813,7 +813,7 @@ The desktop build first completes bundle metadata, signing and the recipe's file
+ tools/build boot --inputs /path/to/inputs --output /path/to/build
+ ```
+ 
+-It builds XNU, links ArmCpu and ArmDTPlatform, compiles the native drivers, generates the kernel collection with the linker in `tools/build-support/kc/` and builds it into the board UEFI with DarwinBoot; the product `boot.img` is an Android v2 image for temporary boots. To pack an existing desktop, add `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`; these must match each other, and `desktop` generates a matching set by itself.
++It builds XNU, links ArmCpu and ArmDTPlatform, compiles the native drivers, generates the kernel collection with the linker in `tools/build-support/kc/` and builds it into the board UEFI with DarwinBoot; the product `boot.img` is an Android v2 image for temporary boots. To pack an existing desktop, add `--esp --persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`; these must match each other, and `desktop` generates a matching set by itself. The products are then `BOOT.BIN` and `boot-esp-persistent.img`; [Temporary boot of a build](#temporary-boot-of-a-build) shows how to boot them.
+ 
+ The default boot arguments are in [`tools/build`](../tools/build). When the command line exceeds 896 bytes, `tools/boot-build-kc.py` writes the arguments that do not fit into `/chosen/erhai-boot-args` of the Apple device tree, which XNU merges into its 4096-byte argument buffer.
+ 
+@@ -950,7 +950,7 @@ Hardware the board does not have is left out: its whole section in `board.toml`
+ 
+ `[power.cell]` gives the battery's numbers for the charge supervision, voltages per cell; `series` is the number of cells in series. A board with charge pumps has `[power.pump]`, and its charge curves and `BatteryLimit.h` are in `charge` of its drivers directory. A board without them gives the battery current by charger, battery voltage and temperature region in `[power.wired]`. `drivers/soc/power/tests/wired/board.toml` is an example.
+ 
+-For a device without an ESP, use `tools/build boot` without `--esp`, which puts the kernel collection behind the UEFI, and then `tools/boot-hook.py --no-android --ram`, which puts Stage 0 in front. The image is for `fastboot boot` only. Its Stage 0 can be built with `tools/build stage0 --reboot-to-bootloader`: it first sets the PMIC's reboot reason to bootloader, so that every later reset stops in fastboot. Leave the option out for what goes into `boot_a`.
++For a device without an ESP, use `tools/build boot` without `--esp`, which puts the kernel collection behind the UEFI, without a system disk, and then `tools/boot-hook.py --no-android --ram`, which puts Stage 0 in front. The image is for `fastboot boot` only. Its Stage 0 can be built with `tools/build stage0 --reboot-to-bootloader`: it first sets the PMIC's reboot reason to bootloader, so that every later reset stops in fastboot. Leave the option out for what goes into `boot_a`.
+ 
+ `tools/build bundle` builds the tablet's installation environment by default. For a board that has its own, `--installer-image <file>` names it: a boot image, AVB sealed to fill `boot_a`, with `erhai.installer=1` on the kernel command line of its header and of the running system, which after `fastboot boot` runs `boot/installer/server` on its USB serial port and carries `boot/installer/device`, `boot/installer/reboot-bootloader.S` and the Python that `tools/installer/boot_slot.py` needs.
+ 
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index db5795d2..1166bbb9 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -795,7 +795,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
+   --reset-after 0 --layout linux-macos
+ ```
+ 
+-`desktop` 必须加 `--persistent-data`：系统盘从 `macos` 分区上的存储读写。`--esp` 让启动镜像从 ESP 读取 `BOOT.BIN`；`--reset-after 0` 关闭定时复位、打开启动守卫，安装包里的系统就这样构建（不加时默认 300 秒后复位，用于试验）。`--layout` 按布局算出系统盘大小，也可以不给布局而用 `--disk-size-mib`（默认 102400）。
++`desktop` 必须加 `--persistent-data` 和 `--esp`：系统盘从 `macos` 分区上的存储读写，`BOOT.BIN` 和本机身份从 ESP 读取；`--reset-after 0` 关闭定时复位、打开启动守卫，安装包里的系统就这样构建（不加时默认 300 秒后复位，用于试验）。`--layout` 按布局算出系统盘大小，也可以不给布局而用 `--disk-size-mib`（默认 102400）。
+ 
+ 产物：
+ 
+@@ -813,7 +813,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
+ tools/build boot --inputs /path/to/inputs --output /path/to/build
+ ```
+ 
+-它构建 XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经 `tools/build-support/kc/` 的链接器生成内核集合，再编入带 DarwinBoot 的板级 UEFI，产物 `boot.img` 是临时启动用的 Android v2 镜像。打包已有的桌面时加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`，这几样必须互相匹配；`desktop` 会自动生成匹配的一套。
++它构建 XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经 `tools/build-support/kc/` 的链接器生成内核集合，再编入带 DarwinBoot 的板级 UEFI，产物 `boot.img` 是临时启动用的 Android v2 镜像。打包已有的桌面时加 `--esp --persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`，这几样必须互相匹配；`desktop` 会自动生成匹配的一套。这时产物是 `BOOT.BIN` 和 `boot-esp-persistent.img`，启动方法见[临时启动一个构建](#临时启动一个构建)。
+ 
+ 启动参数的默认值写在 [`tools/build`](../tools/build) 里。命令行超过 896 字节时，`tools/boot-build-kc.py` 把放不下的参数写进 Apple 设备树的 `/chosen/erhai-boot-args`，由 XNU 合并进 4096 字节的参数缓冲区。
+ 
+@@ -950,7 +950,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
+ 
+ `[power.cell]` 给出充电监管用的电池参数，电压按单节算，`series` 是串联的节数。有电荷泵的板写 `[power.pump]`，充电曲线和 `BatteryLimit.h` 放在板自己驱动目录的 `charge` 里；没有电荷泵的板在 `[power.wired]` 里按充电器、电池电压和温区给出电池电流。例子见 `drivers/soc/power/tests/wired/board.toml`。
+ 
+-还没有 ESP 的设备，用不带 `--esp` 的 `tools/build boot`，内核集合跟在 UEFI 后面；再用 `tools/boot-hook.py --no-android --ram` 在前面加上 Stage 0，得到只供 `fastboot boot` 用的镜像。这种镜像的 Stage 0 可以用 `tools/build stage0 --reboot-to-bootloader` 构建：它一开始就把 PMIC 的重启原因写成 bootloader，之后任何复位都停在 fastboot。装进 `boot_a` 的不要带这个选项。
++还没有 ESP 的设备，用不带 `--esp` 的 `tools/build boot`，内核集合跟在 UEFI 后面，不带系统盘；再用 `tools/boot-hook.py --no-android --ram` 在前面加上 Stage 0，得到只供 `fastboot boot` 用的镜像。这种镜像的 Stage 0 可以用 `tools/build stage0 --reboot-to-bootloader` 构建：它一开始就把 PMIC 的重启原因写成 bootloader，之后任何复位都停在 fastboot。装进 `boot_a` 的不要带这个选项。
+ 
+ `tools/build bundle` 默认构建平板的安装环境。板有自己的安装环境时，用 `--installer-image <文件>` 给出：一份 AVB 封装、填满 `boot_a` 的启动镜像，镜像头和运行时的内核命令行里都有 `erhai.installer=1`，`fastboot boot` 之后在 USB 串口上运行 `boot/installer/server`，并带有 `boot/installer/device`、`boot/installer/reboot-bootloader.S` 和运行 `tools/installer/boot_slot.py` 所需的 Python。
+ 
+diff --git a/tests/build/test_build_cache.py b/tests/build/test_build_cache.py
+index 890a7951..95128287 100755
+--- a/tests/build/test_build_cache.py
++++ b/tests/build/test_build_cache.py
+@@ -105,6 +105,35 @@ class BundleTest(unittest.TestCase):
+             self.assertTrue((full / 'original').exists())
+ 
+ 
++class SystemDiskOptionsTest(unittest.TestCase):
++    def test_the_system_disk_needs_the_esp(self):
++        # Only firmware built with --esp reads the tablet's identity; without it macOS boots the Data volume as another Mac.
++        build = runpy.run_path(str(REPO / 'tools/build'))
++        with tempfile.TemporaryDirectory() as tmp:
++            def dispatched(target, *options):
++                argv = ['tools/build', target, '--inputs', tmp, '--output', tmp, *options]
++                started = []
++                with patch.object(sys, 'platform', 'linux'), patch.object(sys, 'argv', argv), \
++                        patch.dict(build['main'].__globals__, _dispatch=lambda *a: started.append(a),
++                                   product_cache_tools=lambda: {'prune': lambda _: None, 'resolve': lambda _: None}), \
++                        patch.object(sys, 'stderr', io.StringIO()) as log:
++                    try:
++                        build['main']()
++                    except SystemExit:
++                        # The usage above the message names every option.
++                        return log.getvalue().rpartition('error: ')[2]
++                self.assertEqual(len(started), 1)
++                return None
++
++            seed = ('--data-seed', 'seed.img', '--trust-cache', 'trust.bin')
++            for target, options in (('desktop', ()), ('boot', seed)):
++                with self.subTest(target=target):
++                    self.assertIn('--esp', dispatched(target, *options, '--persistent-data') or 'built')
++                    self.assertIn('--persistent-data', dispatched(target, *options, '--esp') or 'built')
++                    self.assertIsNone(dispatched(target, *options, '--persistent-data', '--esp'))
++            self.assertIsNone(dispatched('boot'))
++
++
+ class ProductCacheTest(unittest.TestCase):
+     def setUp(self):
+         self.temp = tempfile.TemporaryDirectory()
+diff --git a/tools/build b/tools/build
+index 7099e11f..ffe9e05c 100755
+--- a/tools/build
++++ b/tools/build
+@@ -1119,8 +1119,6 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+     if esp:
+         shim, board_dtb = boot_parts(output, inputs)
+         command += ['--shim', shim, '--board-dtb', board_dtb]
+-    # Files outside the build directory, mounted where they are when a container assembles the image.
+-    sources = []
+     if data:
+         for name, path in [('data-seed', data), ('trust-cache', trust)]:
+             if not path or not path.is_file():
+@@ -1155,10 +1153,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+         system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
+         command += ['--root-image', root_image.resolve(), '--trust-inventory', inventory_dir.resolve() / 'inventory.json',
+                     '--root-volume-uuid', system['uuid']]
+-        sources += [root_image.resolve(), inventory_dir.resolve()]
+         for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
+             command += ['--' + name, path.resolve()]
+-            sources.append(path.resolve())
+         args = boot_arguments(output, True, development, reset_after, boot_args)
+     else:
+         args = boot_arguments(output, False, development, reset_after, boot_args)
+@@ -1172,7 +1168,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+             # A RAM boot image carries the payload behind the FD, so its loader is compiled for this payload's size.
+             revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
+             board = board_files()
+-            sources += [path for path in board['PATHS'] if not path.is_relative_to(REPO)]
++            # A board's files outside this repository are mounted where they are.
++            sources = [path for path in board['PATHS'] if not path.is_relative_to(REPO)]
+             mounts = [a for path in sources for a in ('-v', f'{path}:{path}:ro')]
+             run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+                 '--memory', '14g', '--memory-swap', '20g', '--cpus', build_jobs(), '-v', f'{output}:{output}:ro',
+@@ -1517,7 +1514,8 @@ def main():
+     parser.add_argument('--boot-arg', action='append', default=[], metavar='NAME[=VALUE]',
+                         help='development boot or desktop: add a kernel boot argument, or replace the default of the same name '
+                              '(repeatable)')
+-    parser.add_argument('--esp', action='store_true', help='load the separate BOOT.BIN from the ESP at boot')
++    parser.add_argument('--esp', action='store_true',
++                        help='load the separate BOOT.BIN from the ESP at boot (desktop and boot with a seed require it)')
+     parser.add_argument('--persistent-data', action='store_true',
+                         help='read and write the system disk on the macos partition (desktop and boot require it)')
+     parser.add_argument('--cryptex-in-system', action='store_true',
+@@ -1587,8 +1585,9 @@ def main():
+         parser.error('bundle requires --layout (' + ', '.join(layouts) + ')')
+     if args.layout and args.disk_size_mib:
+         parser.error('--layout sizes the system disk; omit --disk-size-mib')
+-    if (args.target == 'desktop' or (args.target == 'boot' and args.data_seed)) and not args.persistent_data:
+-        parser.error('desktop and boot with a seed require --persistent-data: the system disk is read from the macos partition')
++    if (args.target == 'desktop' or (args.target == 'boot' and args.data_seed)) and not (args.persistent_data and args.esp):
++        parser.error('desktop and boot with a seed require --persistent-data and --esp: the system disk is read from the macos '
++                     'partition, and the tablet\'s identity from the ESP')
+     if args.cryptex_in_system and args.target not in ('desktop', 'volumes', 'bundle'):
+         parser.error('--cryptex-in-system requires desktop, volumes or bundle')
+     if args.update_only and (args.target != 'bundle' or args.esp_files):

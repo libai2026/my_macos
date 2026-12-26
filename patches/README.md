@@ -8,6 +8,11 @@
 | 0002 | cyq1017 · [PR #667](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/667) · [73d6cfa9](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/73d6cfa9cbcdaf5fdc07a5ee06fda7dbda638ea1) | 模拟电脑安装后缺少 `EFI/erhai-installer` 时，更新会在下载前创建目录。 |
 | 0003 | cyq1017 · [PR #696 的维护者说明](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/696#issuecomment-8077515243) · [c945fe22](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c945fe2230f71a9f1f06116d58a2af33787152af) | 模拟首次写入 `boot_a` 抛出 `OSError` 时尝试恢复备份。系统已替换时不恢复旧 ESP 文件。持续写入故障仍可能使恢复失败。 |
 | 0004 | 本仓库 · [上游 Issue #720](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/720) | 在有电脑操作标记时验证触屏端只显示提示，不执行排队的关机或重试操作。 |
+| 0005 | wuyi-levard · [#650](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/650) · [bdf49124](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/bdf4912484fa90ac72b2990f09bb1f78dd01fbcc) | desktop 与带种子的 boot 均要求 `--persistent-data --esp`，无种子的临时启动仍可用。 |
+| 0006 | cyq1017 · [#618](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/618) · [e8425f35](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/e8425f351821e27c5734483256298096780b9637) | 主机模拟弱电源、充电切换、低电量和遥测恢复，仅增加测试。 |
+| 0007 | cyq1017 · [59df5e77](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/59df5e7763b0059c1e4a2c92668b194673f27c1a) · 下游适配 | 下载前检查 Linux 主机能否运行 `unshare -r true`，仅显示当前限制，测试实际诊断。 |
+
+0005、0006 保留上游原始补丁。0007 保留原作者，调整诊断并改用预检入口验证成功路径和缺失软件包提示。三项的依赖、验证范围及其余候选见[逐项审查记录](../docs/upstream-03aee499.md)。
 
 0002 和 0003 是上游 `dev` 的原始提交补丁，包含回归测试。升级子模块时逐项确认新版本已包含等效修复和测试，再移除对应补丁并复跑检查。PR #696 显示已关闭，维护者另行收录了作者的提交。
 
@@ -30,8 +35,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0005-installer-ui.patch
-git add patches/0005-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0008-installer-ui.patch
+git add patches/0008-installer-ui.patch
 git diff --cached --stat
 ```
 

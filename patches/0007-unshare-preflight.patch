@@ -1,0 +1,240 @@
+From 30e5a1ed595e3328db4b20ea494e146737916124 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:17:29 +0800
+Subject: [PATCH] build: check unshare -r in preflight before downloading Apple
+ inputs
+
+image/system_disk.py and apfs-add-volumes.py invoke unshare -r to create
+APFS containers and volumes. On Ubuntu 24.04 where AppArmor defaults to
+kernel.apparmor_restrict_unprivileged_userns = 1, tools/build bundle
+--prebuilt auto passed preflight, downloaded and decrypted ~14 GiB of
+Apple DMGs, and only then failed with EPERM writing /proc/self/uid_map.
+
+Add unshare (util-linux) to preflight PROGRAMS, probe unshare -r true on
+Linux when unshare is installed, and mention the AppArmor sysctl only
+when that file reads 1. Add offline unit tests in tests/build/test_preflight.py.
+
+Downstream adaptation of 59df5e7763b0059c1e4a2c92668b194673f27c1a.
+Report the observed AppArmor setting without recommending a host-wide
+policy change. Check both the diagnostic and the absence of that advice.
+Exercise the prebuilt probe and missing-package message through check()
+instead of inspecting the program list.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/build/test_preflight.py    | 144 +++++++++++++++++++++++++++++++
+ tests/host-tests.toml            |   5 ++
+ tools/build-support/preflight.py |  18 ++++
+ 3 files changed, 167 insertions(+)
+ create mode 100644 tests/build/test_preflight.py
+
+diff --git a/tests/build/test_preflight.py b/tests/build/test_preflight.py
+new file mode 100644
+index 00000000..a3856b85
+--- /dev/null
++++ b/tests/build/test_preflight.py
+@@ -0,0 +1,144 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Offline tests for tools/build-support/preflight.py."""
++from pathlib import Path
++import runpy
++import subprocess
++import tempfile
++import tomllib
++import unittest
++from unittest.mock import patch
++
++REPO = Path(__file__).resolve().parents[2]
++PREFLIGHT = REPO / 'tools/build-support/preflight.py'
++
++
++def _load_preflight():
++    return runpy.run_path(str(PREFLIGHT))
++
++
++def _base_pin():
++    return tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
++
++
++class TestPreflightUnshare(unittest.TestCase):
++    def test_unshare_problems_passes_when_unshare_succeeds(self):
++        mod = _load_preflight()
++        ok = subprocess.CompletedProcess(['unshare', '-r', 'true'], 0, '', '')
++        with tempfile.TemporaryDirectory() as tmp:
++            sysctl = Path(tmp) / 'apparmor_restrict_unprivileged_userns'
++            sysctl.write_text('1\n')
++            with patch.object(subprocess, 'run', return_value=ok) as run:
++                self.assertEqual(mod['unshare_problems'](sysctl), [])
++            run.assert_called_once_with(['unshare', '-r', 'true'], capture_output=True, text=True)
++
++    def test_unshare_problems_mentions_apparmor_sysctl_when_restricted(self):
++        mod = _load_preflight()
++        fail = subprocess.CompletedProcess(
++            ['unshare', '-r', 'true'],
++            1,
++            '',
++            'unshare: write failed /proc/self/uid_map: Operation not permitted\n',
++        )
++        with tempfile.TemporaryDirectory() as tmp:
++            sysctl = Path(tmp) / 'apparmor_restrict_unprivileged_userns'
++            sysctl.write_text('1\n')
++            with patch.object(subprocess, 'run', return_value=fail):
++                problems = mod['unshare_problems'](sysctl)
++        self.assertEqual(len(problems), 1)
++        self.assertIn('unshare -r', problems[0])
++        self.assertIn('Operation not permitted', problems[0])
++        self.assertIn('kernel.apparmor_restrict_unprivileged_userns=1', problems[0])
++        self.assertNotIn('userns=0', problems[0])
++
++    def test_unshare_problems_omits_apparmor_hint_when_unrestricted_or_missing(self):
++        mod = _load_preflight()
++        fail = subprocess.CompletedProcess(
++            ['unshare', '-r', 'true'],
++            1,
++            '',
++            'unshare: unshare failed: Operation not permitted\n',
++        )
++        with tempfile.TemporaryDirectory() as tmp:
++            zero = Path(tmp) / 'zero'
++            zero.write_text('0\n')
++            missing = Path(tmp) / 'missing'
++            for sysctl in (zero, missing):
++                with self.subTest(sysctl=sysctl.name):
++                    with patch.object(subprocess, 'run', return_value=fail):
++                        problems = mod['unshare_problems'](sysctl)
++                    self.assertEqual(len(problems), 1)
++                    self.assertIn('unshare -r', problems[0])
++                    self.assertIn('Operation not permitted', problems[0])
++                    self.assertNotIn('apparmor_restrict_unprivileged_userns', problems[0])
++
++    def _run_check(self, *, platform_name, which_unshare, unshare_returncode):
++        mod = _load_preflight()
++        ns = mod['check'].__globals__
++        pin = _base_pin()
++        calls = []
++
++        def fake_which(name):
++            if name == 'unshare':
++                return '/usr/bin/unshare' if which_unshare else None
++            return f'/usr/bin/{name}'
++
++        def fake_run(cmd, *args, **kwargs):
++            calls.append(list(cmd))
++            if cmd == ['unshare', '-r', 'true']:
++                stderr = 'unshare: write failed /proc/self/uid_map: Operation not permitted\n' if unshare_returncode else ''
++                return subprocess.CompletedProcess(cmd, unshare_returncode, '', stderr)
++            if cmd == ['tar', '--version']:
++                return subprocess.CompletedProcess(cmd, 0, 'tar (GNU tar) 1.35\n', '')
++            if cmd[:2] == ['file', '-L']:
++                return subprocess.CompletedProcess(cmd, 0, 'ELF statically linked\n', '')
++            return subprocess.CompletedProcess(cmd, 0, '', '')
++
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            output = root / 'out'
++            inputs = root / 'in'
++            output.mkdir()
++            inputs.mkdir()
++            with (
++                patch.object(ns['sys'], 'platform', platform_name),
++                patch.object(ns['platform'], 'machine', return_value='x86_64'),
++                patch.object(ns['shutil'], 'which', side_effect=fake_which),
++                patch.object(ns['subprocess'], 'run', side_effect=fake_run),
++                patch.object(ns['os'], 'access', return_value=True),
++                patch.dict(ns, {
++                    'library': lambda _name: True,
++                    'apple_members': lambda _o, _i, _p: [],
++                    'free_gib': lambda path: (100.0, path),
++                }),
++            ):
++                problems = mod['check'](output, inputs, pin, lambda _p: '', prebuilt=True)
++        return problems, calls
++
++    def test_check_accepts_working_unshare_in_prebuilt(self):
++        problems, calls = self._run_check(platform_name='linux', which_unshare=True, unshare_returncode=0)
++        self.assertEqual(calls.count(['unshare', '-r', 'true']), 1)
++        self.assertFalse(any('unshare' in p for p in problems), problems)
++
++    def test_check_skips_unshare_probe_on_non_linux(self):
++        problems, calls = self._run_check(platform_name='darwin', which_unshare=True, unshare_returncode=1)
++        self.assertNotIn(['unshare', '-r', 'true'], calls)
++        self.assertFalse(any('unshare -r' in p for p in problems), problems)
++
++    def test_check_skips_unshare_probe_when_missing_from_path(self):
++        problems, calls = self._run_check(platform_name='linux', which_unshare=False, unshare_returncode=1)
++        self.assertNotIn(['unshare', '-r', 'true'], calls)
++        missing = [p for p in problems if 'not found' in p and 'unshare' in p]
++        self.assertEqual(len(missing), 1, problems)
++        self.assertIn('Debian/Ubuntu package util-linux', missing[0])
++        self.assertFalse(any('unshare -r' in p for p in problems), problems)
++
++    def test_check_reports_unshare_probe_failure_on_linux(self):
++        problems, calls = self._run_check(platform_name='linux', which_unshare=True, unshare_returncode=1)
++        self.assertIn(['unshare', '-r', 'true'], calls)
++        unshare_errs = [p for p in problems if 'unshare -r' in p]
++        self.assertEqual(len(unshare_errs), 1, problems)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/host-tests.toml b/tests/host-tests.toml
+index a1790676..d414dfd4 100644
+--- a/tests/host-tests.toml
++++ b/tests/host-tests.toml
+@@ -1068,6 +1068,11 @@ name = "build-keys"
+ paths = ["tests/build/test_build_keys.py", "tools/build", "tools/build-support/", "boards/", "boot/", "drivers/", "firmware/", "userland/"]
+ run = "python3 tests/build/test_build_keys.py"
+ 
++[[test]]
++name = "build-preflight"
++paths = ["tools/build-support/preflight.py", "tests/build/test_preflight.py"]
++run = "python3 -m unittest -v tests/build/test_preflight.py"
++
+ [[test]]
+ name = "gop-shot"
+ paths = ["userland/gop-shot/"]
+diff --git a/tools/build-support/preflight.py b/tools/build-support/preflight.py
+index 9ae86708..c23562a1 100644
+--- a/tools/build-support/preflight.py
++++ b/tools/build-support/preflight.py
+@@ -42,6 +42,7 @@ PROGRAMS = [
+     ('mformat', 'mtools', 'install bundle ESP image', True),
+     ('mmd', 'mtools', 'install bundle ESP image', True),
+     ('mcopy', 'mtools', 'install bundle ESP image', True),
++    ('unshare', 'util-linux', 'APFS image assembly', True),
+ ]
+ 
+ 
+@@ -86,6 +87,21 @@ def docker_problems(pin):
+     return []
+ 
+ 
++def unshare_problems(userns_sysctl=Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')):
++    """Check whether unprivileged `unshare -r` works (blocked by default on Ubuntu 24.04 AppArmor)."""
++    result = subprocess.run(['unshare', '-r', 'true'], capture_output=True, text=True)
++    if result.returncode == 0:
++        return []
++    reason = ((result.stderr.strip() or result.stdout.strip()).splitlines() or ['exit ' + str(result.returncode)])[-1]
++    hint = ''
++    try:
++        if userns_sysctl.read_text().strip() == '1':
++            hint = ' (host setting: kernel.apparmor_restrict_unprivileged_userns=1)'
++    except OSError:
++        pass
++    return [f'host: unshare -r failed ({reason}){hint} (APFS image assembly needs unprivileged user namespaces)']
++
++
+ def apple_members(output, inputs, pin):
+     """The pinned Apple members this build still has to download."""
+     lock = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
+@@ -134,6 +150,8 @@ def check(output, inputs, pin, digest, *, prebuilt=False):
+     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+         problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
+                         'enable virtualization and add the user to the kvm group)')
++    if sys.platform == 'linux' and shutil.which('unshare'):
++        problems += unshare_problems()
+ 
+     downloads = apple_members(output, inputs, pin)
+     if downloads:
