@@ -45,6 +45,20 @@ jobs:
         run: scripts/apply-patches
       - name: Test project scripts and the 256 GB layout
         run: python3 -m unittest discover -s tests -v
+      - name: Check system disk options and host prerequisites offline
+        working-directory: upstream
+        run: |
+          python3 tests/build/test_build_cache.py -v SystemDiskOptionsTest
+          python3 tests/build/test_preflight.py -v
+      - name: Test power source events with ASan and UBSan
+        working-directory: upstream
+        run: |
+          power=drivers/soc/power
+          python3 "$power/compile.py" --header boards/erhai/board.toml "$RUNNER_TEMP/ErhaiPowerBoard.h"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$power/tests/power-source" -I"$RUNNER_TEMP" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" \
+            "$power/tests/power-source/power_source.cpp" -o "$RUNNER_TEMP/power-source"
+          "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
       - name: Exercise updates, insufficient space and recovery with fake partitions
