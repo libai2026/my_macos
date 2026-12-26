@@ -33,7 +33,7 @@
 | [123511ea](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/123511ea2d5179cf0b958309323a27b7c0b23e06) | 暂缓 | Metal 空汇编处理需对应图形编译器和运行时验证。 |
 | [52275b23](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/52275b231fe6321b0566c56cbfff55e5313ed143) | 暂缓 | 片元重心坐标涉及图形编译与插值结果，现有安装环境测试不覆盖。 |
 | [b72876d1](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/b72876d1bfd75c59c6f1eef31f7c83d7c3530713) | 暂缓 | 拿起笔时限制至 120 Hz，需要笔、显示和用户程序共同切换。 |
-| [a0e8420c](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a0e8420cfc715f0d0b6f43e7f4b22e3a449b9034) | 暂缓 | 并行下载解析异常未完整传回主线程，分段重试退回整文件响应时可能重复写入。详见下文。 |
+| [a0e8420c](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a0e8420cfc715f0d0b6f43e7f4b22e3a449b9034) | 暂缓 | 并行下载解析异常未完整传回主线程，分段重试退回整文件响应时出现重复传输和进度多计。详见下文。 |
 | [a79fb7a4](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a79fb7a4679f1eb3995d5836eefc31c846b583b2) | 暂缓 | 相机、笔、并行下载与图形功能仍未纳入本版，暂不采用发布说明。 |
 | [9ba6be7d](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/9ba6be7d159a7f8611ff5d8bcb624494ca789f85) | 暂缓 | 触控看门狗复位后重新加载固件，当前 Nt36536 源码不能直接应用。 |
 | [efaf434b](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/efaf434b7120c3cc3df8fb6880653db12fa617b7) | 暂缓 | 防止截短静态画面的长帧，依赖 30 Hz 显示路径，需触控和刷新率切换测试。 |
@@ -57,8 +57,18 @@
 
 ## 并行下载为什么暂缓
 
-[上游 #681](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/681) 涉及单连接下载速度。审查两笔候选后，保留 v0.16.0 串行下载和既有校验。以下属于源码审查发现，尚未用模拟服务器逐一复现。
+[上游 #681](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/681) 涉及单连接下载速度。审查两笔候选后，保留 v0.16.0 串行下载和既有校验。
 
-1. `Piece.take` 解析 206 响应时假设 Content-Range 存在且总长能转成整数。线程只传递 OSError，其他异常可能被主线程漏报。最终文件校验仍然必要。
-2. 首段中断后若服务器返回 200，工作线程可能保留整个文件剩余内容。已排队的后续分段可能再次写入。没有范围支持时，单个线程的内存也可能随文件大小增长。
-3. 写入失败后还需验证其他下载线程能退出。下一轮先用本地模拟响应覆盖异常头、206 转 200、无长度、错误续传前缀和写入故障，再核对并发量、内存上限、请求次数与最终校验。
+在 v0.16.0 的独立副本中只应用 `a0e8420c` 和 `65739f14`，用 Python 的本机 HTTP 服务模拟发布文件。测试文件由 4 MiB 的 X 和 16 KiB 的 Y 组成，共 4,210,688 字节。保留原版 4 MiB 分片大小与重试逻辑，记录请求起点、传给 `Progress.add` 的增量和工作线程异常，在校验回调中比较 SHA-256。下表每种场景重复三次，结果一致。
+
+| 服务器行为 | 观测结果 |
+| --- | --- |
+| 正常返回 206 | 从 0 和 4,194,304 两处请求，计数和文件长度都正确，校验通过。 |
+| 首段只发送 65,536 字节就断开，下一段正常，首段续传时返回 200 和完整文件 | 尾部 16 KiB 重复传输。内部累计值先到 4,227,072，再回到 4,210,688。最终文件没有重复写入，校验通过。 |
+| 206 缺少 Content-Range | 工作线程抛出 AttributeError。校验回调收到空文件，校验失败，未生成目标文件。 |
+| 206 的 Content-Range 总长为非数字 | 工作线程抛出 ValueError，校验结果与上一项相同。 |
+| 暂停尾段响应，首次写入非空数据时模拟 ENOSPC | 调用方收到写入失败时，仍有一个线程在等尾段。恢复响应后该线程又接收了 16 KiB 才退出。 |
+
+首轮静态审查担心重复写入。复测后核对了 `download()` 的切片逻辑，后续分片会跳过已经写入的部分。内部计数短时多算，`Progress.add` 对回调值设有上限，无法据此推断界面显示超过 100%。异常响应实验表明，主线程只看到了校验失败，工作线程的原始错误没有传回。
+
+另外，仅用 `a0e8420c` 的实现运行无 Content-Length 回归测试时，工作线程触发了 TypeError。加入 `65739f14` 后通过。服务器忽略分段请求且已有错误的 4 KiB 前缀时，第二次完整下载通过校验。上述修复仍未覆盖异常响应的错误传递和写入失败后的线程退出。后续还需测量服务器忽略分段请求时的峰值内存。固定版本的下载逻辑保持不变。

@@ -52,6 +52,7 @@ git -C upstream rev-parse "$tag^{commit}"
 | --- | --- | --- | --- |
 | [v0.16.0-opd2409.1](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.1) | [7167f21](https://github.com/libai2026/my_macos/commit/7167f216ebf09bb58a2cd9ffa4f0a3eef683cfb6) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51918010590) |
 | [v0.16.0-opd2409.2](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.2) | [5072023](https://github.com/libai2026/my_macos/commit/5072023bb55678cd695e116797383ae35de26735) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51922616477) |
+| [v0.16.0-opd2409.3](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.3) | [5943c3a](https://github.com/libai2026/my_macos/commit/5943c3a2055e90a9927635ce8f57681a20c4d283) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51929177631) |
 
 1. 只回移上游修复时，用 PR 和本仓库提交号记录差异，保留原标签。上游发布新版本后，先按上节流程审查升级，移除已被新版本包含的补丁。
 2. 升级 PR 合入后，在同一笔 `main` 提交上确认 `check`、`preview`、`installer` 全部成功。仅通过 PR 检查或有任务跳过时，先运行完整构建。
