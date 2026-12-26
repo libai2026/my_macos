@@ -27,7 +27,8 @@ def preview(build, output):
         events = []
         for installed in (False, True):
             sample = next(s for s in samples if s['screen'] == 'welcome'
-                          and bool(s['installed']) == installed and not s['change'])
+                          and bool(s['installed']) == installed and not s['change'] and not s.get('update_check')
+                          and (not installed or s['installed']['finished']))
             state = 'maintenance' if installed else 'welcome'
             for model in ('OPD2413', 'OPD2415', 'OPD2409'):
                 device = dict(sample['device'], model=model, ram_gb=12, disk_gb=256,
@@ -37,6 +38,8 @@ def preview(build, output):
                                {'wait': 300}, {'tap': heading}, {'tap': model}, {'tap': '12 GB · 256 GB'}])
                 if model == 'OPD2409':
                     events.append({'shot': str(build / f'{state}-{lang}.ppm')})
+                    if installed:
+                        events.append({'tap': '检查新版本' if lang == 'zh' else 'Check for update'})
                     events.append({'tap': restart})
         # Tap 6 and 4 on the numeric keypad, then check both labels and the outgoing action.
         events.extend([dual, {'tap': '调整大小' if lang == 'zh' else 'Adjust sizes'},
@@ -50,7 +53,7 @@ def preview(build, output):
         run = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True,
                              input=''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events))
         actions = [json.loads(line) for line in run.stdout.splitlines()]
-        if actions != [{'action': 'reboot'}, {'action': 'reboot'},
+        if actions != [{'action': 'reboot'}, {'action': 'check_update'}, {'action': 'reboot'},
                        dict(action='layout', id='android-macos', region=dual['region'], sizes={'android': 64})]:
             raise ValueError(f'Unexpected {lang} installer actions: {actions}')
         # The headless frontend exits 3 when it cannot find an exact label.

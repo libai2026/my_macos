@@ -1,90 +1,43 @@
-From 2f7378b9478c6bfc6b5246171cfc35f8777adc41 Mon Sep 17 00:00:00 2001
-From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 16:36:35 +0800
-Subject: [PATCH] installer: restart from either welcome screen when the tablet
- is idle
+From ab53dbeeb3d454fc4bfc213fd78dc797e4f22881 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:12:28 +0800
+Subject: [PATCH] installer: guard welcome restart against stale and USB
+ actions
 
-Adapt the upstream restart action to the tagged touchscreen and reuse
-its existing action callback. Recheck the USB marker before restarting
-and reject stale requests outside welcome and done. Test both layouts,
-the busy worker, an intervening USB session and queued actions.
+Exercise both upstream restart buttons. Only restart from welcome or done and respect the computer session on welcome.
 
-Upstream eb9659ba89c3d1021c868fda248ccd9644bd151c by yzddmr6
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
  boot/installer/ui/test-protocol |  2 ++
- boot/installer/ui/ui.c          |  8 ++++++--
  tests/installer/test_tablet.py  | 21 +++++++++++++++++++++
  tools/installer/setup_server.py |  5 +++++
- 4 files changed, 34 insertions(+), 2 deletions(-)
+ 3 files changed, 28 insertions(+)
 
 diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
-index 00d85c55..d90e8063 100755
+index d60f72ee..0642ac55 100755
 --- a/boot/installer/ui/test-protocol
 +++ b/boot/installer/ui/test-protocol
-@@ -43,6 +43,7 @@ def main():
+@@ -54,6 +54,7 @@ def main():
                                           [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android']])
                 for step in (m, *({'tap': label} for label in labels))]
      feed = [
 +        first['welcome'], {'tap': '重启'}, welcome_installed, {'tap': '重启'},
          first['welcome'], {'tap': 'English'}, {'tap': '中文'}, {'tap': '开始'},
-         welcome_installed, {'tap': '重装 macOS'},
-         first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'}, {'tap': '返回'},
-@@ -78,6 +79,7 @@ def main():
+         welcome_installed, {'tap': '检查新版本'},
+         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
+@@ -105,6 +106,7 @@ def main():
                           input='\n'.join(lines) + '\n', text=True, capture_output=True)
      got = [json.loads(line) for line in run.stdout.splitlines()]
      want = [
 +        {'action': 'reboot'}, {'action': 'reboot'},
          {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
+         {'action': 'check_update'},
          {'action': 'mode', 'value': 'reinstall-macos'},
-         {'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US'}, {'action': 'back'},
-diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
-index 29abe28d..72052b56 100644
---- a/boot/installer/ui/ui.c
-+++ b/boot/installer/ui/ui.c
-@@ -38,7 +38,7 @@ enum {
-     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
-     S_CONFIRM_TITLE, S_CONFIRM_RESTORE, S_ERASE, S_KEEP,
-     S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
--    S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_REBOOT, S_REBOOT_ANDROID, S_REBOOT_IN, S_UNMARKED, S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY,
-+    S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_REBOOT_MENU, S_REBOOT, S_REBOOT_ANDROID, S_REBOOT_IN, S_UNMARKED, S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY,
-     S_POWEROFF, S_HOST_TITLE, S_HOST_NOTE, S_HOST_WAIT, S_COUNT
- };
- 
-@@ -113,6 +113,7 @@ static const char *const STR[S_COUNT][2] = {
-     [S_CHARGER] = { "请接上充电器，完成前不要关机。", "Keep the charger connected and do not power off until it finishes." },
-     [S_DONE] = { "安装完成", "Installation complete" },
-     [S_RESTORED] = { "已恢复 Android", "Android restored" },
-+    [S_REBOOT_MENU] = { "重启", "Restart" },
-     [S_REBOOT] = { "重启进入 macOS", "Restart into macOS" },
-     [S_REBOOT_ANDROID] = { "重启进入 Android", "Restart into Android" },
-     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
-@@ -423,6 +424,7 @@ static void build_welcome(const cJSON *m)
-         const cJSON *first = cJSON_GetArrayItem(modes, 0);
-         button(row, 520, 150, T(S_START), 1, on_mode, (void *)(cJSON_IsString(first) ? first->valuestring : "install"));
-         button(row, 360, 150, T(S_OTHER_LANG), 0, on_lang, NULL);
-+        button(row, 360, 150, T(S_REBOOT_MENU), 0, on_action, "reboot");
-     } else {
-         text(left, T(S_MAINTAIN), F128, C_FG, 1560);
-         layout_text(jstr(installed, "layout"), b, sizeof b);
-@@ -451,7 +453,9 @@ static void build_welcome(const cJSON *m)
-             lv_obj_set_pos(l, 56, 112);
-         }
-         box(left, 0, 0, 1, 12, -1, -1, 0, 0);
--        button(left, 360, 130, T(S_OTHER_LANG), 0, on_lang, NULL);
-+        lv_obj_t *row = stack(left, LV_FLEX_FLOW_ROW, 40);
-+        button(row, 360, 130, T(S_OTHER_LANG), 0, on_lang, NULL);
-+        button(row, 360, 130, T(S_REBOOT_MENU), 0, on_action, "reboot");
-     }
- 
-     lv_obj_t *card = box(root, 0, 0, 1192, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 32);
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index cd0460ea..49d5a08a 100644
+index 774eb12a..d15ce2ca 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -1390,6 +1390,27 @@ class Protocol(unittest.TestCase):
+@@ -1439,6 +1439,27 @@ class Protocol(unittest.TestCase):
          self.assertEqual((error['screen'], error['step']), ('error', 'check'))
          self.assertIn('erhai-net', error['detail'])
  
@@ -113,10 +66,10 @@ index cd0460ea..49d5a08a 100644
          sent, power = [], []
          make = mock.Mock()
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 3062cfa0..73b8bd9f 100644
+index 0f336c01..ab06b513 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -514,6 +514,11 @@ class Server(tablet.Events):
+@@ -590,6 +590,11 @@ class Server(tablet.Events):
          elif kind in ('back', 'retry'):
              self.back()
          elif kind in ('reboot', 'poweroff') and not self.stopping:

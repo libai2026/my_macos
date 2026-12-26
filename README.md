@@ -4,11 +4,11 @@
 
 目标机型为 **OPD2409，12 GB + 256 GB**。当前处于离线验证阶段，尚未在该配置上确认开机、触控、充电或恢复。请勿凭绿色构建状态刷机。
 
-**启动风险**　[上游发布后复测](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7097223c803309e8a0502406b485eb72861110bb)发现，v0.16.0 仍可能因 CPU 核心未唤醒，在开机后约一分钟内或首次睡眠后重启。尚未确认 OPD2409 上的发生频率。详见[逐项审查记录](docs/upstream-03aee499.md)。
+**启动与唤醒仍需实测。** v0.17.0 推迟了开机早期的 CPU 休眠，并改进蓝牙唤醒后的恢复。内存解压失败的根因仍未查明，电池供电时息屏掉电也没有排除。详见[逐项审查记录](docs/upstream-0.17.0.md)。
 
-本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，保留完整来源和许可。
+本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.17.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)，保留完整来源和许可。
 
-查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.16.0-opd2409.1` 为例，`v0.16.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
+查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
 ## Apple 权利声明与关停承诺
 
@@ -28,15 +28,15 @@ This independent community project has no affiliation with or endorsement from A
 
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
-| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、系统盘参数、备份 GPT、最小分区空间、触屏分区方案与中断恢复、欢迎页重启、软链接打包、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、中断恢复及启动分区写入失败 | 测试记录 |
+| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、系统盘参数、备份 GPT、最小分区空间、触屏分区方案与中断恢复、欢迎页重启、软链接打包、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、安装环境自更新、启动与 ESP 恢复失败、蓝牙与 USB 休眠、CPU 空闲与唤醒策略 | 测试记录 |
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、调整大小页和 USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，8 张模拟截图保留 7 天 |
 | `installer` | 在主分支同时执行预览和 ARM64 安装环境编译 | 摘要记录大小和 SHA-256，不上传镜像 |
 
-主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
+主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 
 更新事务测试使用上游的 OPD2413 模拟分区。OPD2409 的容量测试和界面预览独立运行。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
 
-**定制安装器的在线更新尚未验证。** 安装器需要补齐本地环境时，默认从上游下载 `installer.img`。如果下载镜像与运行中的定制环境不匹配，安装器会拒绝使用。详见[补丁来源与验证范围](patches/README.md)。
+**定制安装器的在线更新尚未验证。** 维护页的「检查新版本」查询上游发布。确认更新安装环境后，下一次启动可能使用上游原版，失去本仓库的定制改动。 安装器需要补齐本地环境时，默认从上游下载 `installer.img`。如果下载镜像与运行中的定制环境不匹配，安装器会拒绝使用。详见[补丁来源与验证范围](patches/README.md)。
 
 ## 触屏安装器能做什么
 
@@ -54,11 +54,11 @@ This independent community project has no affiliation with or endorsement from A
 
 ## 已安装 macOS 后核对版本
 
-把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v0.16.0。
+把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v0.17.0。
 
 ```sh
 sh pad-status
-sh pad-status --expect 99d7077fe9ae
+sh pad-status --expect 8ba1bacd308c
 ```
 
 脚本不需要管理员权限，不联网，不写分区。它只输出系统与固件版本、上游提交号、CPU 核数、系统报告的内存字节数和电量。可在更新前后分别保存输出，用 `diff -u before.txt after.txt` 对比。不要公开未经检查的设备报告。
@@ -78,4 +78,4 @@ python3.12 tests/test_opd2409.py -v
 
 仅在需要本地复查分区计算时运行最后一行。上游的 256 GB 预设使用 60,817,408 个 4096 字节扇区，实际设备可能不同。首次安装需要解锁引导程序并清空数据，先核对型号、ColorOS 完整版本、启动条件与备份恢复方案。请勿上传设备序列号、账户、分区转储或完整日志。
 
-本仓库自行编写的文件按 [GPL-2.0-only](LICENSE) 发布。子模块保留上游各文件的许可证，详见 [NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/NOTICE)。
+本仓库自行编写的文件按 [GPL-2.0-only](LICENSE) 发布。子模块保留上游各文件的许可证，详见 [NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/NOTICE)。

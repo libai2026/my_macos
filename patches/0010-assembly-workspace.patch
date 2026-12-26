@@ -1,66 +1,31 @@
-From edb9ea613d5b2dbbc694a3715be7b0bf6ea6c53a Mon Sep 17 00:00:00 2001
-From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 18:01:20 +0800
-Subject: [PATCH] installer: leave room for downloads on the smallest macOS
- partition
+From ac612668133eb1f9b7e3ddf6e8b70a1e50f9a2a7 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:12:28 +0800
+Subject: [PATCH] assembly: reject undersized partitions before opening for
+ write
 
-Cap the workspace after subtracting the bitmap, header and scratch space.
-Check the board minimum before allowing any device writes. Adapt the test
-to the tagged layout config, which predates the touchscreen size picker.
-Keep the separate UI and its documentation out of this backport.
+Check the configured minimum and verify the exact workspace and scratch boundaries at the minimum and at 221 GiB.
 
-Upstream 8cbc202725c5405303e51d6f6a4baa6a322665d9 by yzddmr6
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- docs/ARCHITECTURE.en.md             |  2 +-
- docs/ARCHITECTURE.md                |  2 +-
- tests/image/test_tablet_assembly.py | 25 +++++++++++++++++++++++++
- tools/build-support/tablet.py       | 22 ++++++++++++++--------
- 4 files changed, 41 insertions(+), 10 deletions(-)
+ tests/image/test_tablet_assembly.py | 19 +++++++++++++++++--
+ tools/build-support/tablet.py       |  3 +++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
 
-diff --git a/docs/ARCHITECTURE.en.md b/docs/ARCHITECTURE.en.md
-index 2b2c7636..d041fb4a 100644
---- a/docs/ARCHITECTURE.en.md
-+++ b/docs/ARCHITECTURE.en.md
-@@ -194,7 +194,7 @@ Both backends take the same checks, partition plan and write steps of `tools/ins
- The tablet has no room for a whole system disk image, so the disk is assembled directly on the `macos` partition. The partition holds the system disk's store (header, bitmap, pages; see [System disk](#system-disk)); the installer maps the page area after the header and bitmap as a loop device and runs the host's assembly steps on it:
- 
- 1. the header is written as zeros first, so a store stopped midway is never opened by the driver;
--2. the **workspace** [0, W) (W = 40 GiB; 26C91 with the default account ends at about 22.2 GiB) is zeroed: first by punching a hole with `fallocate` (which the kernel guarantees reads back as zeros), and by writing zeros with `BLKZEROOUT` where the device does not support that; the main container grows only within W;
-+2. the **workspace** [0, W) (W = 40 GiB, or on a small partition what is left after 24 GiB for the scratch area; 26C91 with the default account ends at about 22.2 GiB) is zeroed: first by punching a hole with `fallocate` (which the kernel guarantees reads back as zeros), and by writing zeros with `BLKZEROOUT` where the device does not support that; the main container grows only within W;
- 3. the **scratch area** for the downloads is a temporary ext4 at the end of the partition, [W, end) (at least 24 GiB). Apple's OS image is decrypted as it is downloaded straight to the main container's place on the system disk, with no intermediate file;
- 4. after the assembly the scratch area goes, the container grows to the whole partition and the end of the partition table is written, and the pages this step wrote are recorded;
- 5. `apfsck` checks both containers;
-diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
-index 920afe74..2ea5d99e 100644
---- a/docs/ARCHITECTURE.md
-+++ b/docs/ARCHITECTURE.md
-@@ -194,7 +194,7 @@ GPU 有两条环。WindowServer 的任务和它在等的任务走第一条，其
- 平板上没有放得下整块系统盘映像的地方，所以直接在 `macos` 分区上组装。分区里是系统盘的“存储”（头块、位图、各页，见[系统盘](#系统盘)），安装器把头块和位图之后的页区映射成 loop 设备，在上面跑和主机相同的组装步骤：
- 
- 1. 先把头块写成零，中途停下的存储不会被驱动打开；
--2. **工作区** [0, W)（W = 40 GiB，26C91 加默认账户的数据止于约 22.2 GiB）先清零：先用 `fallocate` 打洞（内核保证读回为零），设备不支持时用 `BLKZEROOUT` 写零；主容器只扩到 W 以内；
-+2. **工作区** [0, W)（W = 40 GiB，分区小的时候是给下载区留足 24 GiB 之后剩下的；26C91 加默认账户的数据止于约 22.2 GiB）先清零：先用 `fallocate` 打洞（内核保证读回为零），设备不支持时用 `BLKZEROOUT` 写零；主容器只扩到 W 以内；
- 3. **临时下载区**放在分区尾部 [W, 末尾) 的一个临时 ext4 上（至少 24 GiB）。Apple 的 OS 映像下载后直接解密写到主容器在系统盘上的位置，不落中间文件；
- 4. 组装完删掉下载区，把容器扩到整个分区并补写分区表尾，记下这一步写过的页；
- 5. `apfsck` 检查两个容器；
 diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
-index a5600037..04b5bd27 100644
+index b10b6dea..999c5617 100644
 --- a/tests/image/test_tablet_assembly.py
 +++ b/tests/image/test_tablet_assembly.py
-@@ -47,6 +47,31 @@ class StoreCommit(unittest.TestCase):
-             self.assertEqual(read([0])[0], system_disk.store_header(pages, present))
- 
- 
-+class Workspace(unittest.TestCase):
-+    def test_the_least_partition_holds_the_disk_and_the_downloads(self):
-+        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['CFG']['macos_gib']
-+        for gib in (least, 221):
-+            size = gib << 30
-+            first, workspace = TABLET['workspace_of'](size, system_disk.store_pages(size))
+@@ -51,13 +51,28 @@ class Workspace(unittest.TestCase):
+     def test_the_least_partition_holds_the_disk_and_the_downloads(self):
+         least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['LEAST_GIB']['macos']
+         for gib in (least, 221):
+             size = gib << 30
+             first, workspace = TABLET['workspace_of'](size, system_disk.store_pages(size))
+-            self.assertGreaterEqual(size - (first + workspace) * PAGE, TABLET['SCRATCH'])
 +            self.assertEqual(first, 1 + system_disk.bitmap_blocks(system_disk.store_pages(size)))
+             self.assertGreater(workspace * PAGE, 32 << 30)   # macOS with the default account ends at 22.2 GiB
+-        self.assertEqual(workspace * PAGE, TABLET['WORKSPACE'])
 +            tail = size - (first + workspace) * PAGE
 +            self.assertGreaterEqual(tail, TABLET['SCRATCH'])
 +            if gib == least:
@@ -69,7 +34,7 @@ index a5600037..04b5bd27 100644
 +                self.assertEqual(workspace * PAGE, TABLET['WORKSPACE'])
 +
 +    def test_undersized_partition_is_rejected_before_opening_for_write(self):
-+        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['CFG']['macos_gib']
++        least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['LEAST_GIB']['macos']
 +        with tempfile.TemporaryDirectory() as out, \
 +                mock.patch.object(system_disk, 'size_of', return_value=(least << 30) - PAGE), \
 +                mock.patch('subprocess.run') as command, mock.patch('os.open') as opened:
@@ -77,69 +42,26 @@ index a5600037..04b5bd27 100644
 +                TABLET['assemble']('fake-device', 'macos', None, out, out=out)
 +            command.assert_not_called()
 +            opened.assert_not_called()
-+
-+
+ 
+ 
  class PartitionTableEnd(unittest.TestCase):
      def test_whole_pages_of_the_backup(self):
          logical = 64 << 30
 diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
-index d556a9e5..b2cfb541 100644
+index f8822519..82ad6841 100644
 --- a/tools/build-support/tablet.py
 +++ b/tools/build-support/tablet.py
-@@ -7,11 +7,11 @@ The partition holds the disk as its store (image/system_disk.py): block 0 the he
- at block 1 + bitmap blocks + i. Its page area is a loop device here, and the build writes the disk there the way it writes
- disk.img on a host (apfs_vm.Local runs the jobs on this kernel), with two differences that keep the store's pages the host's:
- 
--- pages [0, WORKSPACE) of the disk are zeroed first and the main container grows only to them while it is filled; the downloads
-+- pages [0, workspace) of the disk are zeroed first and the main container grows only to them while it is filled; the downloads
-   live in a scratch ext4 on the rest of the partition, which the container does not reach. A later attempt on the same
-   geometry for the same macOS build mounts it again (MARKER), so a failed installation does not download again;
- - when the scratch filesystem is gone, system_disk.finish grows the container to the whole partition and writes the end of the
--  partition table, and the bitmap marks [0, WORKSPACE) and the pages finish wrote. A clear bit reads as zero, as a hole of
-+  partition table, and the bitmap marks [0, workspace) and the pages finish wrote. A clear bit reads as zero, as a hole of
-   disk.img does. The bitmap is written before the header, which comes last, as store_image and store_header_image write them.
- 
- Beside an installed system (assemble_beside), the new disk is a small one of its own, whole, in blocks that are free in the
-@@ -49,7 +49,7 @@ import system_disk  # noqa: E402
- import trust_gate  # noqa: E402
- 
- PAGE, MIB, GIB = 4096, 1 << 20, 1 << 30
--# The pages the system disk fills before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
-+# Upper bound for the workspace before finish(): macOS 27.3.1's (26C91) with the default account ends 22.2 GiB into the disk.
- WORKSPACE = 40 * GIB
- # The scratch filesystem: Apple's encrypted OS image (10.5 GiB), the OS cryptex encrypted and plain (5.0 GiB), the rest of the
- # Apple files and the prebuilt archives unpacked (under 1 GiB), the scan's outputs and the filesystem's own.
-@@ -578,6 +578,15 @@ def macos_build():
+@@ -617,10 +617,13 @@ def macos_build():
      return _build()['PIN']['desktop_collection']['build']
  
  
-+def workspace_of(partition_bytes, pages):
-+    """The store's first page on the partition and the pages from it to assemble in, which leave SCRATCH after them."""
+ def workspace_of(partition_bytes, pages):
+     """The store's first page on the partition and the pages from it to assemble in, which leave SCRATCH after them."""
 +    least = runpy.run_path(str(REPO / 'tools/board.py'))['CONFIG']['installer']['macos_gib']
 +    if partition_bytes < least * GIB:
 +        raise ValueError(f'The macos partition needs at least {least} GiB')
-+    first = 1 + system_disk.bitmap_blocks(pages)
-+    return first, min(WORKSPACE, partition_bytes - first * PAGE - SCRATCH) // PAGE
-+
-+
+     first = 1 + system_disk.bitmap_blocks(pages)
+     return first, min(WORKSPACE, partition_bytes - first * PAGE - SCRATCH) // PAGE
+ 
+ 
  def assemble(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS, **sources):
-     """Download the Apple files and the prebuilt archives and assemble the system disk on the macos partition DEVICE (a
-     block device) for install layout LAYOUT; RECIPE: a recipe file as tools/build --recipe takes, None for the default
-@@ -592,15 +601,12 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
-     partition_bytes = system_disk.size_of(partition)
-     pages = system_disk.store_pages(partition_bytes)
-     logical = pages * PAGE
--    first = 1 + system_disk.bitmap_blocks(pages)
--    workspace = min(WORKSPACE, logical) // PAGE
-+    first, workspace = workspace_of(partition_bytes, pages)
-     _, main = system_disk.geometry(logical)
-     grown = (workspace * PAGE - main[0]) // CHUNK * CHUNK
-     tail = partition_bytes - (first + workspace) * PAGE
--    if tail < SCRATCH:
--        raise ValueError(f'the macos partition of {partition_bytes} bytes leaves {tail} for the downloads, {SCRATCH} needed')
-     stats = dict(partition_bytes=partition_bytes, logical=logical, workspace=workspace * PAGE, grown=grown)
--    # No header (a store stopped from here on does not open), [0, WORKSPACE) zeros, the scratch filesystem on the rest.
-+    # No header (a store stopped from here on does not open), [0, workspace) zeros, the scratch filesystem on the rest.
-     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only
-     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
-     try:

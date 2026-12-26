@@ -23,7 +23,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
     steps:
@@ -67,12 +67,35 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
+      - name: Check Bluetooth, USB and kernel sleep policies with host fixtures
+        working-directory: upstream
+        shell: python
+        run: |
+          import os, subprocess, tempfile, tomllib
+          from pathlib import Path
+
+          suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
+          tests = {case['name']: case for case in suite}
+          for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
+                       'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics'):
+              print(f'Running {name}', flush=True)
+              with tempfile.TemporaryDirectory() as out:
+                  subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],
+                                 check=True, env=dict(os.environ, OUT=out))
+      - name: Check boot payloads and offline release asset transfers
+        working-directory: upstream
+        run: |
+          python3 tests/boot/test_boot_compose.py -v
+          python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools
           python3 upstream/tests/installer/test_tablet.py -v \
-            Protocol \
+            Protocol BootRollback SelfUpdate \
+            TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
+            TabletFlows.test_update_rehooks_boot_a_with_the_installer_boot_version \
+            TabletFlows.test_a_stop_before_the_mark_resumes_with_it \
             TabletFlows.test_another_layout_stopped_before_its_esp_can_still_go_back \
             TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others \
             TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
@@ -82,6 +105,9 @@ jobs:
             TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
           python3 upstream/tests/installer/test_install.py -v \
             Acceptance.test_installer_pack_native_stages_esp_for_macos_and_linux_layouts \
+            Acceptance.test_update_boot_a_rollback_and_readback_failure \
+            Acceptance.test_update_goes_on_after_it_was_cut_off_with_boot_a_in_hand \
+            Acceptance.test_update_refuses_an_unfinished_boot_a_without_this_tablets_backup \
             Acceptance.test_update_boot_rolls_back_on_oserror
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'

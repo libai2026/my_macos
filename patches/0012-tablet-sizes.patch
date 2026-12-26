@@ -1,702 +1,20 @@
-From ff50a3bbe2861e7e6ae14a8e52800120eb5c8d34 Mon Sep 17 00:00:00 2001
-From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 17:54:33 +0800
-Subject: [PATCH] installer: choose system sizes on the touchscreen for a clean
- install
+From c609efd20b3d14a4fc2e4a7f3cc3bdd5f5655266 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:13:21 +0800
+Subject: [PATCH] installer: isolate layout choices from maintenance and
+ self-update
 
-Carry the size editor, planner integration, resume checks and protocol
-tests together. Use the currently displayed option for omitted sizes,
-reject invalid overrides and preserve the table on update or reinstall.
-Adapt to the tagged installer without importing self-update. Exercise
-OPD2409 256 GB combinations, Back and missing or invalid fields.
+Validate the displayed integer sizes before starting a transaction. Ignore saved state on a different GPT and clear layout and account when leaving an installation for a release check.
 
-The layout.py changes retain GPL-2.0-only. The other files retain
-BSD-2-Clause-Patent. Size documentation is adapted from 8cbc2027.
-
-Upstream d7aff8f2edccd2b8fd72963f6c1c68cc58cc4231 by yzddmr6
-Upstream 8cbc202725c5405303e51d6f6a4baa6a322665d9 by yzddmr6
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- boot/installer/ui/main.c        |   6 +-
- boot/installer/ui/samples.jsonl |   2 +-
- boot/installer/ui/test-protocol |  24 ++-
- boot/installer/ui/ui.c          | 298 ++++++++++++++++++++++++++++----
- docs/AGENT-INSTALL.en.md        |   2 +-
- docs/AGENT-INSTALL.md           |   2 +-
- docs/ARCHITECTURE.en.md         |   2 +-
- docs/ARCHITECTURE.md            |   2 +-
- docs/BUILD.en.md                |   2 +-
- docs/BUILD.md                   |   2 +-
- docs/FAQ.en.md                  |   2 +-
- docs/FAQ.md                     |   2 +-
- docs/INSTALL.en.md              |   8 +-
- docs/INSTALL.md                 |   6 +-
- tests/installer/test_tablet.py  | 142 +++++++++++++--
- tools/installer/layout.py       |   8 +
- tools/installer/setup_server.py |  73 +++++---
- tools/installer/tablet.py       |  21 ++-
- 18 files changed, 506 insertions(+), 98 deletions(-)
+ tests/installer/test_tablet.py  | 128 +++++++++++++++++++++++++++++---
+ tools/installer/setup_server.py |  21 ++++--
+ tools/installer/tablet.py       |  13 ++--
+ 3 files changed, 141 insertions(+), 21 deletions(-)
 
-diff --git a/boot/installer/ui/main.c b/boot/installer/ui/main.c
-index 7f0d2eb2..677a0367 100644
---- a/boot/installer/ui/main.c
-+++ b/boot/installer/ui/main.c
-@@ -3,7 +3,7 @@
-  * stdin and reads one JSON action per line from stdout.
-  *
-  * Without --headless it draws on /dev/fb0 and reads touch from evdev. With --headless it renders
-- * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"release":1},
-+ * into memory and also takes test lines on stdin: {"tap":[x,y]}, {"press":[x,y]}, {"move":[x,y]}, {"release":1},
-  * {"tap":"label"}, {"press":"label"},
-  * {"wait":ms} and {"shot":"file.ppm"}; time then advances only through them. */
- #include <errno.h>
-@@ -106,6 +106,10 @@ static int test_line(cJSON *j)
-             ptr_down = 0;
-             advance(100);
-         }
-+    } else if ((v = cJSON_GetObjectItem(j, "move"))) {
-+        ptr_pt.x = cJSON_GetArrayItem(v, 0)->valueint;
-+        ptr_pt.y = cJSON_GetArrayItem(v, 1)->valueint;
-+        advance(100);
-     } else if (cJSON_GetObjectItem(j, "release")) {
-         ptr_down = 0;
-         advance(100);
-diff --git a/boot/installer/ui/samples.jsonl b/boot/installer/ui/samples.jsonl
-index 8bed1caf..45ca1d63 100644
---- a/boot/installer/ui/samples.jsonl
-+++ b/boot/installer/ui/samples.jsonl
-@@ -2,7 +2,7 @@
- {"screen":"welcome","device":{"model":"OPD2413","ram_gb":16,"disk_gb":512,"battery":54,"charging":false,"systems":["android","linux","macos"]},"version":"0.14.0","macos":"27.3 (26C62)","installed":{"version":"0.13.1","layout":"android-linux-macos","finished":true},"modes":["update","reinstall-macos","install","restore-android"],"change":null}
- {"screen":"welcome","device":{"model":"OPD2413","ram_gb":16,"disk_gb":512,"battery":54,"charging":false,"systems":["android","linux","macos"]},"version":"0.14.0","macos":"27.3.1 (26C91)","installed":{"version":"0.13.1","layout":"android-linux-macos","finished":true},"modes":["update","reinstall-macos","install","restore-android"],"change":{"from":"27.3 (26C62)","to":"27.3.1 (26C91)","gib":24}}
- {"screen":"welcome","device":{"model":"OPD2413","ram_gb":16,"disk_gb":512,"battery":54,"charging":false,"systems":["android","linux","macos"]},"version":"0.14.0","macos":"27.3 (26C62)","installed":{"version":null,"layout":"android-linux-macos","finished":false},"modes":["install","restore-android"],"change":null}
--{"screen":"layouts","disk_gb":512,"options":[{"id":"android-macos","parts":[["android",16],["macos",443]]},{"id":"android-linux-macos","parts":[["android",16],["linux",128],["macos",315]]},{"id":"macos","parts":[["android",4],["macos",455]]},{"id":"linux-macos","parts":[["android",4],["linux",128],["macos",327]]}],"selected":"android-macos","region":"zh_CN","regions":["zh_CN","zh_TW","en_US","en_GB","ja_JP","ko_KR"]}
-+{"screen":"layouts","disk_gb":512,"options":[{"id":"macos","parts":[["macos",442,64]]},{"id":"android-macos","parts":[["android",16,16],["macos",442,64]]},{"id":"linux-macos","parts":[["linux",221,61],["macos",221,64]]},{"id":"android-linux-macos","parts":[["android",16,16],["linux",221,61],["macos",221,64]]}],"selected":"android-macos","region":"zh_CN","regions":["zh_CN","zh_TW","en_US","en_GB","ja_JP","ko_KR"]}
- {"screen":"account","error":null}
- {"screen":"account","error":"user"}
- {"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"auth","download_gib":13.0}
-diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
-index d90e8063..9a6c4e3c 100755
---- a/boot/installer/ui/test-protocol
-+++ b/boot/installer/ui/test-protocol
-@@ -19,6 +19,12 @@ def key(row, x):
-     return {'tap': [x, 1250 + row * 196 + 88]}
- 
- 
-+def digits(number):
-+    """Taps on the keys of the sizes screen: at (1046, 1210), four rows of 165 px 20 px apart, three keys of 420 px."""
-+    return [{'tap': [1700 + 440 * ((int(d) - 1) % 3 - 1), 1292 + (int(d) - 1) // 3 * 185]} for d in number]
-+
-+
-+BACKSPACE = {'tap': [1360, 1847]}
- PASSWORD = {'tap': [2356, 540]}
- PROXY = {'tap': [2506, 790]}
- 
-@@ -38,6 +44,9 @@ def main():
-     errors = [m for m in samples if m['screen'] == 'error']
-     reserved = [m for m in samples if m.get('reserved')]
-     changes = [m for m in samples if m.get('change')]
-+    layouts = first['layouts']
-+    fixed = dict(layouts, options=[{'id': 'android-macos', 'parts': [['android', 128, None], ['macos', 330, None]]}],
-+                 selected='android-macos')
-     # A tap on a label that is not on the screen ends the run.
-     restore = [step for m, labels in zip([m for m in samples if m.get('mode') == 'restore-android'],
-                                          [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android']])
-@@ -46,7 +55,15 @@ def main():
-         first['welcome'], {'tap': '重启'}, welcome_installed, {'tap': '重启'},
-         first['welcome'], {'tap': 'English'}, {'tap': '中文'}, {'tap': '开始'},
-         welcome_installed, {'tap': '重装 macOS'},
--        first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'}, {'tap': '返回'},
-+        first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'},
-+        {'tap': '调整大小'}, {'press': [310, 620]}, {'move': [984, 900]}, {'release': 1}, {'tap': '120 GB'}, {'tap': '117 GB'},
-+        # Continue does nothing while the number is out of range.
-+        *digits('1'), {'tap': '继续'}, BACKSPACE, *digits('99'), {'tap': '239 GB'},
-+        {'tap': '继续'}, {'press': [1600, 620]}, {'move': [5000, 620]}, {'release': 1}, {'tap': '274 GB'}, {'tap': '返回'},
-+        {'tap': 'Android 120 GB  ·  Ubuntu 274 GB  ·  macOS 64 GB'}, {'tap': '继续'},
-+        {'tap': 'Ubuntu + macOS'}, {'tap': 'Android + Ubuntu + macOS'},
-+        {'tap': 'Android 16 GB  ·  Ubuntu 221 GB  ·  macOS 221 GB'}, {'tap': '返回'},
-+        fixed, {'tap': '继续'}, layouts, {'tap': 'macOS'}, {'tap': '继续'},
-         first['account'], key(2, 357), {'tap': [2400, 470]}, key(0, 340),
-         {'tap': [2400, 670]}, key(0, 340), {'tap': '继续'},
-         dict(first['account'], error='password'), {'tap': '使用默认账户'},
-@@ -72,6 +89,7 @@ def main():
-         *restore, errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
-         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
-         {'screen': 7}, 'not json', '[1,2]',
-+        {'screen': 'layouts', 'selected': 'x', 'options': [{'id': 'x', 'parts': [5, ['macos'], ['a', 'b', 'c'], ['macos', 1, 9]] * 2}]},
-         {'screen': 'progress', 'percent': 'x', 'steps': [{'id': None}, 5, {'state': 'active', 'total_bytes': 1e12}]},
-     ]
-     lines = [m if isinstance(m, str) else json.dumps(m, ensure_ascii=False) for m in feed]
-@@ -82,7 +100,9 @@ def main():
-         {'action': 'reboot'}, {'action': 'reboot'},
-         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
-         {'action': 'mode', 'value': 'reinstall-macos'},
--        {'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US'}, {'action': 'back'},
-+        *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}
-+          for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},
-+        {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN'},
-         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
-         {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
-         {'action': 'back'}, {'action': 'confirm'},
-diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
-index 72052b56..c2197f50 100644
---- a/boot/installer/ui/ui.c
-+++ b/boot/installer/ui/ui.c
-@@ -2,6 +2,7 @@
- /* Screens of the installer. Geometry is in pixels of the 3392x2400 panel (274x193 mm, about
-  * 12.4 px/mm): touch targets are at least 120 px (about 9.7 mm). Colours and face follow the
-  * boot menu (firmware/boot-manager/UiPicker.c mPal, Noto Sans CJK SC). */
-+#include <stdint.h>
- #include <stdio.h>
- #include <stdlib.h>
- #include <string.h>
-@@ -32,7 +33,8 @@
- enum {
-     S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
-     S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
--    S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
-+    S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
-+    S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
-     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
-     S_WIFI_NEED, S_SCAN, S_NO_NETWORKS, S_OPEN, S_NETWORK, S_PICK_NETWORK, S_PASSWORD, S_SHOW, S_HIDE,
-     S_PROXY, S_PROXY_HINT, S_CONNECT, S_CONNECTING, S_ERR_AUTH, S_ERR_DHCP, S_ERR_DNS, S_ERR_PROXY, S_ERR_TIMEOUT,
-@@ -61,6 +63,12 @@ static const char *const STR[S_COUNT][2] = {
-     [S_UNFINISHED] = { "上次没有装完 · %s", "Not finished last time · %s" },
-     [S_THIS_RELEASE] = { "本版 %s · macOS %s", "This release %s · macOS %s" },
-     [S_LAYOUT_TITLE] = { "选择布局", "Choose a layout" },
-+    [S_RESIZE] = { "调整大小", "Adjust sizes" },
-+    [S_RESIZE_TITLE] = { "分配空间", "Divide the storage" },
-+    [S_RESIZE_NOTE] = { "拖动分隔条，或选一个系统输入数字，其余归 macOS。",
-+                        "Drag a divider, or choose a system and enter its size. macOS takes the rest." },
-+    [S_RANGE] = { "%d–%d GB", "%d–%d GB" },
-+    [S_REST] = { "其余空间", "The rest" },
-     [S_REGION] = { "语言与地区", "Language and region" },
-     [S_CONTINUE] = { "继续", "Continue" },
-     [S_BACK] = { "返回", "Back" },
-@@ -320,6 +328,11 @@ static void frame(void)
- static cJSON *cur;
- static char cur_screen[32];
- static char sel_layout[64], sel_region[16];
-+/* The systems of the selected layout, in the order of their partitions: what each gets, and the least it can. macOS is the last. */
-+static struct { const char *id; int gb, least; } share[3];
-+static int shares, resizable, resizing;
-+/* The system whose number the keys enter, the number, and whether the next key starts it anew. */
-+static int entered, entry, entry_whole;
- #define FIELD_MAX 128
- static char sel_ssid[128], tried_ssid[128], psk[FIELD_MAX], proxy[FIELD_MAX];
- static int psk_shown, kb_mode, typing_proxy;
-@@ -491,9 +504,33 @@ static uint32_t part_color(const char *id)
-     return 0x3A3F4A;
- }
- 
-+static void select_layout(const cJSON *m, const char *id)
-+{
-+    const cJSON *opt, *p;
-+    snprintf(sel_layout, sizeof sel_layout, "%s", id);
-+    shares = resizing = 0;
-+    cJSON_ArrayForEach(opt, cJSON_GetObjectItemCaseSensitive(m, "options")) {
-+        if (!jstr(opt, "id") || strcmp(jstr(opt, "id"), sel_layout))
-+            continue;
-+        cJSON_ArrayForEach(p, cJSON_GetObjectItemCaseSensitive(opt, "parts")) {
-+            const cJSON *system = cJSON_GetArrayItem(p, 0), *gb = cJSON_GetArrayItem(p, 1), *least = cJSON_GetArrayItem(p, 2);
-+            if (shares == 3 || !cJSON_IsString(system) || !cJSON_IsNumber(gb))
-+                break;
-+            share[shares].id = system->valuestring;
-+            share[shares].gb = gb->valueint;
-+            share[shares++].least = cJSON_IsNumber(least) ? least->valueint : gb->valueint;
-+        }
-+    }
-+    resizable = 0;
-+    for (int i = 0; shares > 1 && i < shares; i++)
-+        resizable |= share[i].gb > share[i].least;
-+}
-+
- static void on_layout(lv_event_t *e)
- {
--    snprintf(sel_layout, sizeof sel_layout, "%s", (const char *)lv_event_get_user_data(e));
-+    const char *id = lv_event_get_user_data(e);
-+    if (strcmp(id, sel_layout))
-+        select_layout(cur, id);
-     redraw();
- }
- 
-@@ -503,15 +540,198 @@ static void on_region(lv_event_t *e)
-     redraw();
- }
- 
-+static int entry_fits(void);
-+
- static void on_layout_go(lv_event_t *e)
- {
-     (void)e;
--    send_action("layout", "id", sel_layout, "region", sel_region);
-+    if (resizing && !entry_fits())
-+        return;
-+    cJSON *m = cJSON_CreateObject();
-+    cJSON_AddStringToObject(m, "action", "layout");
-+    cJSON_AddStringToObject(m, "id", sel_layout);
-+    cJSON_AddStringToObject(m, "region", sel_region);
-+    if (resizable) {
-+        cJSON *sizes = cJSON_AddObjectToObject(m, "sizes");
-+        for (int i = 0; i < shares - 1; i++)
-+            cJSON_AddNumberToObject(sizes, share[i].id, share[i].gb);
-+    }
-+    ui_send(m);
-+}
-+
-+/* ---- sizes ---- */
-+
-+#define BAR_Y 520
-+#define BAR_W (W - 2 * M)
-+#define SNAP_GB 8
-+
-+static lv_obj_t *part_bar[3], *divider[2], *part_number[3], *part_range[3], *size_go;
-+static int dragged;
-+
-+static int total_gb(void)
-+{
-+    int all = 0;
-+    for (int i = 0; i < shares; i++)
-+        all += share[i].gb;
-+    return all;
-+}
-+
-+/* The most a system can be given: all that macOS can spare. */
-+static int most_gb(int i)
-+{
-+    return share[i].gb + share[shares - 1].gb - share[shares - 1].least;
-+}
-+
-+static int entry_fits(void)
-+{
-+    return entry >= share[entered].least && entry <= most_gb(entered);
-+}
-+
-+static void show_sizes(void)
-+{
-+    char a[64];
-+    int x = 0, before = 0, all = total_gb();
-+    for (int i = 0; i < shares; i++) {
-+        int bad = i == entered && !entry_fits();
-+        before += share[i].gb;
-+        int end = (int)((int64_t)BAR_W * before / all);
-+        lv_obj_set_x(part_bar[i], x);
-+        lv_obj_set_width(part_bar[i], end - x);
-+        if (i < shares - 1)
-+            lv_obj_set_x(divider[i], M + end - lv_obj_get_style_width(divider[i], 0) / 2);
-+        x = end;
-+        snprintf(a, sizeof a, "%d GB", i == entered ? entry : share[i].gb);
-+        lv_label_set_text(part_number[i], a);
-+        lv_obj_set_style_text_color(part_number[i], lv_color_hex(bad ? C_AMBER : C_FG), 0);
-+        if (i < shares - 1)
-+            snprintf(a, sizeof a, T(S_RANGE), share[i].least, most_gb(i));
-+        lv_label_set_text(part_range[i], i < shares - 1 ? a : T(S_REST));
-+        lv_obj_set_style_text_color(part_range[i], lv_color_hex(bad ? C_AMBER : C_MUTED), 0);
-+    }
-+    lv_obj_set_style_bg_opa(size_go, entry_fits() ? LV_OPA_COVER : LV_OPA_40, 0);
-+}
-+
-+static void enter_size(int i)
-+{
-+    entered = i;
-+    entry = share[i].gb;
-+    entry_whole = 1;
-+}
-+
-+static void on_resize(lv_event_t *e)
-+{
-+    (void)e;
-+    resizing = 1;
-+    enter_size(0);
-+    redraw();
-+}
-+
-+static void on_resized(lv_event_t *e)
-+{
-+    (void)e;
-+    resizing = 0;
-+    redraw();
-+}
-+
-+static void on_size_card(lv_event_t *e)
-+{
-+    enter_size((int)(intptr_t)lv_event_get_user_data(e));
-+    redraw();
-+}
-+
-+/* The divider nearest to the finger follows it, between the least of the systems on its two sides. */
-+static void on_bar(lv_event_t *e)
-+{
-+    lv_point_t p;
-+    lv_indev_get_point(lv_indev_active(), &p);
-+    int all = total_gb(), at = (int)((int64_t)(p.x - M) * all / BAR_W), before = 0;
-+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
-+        dragged = 0;
-+        if (shares == 3 && abs(at - share[0].gb - share[1].gb) < abs(at - share[0].gb))
-+            dragged = 1;
-+    }
-+    for (int i = 0; i < dragged; i++)
-+        before += share[i].gb;
-+    int pair = share[dragged].gb + share[dragged + 1].gb, gb = (at - before + SNAP_GB / 2) / SNAP_GB * SNAP_GB;
-+    if (gb > pair - share[dragged + 1].least)
-+        gb = pair - share[dragged + 1].least;
-+    if (gb < share[dragged].least)
-+        gb = share[dragged].least;
-+    share[dragged].gb = gb;
-+    share[dragged + 1].gb = pair - gb;
-+    enter_size(entered);
-+    show_sizes();
-+}
-+
-+static void on_digit(lv_event_t *e)
-+{
-+    lv_obj_t *bm = lv_event_get_target(e);
-+    uint32_t id = lv_buttonmatrix_get_selected_button(bm);
-+    const char *k = id == LV_BUTTONMATRIX_BUTTON_NONE ? NULL : lv_buttonmatrix_get_button_text(bm, id);
-+    if (!k)
-+        return;
-+    if (!strcmp(k, "←"))
-+        entry /= 10;
-+    else if (entry_whole || entry < 1000)
-+        entry = (entry_whole ? 0 : entry * 10) + atoi(k);
-+    entry_whole = 0;
-+    if (entry_fits()) {
-+        share[shares - 1].gb += share[entered].gb - entry;
-+        share[entered].gb = entry;
-+    }
-+    show_sizes();
-+}
-+
-+static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb);
-+
-+static void build_sizes(void)
-+{
-+    static const char *const DIGITS[] = { "1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n", "←", "0", "" };
-+    lv_obj_set_pos(text(root, T(S_RESIZE_TITLE), F96, C_FG, 0), M, 200);
-+    lv_obj_set_pos(text(root, T(S_RESIZE_NOTE), F44, C_MUTED, 0), M, 345);
-+
-+    lv_obj_t *bar = box(root, M, BAR_Y, BAR_W, 200, C_WELL, -1, 0, 32);
-+    lv_obj_set_style_clip_corner(bar, true, 0);
-+    lv_obj_set_clickable(bar, true);
-+    lv_obj_set_ext_click_area(bar, 60);
-+    lv_obj_add_event_cb(bar, on_bar, LV_EVENT_PRESSED, NULL);
-+    lv_obj_add_event_cb(bar, on_bar, LV_EVENT_PRESSING, NULL);
-+    int cw = (BAR_W - (shares - 1) * 48) / shares;
-+    for (int i = 0; i < shares; i++) {
-+        int sel = i == entered;
-+        part_bar[i] = box(bar, 0, 0, 0, 200, (int32_t)part_color(share[i].id), -1, 0, 0);
-+        lv_obj_set_clickable(part_bar[i], false);
-+        if (i < shares - 1) {
-+            divider[i] = box(root, 0, BAR_Y - 30, 40, 260, C_FG, C_BG, 8, 20);
-+            lv_obj_set_clickable(divider[i], false);
-+        }
-+        lv_obj_t *card = box(root, M + i * (cw + 48), 820, cw, 330, sel ? C_SEL : i < shares - 1 ? C_IDLE : -1,
-+                             sel ? C_BDR_SEL : C_BDR, sel ? 5 : 2, 32);
-+        if (i < shares - 1) {
-+            lv_obj_set_clickable(card, true);
-+            lv_obj_add_event_cb(card, on_size_card, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-+        }
-+        box(card, 56, 58, 36, 36, (int32_t)part_color(share[i].id), -1, 0, 18);
-+        lv_obj_set_pos(text(card, name_of(SYSTEM_NAMES, share[i].id), F44, C_FG, 0), 116, 44);
-+        part_number[i] = text(card, "", F96, C_FG, 0);
-+        lv_obj_set_pos(part_number[i], 56, 110);
-+        part_range[i] = text(card, "", F44, C_MUTED, 0);
-+        lv_obj_set_pos(part_range[i], 56, 238);
-+    }
-+    keys(DIGITS, NULL, W / 2 - 650, 1210, 1300, 720, on_digit);
-+    lv_obj_set_pos(button(root, 360, 150, T(S_BACK), 0, on_resized, NULL), M, 1990);
-+    size_go = button(root, 560, 150, T(S_CONTINUE), 1, on_layout_go, NULL);
-+    lv_obj_set_pos(size_go, W - M - 560, 1990);
-+    show_sizes();
- }
- 
- static void build_layouts(const cJSON *m)
- {
-     char a[256], b[128];
-+    if (resizing) {
-+        build_sizes();
-+        return;
-+    }
-     lv_obj_t *l = text(root, T(S_LAYOUT_TITLE), F96, C_FG, 0);
-     lv_obj_set_pos(l, M, 200);
- 
-@@ -533,9 +753,11 @@ static void build_layouts(const cJSON *m)
-         const cJSON *parts = cJSON_GetObjectItemCaseSensitive(opt, "parts"), *p;
-         double total = 0;
-         a[0] = 0;
-+        int k = 0;
-         cJSON_ArrayForEach(p, parts) {
-             const cJSON *v = cJSON_GetArrayItem(p, 1);
--            double gb = cJSON_IsNumber(v) ? v->valuedouble : 0;
-+            double gb = sel && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
-+            k++;
-             total += gb;
-             size_t len = strlen(a);
-             const cJSON *pid = cJSON_GetArrayItem(p, 0);
-@@ -545,12 +767,14 @@ static void build_layouts(const cJSON *m)
-         l = text(card, a, F44, C_MUTED, 0);
-         lv_obj_set_pos(l, 64, 170);
- 
--        int bw = cw - 128, x = 0, n = cJSON_GetArraySize(parts), k = 0;
-+        int bw = cw - 128, x = 0, n = cJSON_GetArraySize(parts);
-+        k = 0;
-         lv_obj_t *bar = box(card, 64, ch - 64 - 64, bw, 64, C_WELL, -1, 0, 32);
-         lv_obj_set_style_clip_corner(bar, true, 0);
-         cJSON_ArrayForEach(p, parts) {
--            const cJSON *pid = cJSON_GetArrayItem(p, 0), *gb = cJSON_GetArrayItem(p, 1);
--            int w = (++k == n || total <= 0) ? bw - x : (int)(bw * (cJSON_IsNumber(gb) ? gb->valuedouble : 0) / total);
-+            const cJSON *pid = cJSON_GetArrayItem(p, 0), *v = cJSON_GetArrayItem(p, 1);
-+            double gb = sel && k < shares ? share[k].gb : cJSON_IsNumber(v) ? v->valuedouble : 0;
-+            int w = (++k == n || total <= 0) ? bw - x : (int)(bw * gb / total);
-             if (w > 8)
-                 box(bar, x, 0, w - (k == n ? 0 : 6), 64, part_color(cJSON_IsString(pid) ? pid->valuestring : NULL), -1, 0, 0);
-             x += w;
-@@ -576,6 +800,8 @@ static void build_layouts(const cJSON *m)
- 
-     lv_obj_t *bk = button(root, 360, 150, T(S_BACK), 0, on_action, "back");
-     lv_obj_set_pos(bk, M, 1990);
-+    if (resizable)
-+        lv_obj_set_pos(button(root, 480, 150, T(S_RESIZE), 0, on_resize, NULL), W - M - 560 - 40 - 480, 1990);
-     lv_obj_t *go = button(root, 560, 150, T(S_CONTINUE), 1, on_layout_go, NULL);
-     lv_obj_set_pos(go, W - M - 560, 1990);
- }
-@@ -813,29 +1039,36 @@ static void build_wifi(const cJSON *m)
-     keyboard();
- }
- 
-+static lv_obj_t *keys(const char *const *map, const lv_buttonmatrix_ctrl_t *ctrl, int x, int y, int w, int h, lv_event_cb_t cb)
-+{
-+    lv_obj_t *k = lv_buttonmatrix_create(root);
-+    lv_obj_set_pos(k, x, y);
-+    lv_obj_set_size(k, w, h);
-+    lv_obj_set_style_pad_all(k, 0, 0);
-+    lv_obj_set_style_pad_row(k, 20, 0);
-+    lv_obj_set_style_pad_column(k, 20, 0);
-+    lv_obj_set_style_bg_opa(k, LV_OPA_TRANSP, 0);
-+    lv_obj_set_style_border_width(k, 0, 0);
-+    lv_obj_set_style_bg_color(k, lv_color_hex(C_IDLE), LV_PART_ITEMS);
-+    lv_obj_set_style_bg_opa(k, LV_OPA_COVER, LV_PART_ITEMS);
-+    lv_obj_set_style_border_color(k, lv_color_hex(C_BDR), LV_PART_ITEMS);
-+    lv_obj_set_style_border_width(k, 2, LV_PART_ITEMS);
-+    lv_obj_set_style_radius(k, 20, LV_PART_ITEMS);
-+    lv_obj_set_style_text_font(k, font[F64], LV_PART_ITEMS);
-+    lv_obj_set_style_text_color(k, lv_color_hex(C_FG), LV_PART_ITEMS);
-+    lv_obj_set_style_bg_color(k, lv_color_hex(C_SEL), LV_PART_ITEMS | LV_STATE_PRESSED);
-+    lv_obj_set_style_bg_color(k, lv_color_hex(C_FG), LV_PART_ITEMS | LV_STATE_CHECKED);
-+    lv_obj_set_style_text_color(k, lv_color_hex(C_BG), LV_PART_ITEMS | LV_STATE_CHECKED);
-+    lv_buttonmatrix_set_map(k, map);
-+    if (ctrl)
-+        lv_buttonmatrix_set_ctrl_map(k, ctrl);
-+    lv_obj_add_event_cb(k, cb, LV_EVENT_VALUE_CHANGED, NULL);
-+    return k;
-+}
-+
- static void keyboard(void)
- {
--    kb = lv_buttonmatrix_create(root);
--    lv_obj_set_pos(kb, M, 1250);
--    lv_obj_set_size(kb, W - 2 * M, 960);
--    lv_obj_set_style_pad_all(kb, 0, 0);
--    lv_obj_set_style_pad_row(kb, 20, 0);
--    lv_obj_set_style_pad_column(kb, 20, 0);
--    lv_obj_set_style_bg_opa(kb, LV_OPA_TRANSP, 0);
--    lv_obj_set_style_border_width(kb, 0, 0);
--    lv_obj_set_style_bg_color(kb, lv_color_hex(C_IDLE), LV_PART_ITEMS);
--    lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
--    lv_obj_set_style_border_color(kb, lv_color_hex(C_BDR), LV_PART_ITEMS);
--    lv_obj_set_style_border_width(kb, 2, LV_PART_ITEMS);
--    lv_obj_set_style_radius(kb, 20, LV_PART_ITEMS);
--    lv_obj_set_style_text_font(kb, font[F64], LV_PART_ITEMS);
--    lv_obj_set_style_text_color(kb, lv_color_hex(C_FG), LV_PART_ITEMS);
--    lv_obj_set_style_bg_color(kb, lv_color_hex(C_SEL), LV_PART_ITEMS | LV_STATE_PRESSED);
--    lv_obj_set_style_bg_color(kb, lv_color_hex(C_FG), LV_PART_ITEMS | LV_STATE_CHECKED);
--    lv_obj_set_style_text_color(kb, lv_color_hex(C_BG), LV_PART_ITEMS | LV_STATE_CHECKED);
--    lv_buttonmatrix_set_map(kb, KB_MAP[kb_mode]);
--    lv_buttonmatrix_set_ctrl_map(kb, KB_CTRL[kb_mode]);
--    lv_obj_add_event_cb(kb, on_key, LV_EVENT_VALUE_CHANGED, NULL);
-+    kb = keys(KB_MAP[kb_mode], KB_CTRL[kb_mode], M, 1250, W - 2 * M, 960, on_key);
- }
- 
- static void on_account(lv_event_t *e)
-@@ -1237,11 +1470,12 @@ void ui_show(cJSON *m)
-         return;
-     }
-     int entering = strcmp(s, cur_screen) != 0;
-+    if (!strcmp(s, "layouts")) {
-+        select_layout(m, jstr(m, "selected") ? jstr(m, "selected") : "");
-+        snprintf(sel_region, sizeof sel_region, "%s", jstr(m, "region") ? jstr(m, "region") : "");
-+    }
-     if (entering) {
--        if (!strcmp(s, "layouts")) {
--            snprintf(sel_layout, sizeof sel_layout, "%s", jstr(m, "selected") ? jstr(m, "selected") : "");
--            snprintf(sel_region, sizeof sel_region, "%s", jstr(m, "region") ? jstr(m, "region") : "");
--        } else if (!strcmp(s, "wifi") || !strcmp(s, "account")) {
-+        if (!strcmp(s, "wifi") || !strcmp(s, "account")) {
-             kb_mode = KB_LOWER;
-             psk_shown = 0;
-             typing_proxy = 0;
-diff --git a/docs/AGENT-INSTALL.en.md b/docs/AGENT-INSTALL.en.md
-index 391f66bb..3faa6e18 100644
---- a/docs/AGENT-INSTALL.en.md
-+++ b/docs/AGENT-INSTALL.en.md
-@@ -3,7 +3,7 @@
- 
- [中文](AGENT-INSTALL.md)
- 
--This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413) for its user, and covers the computer route. Without a need for custom partition sizes or preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region and administrator account are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS and restoring Android are done on the tablet too. This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
-+This page is for an AI assistant that builds, installs, upgrades or recovers macOS on a OnePlus Pad 2 Pro (OPD2413) for its user, and covers the computer route. Without a need for preset files, nothing has to be built: have the user follow [Installation](INSTALL.en.md#installation) on the tablet, where the computer only runs `fastboot boot installer.img` once and the language, region and administrator account are set on the tablet. A system installed with the tablet installer has no `--work` directory: the backup of stock Android is on the tablet's ESP, and updating, reinstalling macOS and restoring Android are done on the tablet too. This page gives only the order of decisions: what to check at each step, which command to run and what output means success. Facts, options and error handling are in [Installation, upgrades and recovery](INSTALL.en.md), linked section by section below; on an error, follow [Messages](BUILD.en.md#messages-on-the-computer-route) instead of guessing.
- 
- ## Practices
- 
-diff --git a/docs/AGENT-INSTALL.md b/docs/AGENT-INSTALL.md
-index ecd69d94..a4bbe97d 100644
---- a/docs/AGENT-INSTALL.md
-+++ b/docs/AGENT-INSTALL.md
-@@ -3,7 +3,7 @@
- 
- [English](AGENT-INSTALL.en.md)
- 
--本页写给帮用户在一加平板 2 Pro（OPD2413）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要自定分区大小或预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区和管理员账户都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS 和恢复 Android 也在平板上做。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
-+本页写给帮用户在一加平板 2 Pro（OPD2413）上构建、安装、升级或恢复 macOS 的 AI 助手，讲的是电脑路线。不需要预置文件的，不用构建：让用户按[安装](INSTALL.md#安装)在平板上操作，电脑只运行一次 `fastboot boot installer.img`，语言地区和管理员账户都在平板上设。用平板安装器装的系统没有 `--work`，原厂 Android 的备份在平板的 ESP 上，更新、重装 macOS 和恢复 Android 也在平板上做。本页只给决策顺序：每一步先判断什么、运行哪条命令、看到什么算成功。事实、参数和出错处理都在[安装、升级与恢复](INSTALL.md)，下文链接到对应小节；出错时按[出错信息](BUILD.md#电脑路线的出错信息)处理，不要猜。
- 
- ## 做法
- 
-diff --git a/docs/ARCHITECTURE.en.md b/docs/ARCHITECTURE.en.md
-index d041fb4a..faac9f70 100644
---- a/docs/ARCHITECTURE.en.md
-+++ b/docs/ARCHITECTURE.en.md
-@@ -187,7 +187,7 @@ Building and installing are one flow code with two backends:
- | Writing APFS volumes | `apfs.ko` loaded locally on loop devices (`apfs_vm.Local`) | A disposable helper virtual machine (`apfs_vm.Tools`) |
- | System disk | Assembled in place on the `macos` partition | Assembled as an image file and packed into a sparse bundle |
- 
--Both backends take the same checks, partition plan and write steps of `tools/installer/main.py`, and the same assembly steps of `tools/build` and `image/` (the tablet's entry is `tools/build-support/tablet.py`). The tablet installs the Release's prebuilt archives only and builds nothing from source; custom partition sizes, extra files in the system, changing the macOS version while keeping the data and source builds are offered by the host backend only.
-+Both backends take the same checks, partition plan and write steps of `tools/installer/main.py`, and the same assembly steps of `tools/build` and `image/` (the tablet's entry is `tools/build-support/tablet.py`). The tablet installs the Release's prebuilt archives only and builds nothing from source; extra files in the system and source builds are offered by the host backend only.
- 
- ### Assembling the system disk in place
- 
-diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
-index 2ea5d99e..6d948e95 100644
---- a/docs/ARCHITECTURE.md
-+++ b/docs/ARCHITECTURE.md
-@@ -187,7 +187,7 @@ GPU 有两条环。WindowServer 的任务和它在等的任务走第一条，其
- | 写 APFS 卷 | 本机加载 `apfs.ko`、挂 loop 设备（`apfs_vm.Local`） | 一次性的辅助虚拟机（`apfs_vm.Tools`） |
- | 系统盘 | 在 `macos` 分区上就地组装 | 组装成映像文件，打成 sparse 安装包 |
- 
--两种后端走 `tools/installer/main.py` 的同一套检查、分区计划和写盘步骤，组装走 `tools/build` 和 `image/` 的同一套步骤（平板入口是 `tools/build-support/tablet.py`）。平板只装 Release 的预构建包，不做源码构建；自定分区大小、预置额外文件、换 macOS 版本并保留数据、源码构建只在主机后端提供。
-+两种后端走 `tools/installer/main.py` 的同一套检查、分区计划和写盘步骤，组装走 `tools/build` 和 `image/` 的同一套步骤（平板入口是 `tools/build-support/tablet.py`）。平板只装 Release 的预构建包，不做源码构建；预置额外文件和源码构建只在主机后端提供。
- 
- ### 就地组装系统盘
- 
-diff --git a/docs/BUILD.en.md b/docs/BUILD.en.md
-index 8f7eb1c7..bd6c9ab1 100644
---- a/docs/BUILD.en.md
-+++ b/docs/BUILD.en.md
-@@ -20,7 +20,7 @@ Only the `bundle` target accepts `--prebuilt` and `--from-source`; every other t
- 
- ## Preparing the computer route
- 
--The computer route runs the same flow code as the installer on the tablet: `tools/build` on the computer assembles a bundle, and `tools/install` drives `installer.img`, booted temporarily on the tablet, over the USB serial port, writing the same partitions as an installation on the tablet. It also does what the tablet's installer does not: custom partition sizes, extra files in the system, changing the macOS version while keeping the data, and versions built from source.
-+The computer route runs the same flow code as the installer on the tablet: `tools/build` on the computer assembles a bundle, and `tools/install` drives `installer.img`, booted temporarily on the tablet, over the USB serial port, writing the same partitions as an installation on the tablet. It also does what the tablet's installer does not: put extra files in the system, and install versions built from source.
- 
- ### Build computer
- 
-diff --git a/docs/BUILD.md b/docs/BUILD.md
-index 1166bbb9..7100efb6 100644
---- a/docs/BUILD.md
-+++ b/docs/BUILD.md
-@@ -20,7 +20,7 @@
- 
- ## 电脑路线的准备
- 
--电脑路线和平板上的安装器用同一份流程代码：电脑上的 `tools/build` 组装安装包，`tools/install` 经 USB 串口驱动平板上临时启动的 `installer.img`，写入的分区和平板安装相同。它还能做平板安装做不到的事：自定分区大小、预置额外文件、换 macOS 版本并保留数据、从源码构建的版本。
-+电脑路线和平板上的安装器用同一份流程代码：电脑上的 `tools/build` 组装安装包，`tools/install` 经 USB 串口驱动平板上临时启动的 `installer.img`，写入的分区和平板安装相同。它还能做平板安装做不到的事：预置额外文件、安装从源码构建的版本。
- 
- ### 构建用的电脑
- 
-diff --git a/docs/FAQ.en.md b/docs/FAQ.en.md
-index f10ef572..3009ae41 100644
---- a/docs/FAQ.en.md
-+++ b/docs/FAQ.en.md
-@@ -44,7 +44,7 @@ The Release's prebuilt archives contain no Apple files and were never linked wit
- 
- Yes. Installation happens on the tablet: the computer runs `fastboot boot installer.img` once, with Google's platform-tools on Windows, macOS or Linux, and the tablet downloads, assembles and writes by itself; see [Installation](INSTALL.en.md#installation). The tablet needs Wi‑Fi with internet access.
- 
--Only the computer route (custom partition sizes, changing the macOS version while keeping the data, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
-+Only the computer route (preset files, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
- 
- ## What if the tablet cannot reach GitHub or downloads slowly
- 
-diff --git a/docs/FAQ.md b/docs/FAQ.md
-index 732b5c3d..db2d59c8 100644
---- a/docs/FAQ.md
-+++ b/docs/FAQ.md
-@@ -44,7 +44,7 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链
- 
- 能。安装在平板上完成，电脑只运行一次 `fastboot boot installer.img`，Windows、macOS 和 Linux 上 Google 的 platform-tools 都可以，之后下载、组装和写盘都由平板自己做，见[安装](INSTALL.md#安装)。平板要连能上网的 Wi‑Fi。
- 
--只有电脑路线（自定分区大小、换 macOS 版本并保留数据、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
-+只有电脑路线（预置文件、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
- 
- ## 平板连不上 GitHub 或下载很慢怎么办
- 
-diff --git a/docs/INSTALL.en.md b/docs/INSTALL.en.md
-index 68aa724f..29659fb2 100644
---- a/docs/INSTALL.en.md
-+++ b/docs/INSTALL.en.md
-@@ -87,7 +87,7 @@ The installed system logs in to the account of step 3 automatically, in the lang
- 
- ### Layouts
- 
--The installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split the remaining space evenly between Linux and macOS.
-+By default the installer shrinks Android's `userdata` to 16 GiB. Layouts with Linux split the remaining space evenly between Linux and macOS.
- 
- | Layout | Systems | 512 GB model | 256 GB model |
- | --- | --- | --- | --- |
-@@ -96,14 +96,16 @@ The installer shrinks Android's `userdata` to 16 GiB; layouts with Linux split t
- | Ubuntu + macOS | macOS, with partitions reserved for Ubuntu | Linux system 60 GiB, data about 162 GiB, macOS about 221 GiB | Linux system 60 GiB, data about 41 GiB, macOS about 100 GiB |
- | Android + Ubuntu + macOS | Stock Android and macOS, with partitions reserved for Ubuntu | Android 16 GiB, Linux as above, macOS about 221 GiB | Android 16 GiB, Linux as above, macOS about 100 GiB |
- 
--The macOS column is the size of the system disk; there is also a 1 GiB `macos_esp` and an 8 MiB `macos_nvram`. The layouts with Ubuntu only reserve its partitions, see [Layouts with Linux: Ubuntu](#layouts-with-linux-ubuntu). Custom partition sizes are offered on the computer route only, see [Building](BUILD.en.md#capacity-and-partitions).
-+The macOS column is the size of the system disk; there is also a 1 GiB `macos_esp` and an 8 MiB `macos_nvram`. The layouts with Ubuntu only reserve its partitions, see [Layouts with Linux: Ubuntu](#layouts-with-linux-ubuntu). For the computer route see [Building](BUILD.en.md#capacity-and-partitions).
-+
-+For a clean installation, tap “Adjust sizes” and drag a divider or enter whole GiB (labelled GB on the partition screen). Allow at least 16 GiB for Android and 61 GiB for Ubuntu when included. macOS gets the rest, at least 64 GiB. There is no adjustment for macOS alone. A clean installation erases data. Changing sizes after an interruption starts over. Updating or reinstalling macOS keeps the partitions.
- 
- ### Partitions written
- 
- | Partition | On a fresh installation |
- | --- | --- |
- | Partition table | The space after `userdata` is laid out again: `linux_rootfs` (60 GiB) and `linux_data` with Linux, then `macos_esp` (1 GiB), `macos_nvram` (8 MiB) and `macos` |
--| `userdata`, `metadata` | Erased. `userdata` shrinks to 16 GiB |
-+| `userdata`, `metadata` | Erased. `userdata` takes the chosen size, 16 GiB by default |
- | `macos_esp` | Formatted FAT32; receives the boot files, the device identity, the sensor calibration pack, the installation environment and the installer's backup (see [Recovery](#recovery)) |
- | `macos_nvram` | Zeroed |
- | `macos` | The system disk is assembled directly on the partition |
-diff --git a/docs/INSTALL.md b/docs/INSTALL.md
-index 21f71fb7..2ccaa7e7 100644
---- a/docs/INSTALL.md
-+++ b/docs/INSTALL.md
-@@ -96,14 +96,16 @@ fastboot -s SERIAL boot installer.img
- | Ubuntu + macOS | macOS，为 Ubuntu 预留分区 | Linux 系统 60 GiB、数据约 162 GiB，macOS 约 221 GiB | Linux 系统 60 GiB、数据约 41 GiB，macOS 约 100 GiB |
- | Android + Ubuntu + macOS | 原厂 Android 和 macOS，为 Ubuntu 预留分区 | Android 16 GiB，Linux 同上一行，macOS 约 221 GiB | Android 16 GiB，Linux 同上一行，macOS 约 100 GiB |
- 
--macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `macos_nvram`。含 Ubuntu 的布局只留出 Ubuntu 的分区，见[含 Linux 的布局：Ubuntu](#含-linux-的布局ubuntu)。自定分区大小只在电脑路线上提供，见[构建](BUILD.md#容量与分区)。
-+macOS 一栏是系统盘的大小；另有 1 GiB 的 `macos_esp` 和 8 MiB 的 `macos_nvram`。含 Ubuntu 的布局只留出 Ubuntu 的分区，见[含 Linux 的布局：Ubuntu](#含-linux-的布局ubuntu)。电脑端设置方法见[构建](BUILD.md#容量与分区)。
-+
-+全新安装时，点“调整大小”，拖动分隔条或输入整 GiB 数值（分区界面标为 GB）。Android 至少 16 GiB，Ubuntu 至少 61 GiB，剩余空间留给 macOS，至少 64 GiB。仅安装 macOS 时没有可调项。全新安装会清除数据，中断后选择不同大小会重新开始。更新和重装 macOS 保留原分区。
- 
- ### 会写哪些分区
- 
- | 分区 | 全新安装时 |
- | --- | --- |
- | 分区表 | `userdata` 之后的空间重新划分：含 Linux 时建 `linux_rootfs`（60 GiB）和 `linux_data`；然后是 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos` |
--| `userdata`、`metadata` | 擦除。`userdata` 缩到 16 GiB |
-+| `userdata`、`metadata` | 擦除。`userdata` 调整到所选大小，默认 16 GiB |
- | `macos_esp` | 格式化为 FAT32，写入启动文件、本机身份、传感器校准包、安装环境和安装器的备份（见[恢复](#恢复)） |
- | `macos_nvram` | 清零 |
- | `macos` | 在分区上直接组装系统盘 |
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 49d5a08a..8ada1173 100644
+index d15ce2ca..a7a293ba 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
 @@ -3,7 +3,7 @@
@@ -708,84 +26,26 @@ index 49d5a08a..8ada1173 100644
  import io
  import json
  import os
-@@ -26,7 +26,7 @@ import main  # noqa: E402
- import setup_server as setup  # noqa: E402
- import tablet  # noqa: E402
- import test_install as host  # noqa: E402
--from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, parse  # noqa: E402
-+from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, parse, shares  # noqa: E402
- from sparse import BLOCK, MAGIC, write as sparse_write  # noqa: E402
- from transport import LocalFastboot, LocalSerial  # noqa: E402
- sys.path.insert(0, str(REPO / 'image'))
-@@ -480,13 +480,13 @@ class TabletFlows(unittest.TestCase):
-         t.assembly = FakeAssembly(self.dir / (name + '-assembly'), self.fx, t)
-         return t
- 
--    def installer(self, t, mode, layout=None, region='zh_CN', events=None, run=0, account=None):
-+    def installer(self, t, mode, layout=None, region='zh_CN', events=None, run=0, account=None, sizes=None):
-         shell = FakeShell(t)
-         app = tablet.TabletInstaller(mode, layout=layout, region=region, shell=shell,
-                                      fastboot=RecordingFastboot(shell, CFG['disk']),
-                                      work=self.dir / f'work-{t.root.name}-{mode}-{run}', events=events,
-                                      assembly=t.assembly, board_toml=self.fx.board_toml,
--                                     gop_toml=self.fx.gop_toml, account=account)
-+                                     gop_toml=self.fx.gop_toml, account=account, sizes=sizes)
-         return app
- 
-     def run_installer(self, app, change=None):
-@@ -501,7 +501,7 @@ class TabletFlows(unittest.TestCase):
-     def boot_a(self, t):
-         return (t.root / 'dev/disk/by-partlabel/boot_a').read_bytes()
- 
--    def check_installed(self, t, layout):
-+    def check_installed(self, t, layout, **sizes):
-         files = self.esp_files(t)
-         for rel in ('EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/VERSION', 'EFI/UniXNU/UniXNU.efi', main.identity.FILE,
-                     'EFI/DARWIN/erhai-sensors.pack', main.MENU, tablet.BACKUP + '/backup.json',
-@@ -525,6 +525,7 @@ class TabletFlows(unittest.TestCase):
-             self.assertEqual(props[key], value)
-         self.assertEqual(t.table, parse(host.captured(t.table)))
-         self.assertEqual(main.validate(t.table), 'linux-macos' if 'linux' in layout else 'macos')
-+        self.assertLessEqual(sizes.items(), shares(t.table, layout).items())
- 
-     def host_writes(self, layout):
-         """The partitions the host route writes for a fresh installation, in order (test_install's fakes)."""
-@@ -799,6 +800,15 @@ class TabletFlows(unittest.TestCase):
-                 self.assertIn(f'locale = "{region}"', t.assembly.recipes[-1])
-                 self.assertEqual(t.events.count(('table', 'gpt')), table_writes)
- 
-+    def test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others(self):
-+        for index, (again, table_writes) in enumerate([(dict(android=64), 1), (dict(android=96), 2), (None, 1)]):
-+            with self.subTest(sizes=again):
-+                t = self.tablet(name=f'sizes-{index}')
-+                self.stop_after(self.installer(t, 'install', 'android-macos', sizes=dict(android=64)), 'flash:macos_nvram')
-+                self.run_installer(self.installer(t, 'install', 'android-macos', run=1, sizes=again))
-+                self.check_installed(t, 'android-macos', **(again or dict(android=64)))
-+                self.assertEqual(t.events.count(('table', 'gpt')), table_writes)
-+
-     def test_another_layout_stopped_before_its_esp_can_still_go_back(self):
-         # android-macos and macos have the ESP at the same place: the first installation's state is still read there.
-         t = self.tablet()
-@@ -1228,7 +1238,7 @@ class Protocol(unittest.TestCase):
-                state={'pending', 'active', 'done'}, error={'auth', 'dhcp', 'dns', 'proxy', 'timeout', None},
-                mode={'update', 'reinstall-macos', 'install', 'restore-android'})
+@@ -1265,7 +1265,7 @@ class Protocol(unittest.TestCase):
+                check={'checking', 'up_to_date', 'error'},
+                mode={'update', 'reinstall-macos', 'install', 'restore-android', 'update-installer'})
  
 -    def check(self, line):
 +    def check(self, line, *, fixed_layout=None):
          self.assertNotIn('\n', line)
          message = json.loads(line)
          screen = message['screen']
-@@ -1246,9 +1256,18 @@ class Protocol(unittest.TestCase):
-                 self.assertIsInstance(message['device'][key], kind, key)
-             self.assertLessEqual(set(message['modes']), self.IDS['mode'])
+@@ -1286,10 +1286,18 @@ class Protocol(unittest.TestCase):
+                 self.assertEqual(set(message['update_check']), {'state', 'version', 'detail'})
+                 self.assertIn(message['update_check']['state'], self.IDS['check'])
          elif screen == 'layouts':
 -            self.assertEqual([o['id'] for o in message['options']], list(LAYOUT_SYSTEMS))
 +            expected = [fixed_layout] if fixed_layout else list(LAYOUT_SYSTEMS)
 +            self.assertEqual([o['id'] for o in message['options']], expected)
 +            self.assertIn(message['selected'], expected)
              for option in message['options']:
--                self.assertTrue(all(isinstance(n, str) and isinstance(g, int) for n, g in option['parts']))
-+                self.assertEqual({name for name, _, _ in option['parts']}, set(LAYOUT_SYSTEMS[option['id']]))
+                 self.assertEqual({name for name, _, _ in option['parts']}, set(LAYOUT_SYSTEMS[option['id']]))
+-                self.assertTrue(all(isinstance(gib, int) and least <= gib for _, gib, least in option['parts']))
 +                for _, gib, least in option['parts']:
 +                    self.assertIs(type(gib), int)
 +                    if fixed_layout:
@@ -796,42 +56,7 @@ index 49d5a08a..8ada1173 100644
              self.assertEqual(message['regions'], ['zh_CN', 'zh_TW', 'en_US', 'en_GB', 'ja_JP', 'ko_KR'])
          elif screen == 'wifi':
              self.assertIn(message['error'], self.IDS['error'])
-@@ -1277,8 +1296,7 @@ class Protocol(unittest.TestCase):
-         if not samples.is_file():
-             self.skipTest('the interface is not in this tree')
-         for line in samples.read_text().splitlines():
--            if json.loads(line)['screen'] != 'layouts':
--                self.check(line)
-+            self.check(line)
- 
-     def test_a_fresh_installation_message_by_message(self):
-         flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
-@@ -1310,7 +1328,7 @@ class Protocol(unittest.TestCase):
-         server.start()
-         secret = 'quoted"\\value'
-         actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
--                   dict(action='layout', id='android-linux-macos', region='ja_JP'),
-+                   dict(action='layout', id='android-linux-macos', region='ja_JP', sizes=dict(android=100, linux=128)),
-                    dict(action='account', user='Bad', password=secret, confirm=secret),
-                    dict(action='account', user='local_1', password=secret, confirm='wrong'),
-                    dict(action='account', user='local_1', password=secret, confirm=secret), dict(action='wifi_scan'),
-@@ -1337,6 +1355,15 @@ class Protocol(unittest.TestCase):
-         self.assertEqual([m['reserved'] for m in messages if m['screen'] in ('confirm', 'done')], [['linux']] * 3)
-         self.assertEqual(progress[-1]['percent'], 100)
-         self.assertEqual({m['mode'] for m in messages if 'mode' in m}, {'install'})
-+        self.assertEqual([m['sizes'][1:] for m in messages if m['screen'] == 'confirm'], [[['linux', 128], ['android', 100]]] * 2)
-+        self.assertEqual({key: gib for key, gib in shares(t.table, 'android-linux-macos').items() if key != 'macos'},
-+                         dict(android=100, linux=128))
-+        # Installed again, the same layout starts from the sizes the tablet has.
-+        again = setup.Server(lambda line: None, installer=make, installer_options=options, mark=lambda: None)
-+        again.start()
-+        again.handle(dict(action='mode', value='install'))
-+        self.assertEqual({o['id']: o['parts'][0][:2] for o in again.current()['options'] if 'android' in o['id']},
-+                         {'android-macos': ['android', 16], 'android-linux-macos': ['android', 100]})
-         # The assembly downloads first: the download step shows active, and the share done is the bytes'.
-         downloading = [m for m in progress if dict((s['id'], s['state']) for s in m['steps'])['download'] == 'active']
-         self.assertTrue(downloading)
-@@ -1356,13 +1383,11 @@ class Protocol(unittest.TestCase):
+@@ -1405,13 +1413,11 @@ class Protocol(unittest.TestCase):
              Path(RECORDING).write_text('\n'.join(sent) + '\n')
  
      def test_account_only_when_seeding_data(self):
@@ -849,7 +74,7 @@ index 49d5a08a..8ada1173 100644
          self.assertEqual(server.current()['screen'], 'account')
          for name in ('root', 'www', 'calendar'):
              server.handle(dict(action='account', user=name, password='a', confirm='a'))
-@@ -1390,6 +1415,89 @@ class Protocol(unittest.TestCase):
+@@ -1439,6 +1445,89 @@ class Protocol(unittest.TestCase):
          self.assertEqual((error['screen'], error['step']), ('error', 'check'))
          self.assertIn('erhai-net', error['detail'])
  
@@ -939,158 +164,64 @@ index 49d5a08a..8ada1173 100644
      def test_welcome_reboot_requires_an_idle_tablet(self):
          for state in ('idle', 'usb', 'busy', 'stale'):
              with self.subTest(state=state):
-diff --git a/tools/installer/layout.py b/tools/installer/layout.py
-index 406e4787..b553b2d5 100644
---- a/tools/installer/layout.py
-+++ b/tools/installer/layout.py
-@@ -34,6 +34,8 @@ LINUX_ROOTFS_NAME = 'linux_rootfs'
- MACOS_NAME = 'macos'
- LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
- LAYOUTS = tuple(LAYOUT_SYSTEMS)
-+PARTITIONS = {'android': ['userdata'], 'linux': [LINUX_ROOTFS_NAME, 'linux_data'], 'macos': [MACOS_NAME]}
-+LEAST_GIB = {'android': CFG['android_gib'], 'linux': CFG['linux_root_gib'] + 1, 'macos': CFG['macos_gib']}
- TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
-          ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
+@@ -1879,6 +1968,25 @@ class SelfUpdate(unittest.TestCase):
+                 server.checking.join(10)
+         return self.sent[-1]
  
-@@ -217,6 +219,12 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
-     return Table(table.sectors, table.last, table.guid, parts)
- 
- 
-+def shares(table, layout):
-+    """The whole GiB each system of LAYOUT has in TABLE, in the order of their partitions."""
-+    return {system: sum(table.part(name).size for name in names) // GIB
-+            for system, names in PARTITIONS.items() if system in LAYOUT_SYSTEMS[layout]}
++    def test_check_after_leaving_install_drops_the_install_options(self):
++        release = Release('0.17.0')
++        server = self.server(lambda: release.target)
++        server.options['assembly'] = release
++        self.press(server, action='mode', value='install')
++        self.press(server, action='layout', id='android-macos', sizes=dict(android=64))
++        self.press(server, action='account', user='local', password='first', confirm='first')
++        self.assertEqual(server.sizes, dict(android=64))
++        self.assertTrue(server.account)
++        for screen in ('account', 'layouts', 'welcome'):
++            self.assertEqual(self.press(server, action='back')['screen'], screen)
++        self.assertEqual(self.press(server, action='check_update')['mode'], 'update-installer')
++        self.press(server, action='confirm')
++        server.worker.join(10)
++        self.assertEqual(self.sent[-1]['screen'], 'done', self.sent[-1])
++        self.assertIsNone(server.installer.args.android_gib)
++        self.assertIsNone(server.layout)
++        self.assertEqual(server.installer.account, {})
 +
-+
- def stock(table):
-     """TABLE as a tablet leaves the factory: userdata last, to the end of the disk."""
-     return replace(table, parts=table.parts[:14] + [replace(table.part('userdata'), last=table.last)])
+     def test_what_a_release_check_finds_is_shown(self):
+         found = Release('0.16.0').target
+         server = self.server(lambda: found)
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 73b8bd9f..12c3044f 100644
+index ab06b513..761b91e5 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -19,7 +19,7 @@ import traceback
- import urllib.request
- 
- import tablet
--from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, MACOS_NAME, plan
-+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, need, plan, shares
- import seed_settings  # in image/, which main puts on the path
- 
- RELEASE = Path('/opt/erhai/release.json')
-@@ -169,6 +169,7 @@ class Server(tablet.Events):
-         self.lock = threading.Lock()
-         self.history = []
-         self.mode = self.layout = None
-+        self.sizes = {}
-         self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
-         self.region = 'zh_CN'
-         self.account = {}
-@@ -220,9 +221,7 @@ class Server(tablet.Events):
-     def welcome(self):
-         probe = self.probe
-         battery, charging = probe.power()
--        layout = probe.installed_layout()
--        if layout and self.stopped:
--            layout = self.stopped.get('layout') or layout   # boot_a does not hold it yet
-+        layout = self.present_layout()
-         systems = list(LAYOUT_SYSTEMS[layout]) if layout else ['android'] + (
-             ['linux'] if probe.existing == 'linux' else [])
-         version = (self.esp.get('version') or {}).get('version') if layout else None
-@@ -239,20 +238,36 @@ class Server(tablet.Events):
-                     change=probe.macos_change(self.esp['version'])[1] if 'update' in modes and
-                     self.esp['version'].get('macos') != self.release.get('macos') else None)
- 
-+    def present_layout(self):
-+        """The layout the tablet has, also when boot_a does not hold it yet."""
-+        installed = self.probe.installed_layout()
-+        return installed and (self.stopped.get('layout') or installed)
-+
-+    def planned(self, layout, sizes):
-+        return plan(self.probe.table, layout, 0, android_gib=sizes.get('android'), linux_gib=sizes.get('linux'))
-+
-+    def sizes_with(self, layout):
-+        """The GiB of Android and Linux with LAYOUT: chosen, the ones they have now, or the default."""
-+        if layout == self.layout and self.sizes:
-+            return self.sizes
-+        if layout == self.present_layout():
-+            now = shares(self.probe.table, layout)
-+            if all(gib >= LEAST_GIB[system] for system, gib in now.items()):
-+                return now
-+        return shares(self.planned(layout, {}), layout)
-+
-     def layouts(self):
-+        """The layouts to choose from; each part is a system, its GiB and the least it can be given, None where the
-+        partitions stay as they are."""
-         probe = self.probe
--        gib = lambda size: size // GIB
--        options = []
--        names = [probe.installed_layout()] if self.mode == 'reinstall-macos' else list(LAYOUTS)
--        for name in names:
--            table = probe.table if self.mode == 'reinstall-macos' else plan(probe.table, name, 0)
--            parts = []
--            if 'android' in LAYOUT_SYSTEMS[name]:
--                parts.append(['android', gib(table.part('userdata').size)])
--            if 'linux' in LAYOUT_SYSTEMS[name]:
--                parts.append(['linux', gib(table.part('linux_rootfs').size + table.part('linux_data').size)])
--            parts.append(['macos', gib(table.part(MACOS_NAME).size)])
--            options.append(dict(id=name, parts=parts))
-+        if self.mode == 'reinstall-macos':
-+            name = probe.installed_layout()
-+            options = [dict(id=name, parts=[[system, gib, None] for system, gib in shares(probe.table, name).items()])]
-+        else:
-+            options = [dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in
-+                                            shares(self.planned(name, self.sizes_with(name)), name).items()])
-+                       for name in LAYOUTS]
-+        names = [option['id'] for option in options]
-         selected = next(name for name in (self.layout, self.stopped.get('layout'), names[0]) if name in names)
-         return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
-                     region=self.region, regions=list(tablet.REGIONS))
-@@ -338,7 +353,7 @@ class Server(tablet.Events):
-         if self.mode == 'install':
-             erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had]
-             keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
--            table = plan(probe.table, layout, 0)
-+            table = self.planned(layout, self.sizes)
-         elif self.mode == 'reinstall-macos':
-             erase = ['macos_data']
-             keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
-@@ -350,12 +365,7 @@ class Server(tablet.Events):
-             table = probe.table
-         else:
-             erase, keep, layout, table = ['all'], ['android_system'], None, None
--        sizes = []
--        if table is not None:
--            for system, name in (('macos', MACOS_NAME), ('linux', 'linux_data'), ('android', 'userdata')):
--                if system in LAYOUT_SYSTEMS[layout]:
--                    size = table.part(name).size + (table.part('linux_rootfs').size if system == 'linux' else 0)
--                    sizes.append([system, size // GIB])
-+        sizes = [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())]
-         progress = self.new_progress()
-         seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
-         return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
-@@ -425,6 +435,7 @@ class Server(tablet.Events):
-             with contextlib.redirect_stdout(self.log):
-                 options = dict(self.options, events=self)
-                 options['layout'] = self.layout
-+                options['sizes'] = self.sizes
-                 options['region'] = self.region
-                 if self.account:
-                     options['account'] = self.account
-@@ -479,7 +490,7 @@ class Server(tablet.Events):
-             self.mode = action['value']
-             self.change = None
-             self.account = {}
--            self.layout = None
+@@ -543,18 +543,18 @@ class Server(tablet.Events):
+             self.lang = action.get('value', self.lang)
+             return
+         self.checking = None   # any other action leaves the welcome screen, or asks anew
++        if kind in ('mode', 'check_update'):
++            self.change = self.target_release = None
++            self.account = {}
 +            self.layout, self.sizes = None, {}
+         if kind == 'check_update':
+             self.mode = 'check-update'
+-            self.change = self.target_release = None
+             if self.online():
+                 self.check_for_update()
+             else:
+                 self.send(self.wifi(networks=self.scan()))
+         elif kind == 'mode':
+             self.mode = action['value']
+-            self.change = self.target_release = None
+-            self.account = {}
+-            self.layout, self.sizes = None, {}
              if self.mode in ('install', 'reinstall-macos'):
                  self.send(self.layouts())
              elif self.mode == 'update':
-@@ -489,8 +500,20 @@ class Server(tablet.Events):
+@@ -564,7 +564,18 @@ class Server(tablet.Events):
              else:
                  self.send(self.confirm())
          elif kind == 'layout' and screen == 'layouts':
--            self.layout = action['id']
+-            self.layout, self.sizes = action['id'], action.get('sizes') or {}
 +            layout = action['id']
 +            option = next((o for o in self.current()['options'] if o['id'] == layout), None)
 +            need(option is not None, 'Choose an available layout')
@@ -1104,44 +235,30 @@ index 73b8bd9f..12c3044f 100644
 +                self.planned(layout, sizes)
 +            self.layout, self.sizes = layout, sizes
              self.region = action.get('region', self.region)
-+            self.history[-1] = self.layouts()   # what Back shows
+             self.history[-1] = self.layouts()   # what Back shows
              self.send(dict(screen='account', error=None))
-         elif kind in ('account', 'default_account') and screen == 'account':
-             self.account = {}
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index cfd69a59..d117de05 100644
+index 13ce1a88..464e7c57 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -32,7 +32,7 @@ import zlib
+@@ -33,7 +33,7 @@ import zlib
  import main
  import macos_release
  import system_disk
--from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan
+-from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, Partition, Table, commands, mkfs_esp, need, plan, shares
 +from layout import CFG, LAYOUT_SYSTEMS, MACOS_NAME, TYPES, commands, mkfs_esp, need, plan, shares
  from sparse import zero_image
- from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, quote
+ from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, cmdline_words, quote
  
-@@ -108,7 +108,9 @@ class Events:
- 
- class TabletInstaller(main.Installer):
-     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
--                 assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None):
-+                 assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
-+                 sizes=None):
+@@ -153,6 +153,7 @@ class TabletInstaller(main.Installer):
+                  assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
+                  target_release=None, sizes=None):
+         """SIZES: the GiB of Android and Linux an installation makes, where they are not the default."""
 +        need(mode == 'install' or not sizes, 'Only a fresh installation can change sizes')
          need(mode in MODES, f'Unknown mode {mode}')
          shell = shell or LocalSerial()
          fastboot = fastboot or LocalFastboot(shell, CFG['disk'])
-@@ -126,7 +128,7 @@ class TabletInstaller(main.Installer):
-             serial=fastboot.variable('serialno'), fastboot='local', bundle=None, installer_image=None, port=None,
-             layout=layout, action=mode, work=work, erase_android=True, execute=True, android_backup=None, backup=None,
-             next_boot=None, reinstall_system=False, keep_android_linux=mode == 'reinstall-macos',
--            android_gib=None, linux_gib=None)
-+            android_gib=(sizes or {}).get('android'), linux_gib=(sizes or {}).get('linux'))
-         super().__init__(args, fastboot, shell, board_toml=board_toml, gop_toml=gop_toml)
-         self.work.mkdir(parents=True, exist_ok=True)
- 
-@@ -210,6 +212,10 @@ class TabletInstaller(main.Installer):
+@@ -255,6 +256,10 @@ class TabletInstaller(main.Installer):
                              found[key] = json.loads((root / rel).read_text())
                          except json.JSONDecodeError:
                              found[key] = None
@@ -1152,26 +269,16 @@ index cfd69a59..d117de05 100644
                  found['identity'] = (root / main.identity.FILE).is_file()
                  try:
                      menu = (root / main.MENU).read_text()
-@@ -406,9 +412,9 @@ class TabletInstaller(main.Installer):
+@@ -511,11 +516,7 @@ class TabletInstaller(main.Installer):
          if not state or state.get('mode') != self.mode or state.get('serial') != self.args.serial or \
                  self.args.layout not in (None, state['layout']):
              return None
 -        saved = state['table']
 -        table = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
 -        if table != self.table:
+-            return None
+-        made = shares(table, state['layout'])
 +        made = shares(self.table, state['layout'])
-+        if any(gib not in (None, made.get(system)) for system, gib in
-+               (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
+         if any(gib not in (None, made.get(system)) for system, gib in
+                (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
              return None
-         self.args.layout = state['layout']
-         return state
-@@ -447,7 +453,8 @@ class TabletInstaller(main.Installer):
-                 self.state.update(region=self.region, account=bool(self.account))
-                 self.save_state()
-         else:
--            new = self.table if keep else plan(self.table, self.args.layout, 0)
-+            new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
-+                                               linux_gib=self.args.linux_gib)
-             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
-             cmd = commands(self.table, new)
-             if keep:
