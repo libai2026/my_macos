@@ -1,4 +1,4 @@
-From a55b74d51a0b89a6245461a649dd8580797106a7 Mon Sep 17 00:00:00 2001
+From ff50a3bbe2861e7e6ae14a8e52800120eb5c8d34 Mon Sep 17 00:00:00 2001
 From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 17:54:33 +0800
 Subject: [PATCH] installer: choose system sizes on the touchscreen for a clean
@@ -33,11 +33,11 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  docs/FAQ.md                     |   2 +-
  docs/INSTALL.en.md              |   8 +-
  docs/INSTALL.md                 |   6 +-
- tests/installer/test_tablet.py  | 120 ++++++++++++-
+ tests/installer/test_tablet.py  | 142 +++++++++++++--
  tools/installer/layout.py       |   8 +
  tools/installer/setup_server.py |  73 +++++---
  tools/installer/tablet.py       |  21 ++-
- 18 files changed, 492 insertions(+), 90 deletions(-)
+ 18 files changed, 506 insertions(+), 98 deletions(-)
 
 diff --git a/boot/installer/ui/main.c b/boot/installer/ui/main.c
 index 7f0d2eb2..677a0367 100644
@@ -615,7 +615,7 @@ index 1166bbb9..7100efb6 100644
  ### 构建用的电脑
  
 diff --git a/docs/FAQ.en.md b/docs/FAQ.en.md
-index f10ef572..c461fd75 100644
+index f10ef572..3009ae41 100644
 --- a/docs/FAQ.en.md
 +++ b/docs/FAQ.en.md
 @@ -44,7 +44,7 @@ The Release's prebuilt archives contain no Apple files and were never linked wit
@@ -623,12 +623,12 @@ index f10ef572..c461fd75 100644
  Yes. Installation happens on the tablet: the computer runs `fastboot boot installer.img` once, with Google's platform-tools on Windows, macOS or Linux, and the tablet downloads, assembles and writes by itself; see [Installation](INSTALL.en.md#installation). The tablet needs Wi‑Fi with internet access.
  
 -Only the computer route (custom partition sizes, changing the macOS version while keeping the data, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
-+Only the computer route (preset files, changing the macOS version while keeping the data, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
++Only the computer route (preset files, building from source) needs x86_64 Linux; see [Building](BUILD.en.md).
  
  ## What if the tablet cannot reach GitHub or downloads slowly
  
 diff --git a/docs/FAQ.md b/docs/FAQ.md
-index 732b5c3d..5486787b 100644
+index 732b5c3d..db2d59c8 100644
 --- a/docs/FAQ.md
 +++ b/docs/FAQ.md
 @@ -44,7 +44,7 @@ Release 的预构建包不含 Apple 文件，也没有和 Apple 内核扩展链
@@ -636,7 +636,7 @@ index 732b5c3d..5486787b 100644
  能。安装在平板上完成，电脑只运行一次 `fastboot boot installer.img`，Windows、macOS 和 Linux 上 Google 的 platform-tools 都可以，之后下载、组装和写盘都由平板自己做，见[安装](INSTALL.md#安装)。平板要连能上网的 Wi‑Fi。
  
 -只有电脑路线（自定分区大小、换 macOS 版本并保留数据、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
-+只有电脑路线（预置文件、换 macOS 版本并保留数据、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
++只有电脑路线（预置文件、源码构建）要 x86_64 Linux，见[构建](BUILD.md)。
  
  ## 平板连不上 GitHub 或下载很慢怎么办
  
@@ -696,7 +696,7 @@ index 21f71fb7..2ccaa7e7 100644
  | `macos_nvram` | 清零 |
  | `macos` | 在分区上直接组装系统盘 |
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 49d5a08a..b94c7841 100644
+index 49d5a08a..8ada1173 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
 @@ -3,7 +3,7 @@
@@ -766,17 +766,37 @@ index 49d5a08a..b94c7841 100644
      def test_another_layout_stopped_before_its_esp_can_still_go_back(self):
          # android-macos and macos have the ESP at the same place: the first installation's state is still read there.
          t = self.tablet()
-@@ -1248,7 +1258,8 @@ class Protocol(unittest.TestCase):
+@@ -1228,7 +1238,7 @@ class Protocol(unittest.TestCase):
+                state={'pending', 'active', 'done'}, error={'auth', 'dhcp', 'dns', 'proxy', 'timeout', None},
+                mode={'update', 'reinstall-macos', 'install', 'restore-android'})
+ 
+-    def check(self, line):
++    def check(self, line, *, fixed_layout=None):
+         self.assertNotIn('\n', line)
+         message = json.loads(line)
+         screen = message['screen']
+@@ -1246,9 +1256,18 @@ class Protocol(unittest.TestCase):
+                 self.assertIsInstance(message['device'][key], kind, key)
+             self.assertLessEqual(set(message['modes']), self.IDS['mode'])
          elif screen == 'layouts':
-             self.assertEqual([o['id'] for o in message['options']], list(LAYOUT_SYSTEMS))
+-            self.assertEqual([o['id'] for o in message['options']], list(LAYOUT_SYSTEMS))
++            expected = [fixed_layout] if fixed_layout else list(LAYOUT_SYSTEMS)
++            self.assertEqual([o['id'] for o in message['options']], expected)
++            self.assertIn(message['selected'], expected)
              for option in message['options']:
 -                self.assertTrue(all(isinstance(n, str) and isinstance(g, int) for n, g in option['parts']))
 +                self.assertEqual({name for name, _, _ in option['parts']}, set(LAYOUT_SYSTEMS[option['id']]))
-+                self.assertTrue(all(isinstance(gib, int) and least <= gib for _, gib, least in option['parts']))
++                for _, gib, least in option['parts']:
++                    self.assertIs(type(gib), int)
++                    if fixed_layout:
++                        self.assertIsNone(least)
++                    else:
++                        self.assertIs(type(least), int)
++                        self.assertLessEqual(least, gib)
              self.assertEqual(message['regions'], ['zh_CN', 'zh_TW', 'en_US', 'en_GB', 'ja_JP', 'ko_KR'])
          elif screen == 'wifi':
              self.assertIn(message['error'], self.IDS['error'])
-@@ -1277,8 +1288,7 @@ class Protocol(unittest.TestCase):
+@@ -1277,8 +1296,7 @@ class Protocol(unittest.TestCase):
          if not samples.is_file():
              self.skipTest('the interface is not in this tree')
          for line in samples.read_text().splitlines():
@@ -786,7 +806,7 @@ index 49d5a08a..b94c7841 100644
  
      def test_a_fresh_installation_message_by_message(self):
          flows = TabletFlows('test_low_battery_without_charger_stops_before_any_write')
-@@ -1310,7 +1320,7 @@ class Protocol(unittest.TestCase):
+@@ -1310,7 +1328,7 @@ class Protocol(unittest.TestCase):
          server.start()
          secret = 'quoted"\\value'
          actions = [dict(action='lang', value='en'), dict(action='mode', value='install'),
@@ -795,7 +815,7 @@ index 49d5a08a..b94c7841 100644
                     dict(action='account', user='Bad', password=secret, confirm=secret),
                     dict(action='account', user='local_1', password=secret, confirm='wrong'),
                     dict(action='account', user='local_1', password=secret, confirm=secret), dict(action='wifi_scan'),
-@@ -1337,6 +1347,15 @@ class Protocol(unittest.TestCase):
+@@ -1337,6 +1355,15 @@ class Protocol(unittest.TestCase):
          self.assertEqual([m['reserved'] for m in messages if m['screen'] in ('confirm', 'done')], [['linux']] * 3)
          self.assertEqual(progress[-1]['percent'], 100)
          self.assertEqual({m['mode'] for m in messages if 'mode' in m}, {'install'})
@@ -811,7 +831,25 @@ index 49d5a08a..b94c7841 100644
          # The assembly downloads first: the download step shows active, and the share done is the bytes'.
          downloading = [m for m in progress if dict((s['id'], s['state']) for s in m['steps'])['download'] == 'active']
          self.assertTrue(downloading)
-@@ -1390,6 +1409,89 @@ class Protocol(unittest.TestCase):
+@@ -1356,13 +1383,11 @@ class Protocol(unittest.TestCase):
+             Path(RECORDING).write_text('\n'.join(sent) + '\n')
+ 
+     def test_account_only_when_seeding_data(self):
+-        server = setup.Server(lambda line: None, mark=lambda: None)
+-        server.probe = mock.Mock()
+-        server.layouts = lambda: dict(screen='layouts')
+-        server.confirm = lambda: dict(screen='confirm')
++        server = self.size_server('reinstall-macos')
++        self.check(json.dumps(server.current()), fixed_layout='android-macos')
+         server.online = lambda: True
+-        server.handle(dict(action='mode', value='reinstall-macos'))
+-        server.handle(dict(action='layout', id='macos'))
++        server.probe.new_macos.return_value = None
++        server.handle(dict(action='layout', id='android-macos'))
+         self.assertEqual(server.current()['screen'], 'account')
+         for name in ('root', 'www', 'calendar'):
+             server.handle(dict(action='account', user=name, password='a', confirm='a'))
+@@ -1390,6 +1415,89 @@ class Protocol(unittest.TestCase):
          self.assertEqual((error['screen'], error['step']), ('error', 'check'))
          self.assertIn('erhai-net', error['detail'])
  
