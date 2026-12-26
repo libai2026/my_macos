@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Only emit known fields. Do not persist the device tree or the raw power report.
+set -eu
+export LC_ALL=C
+
+usage() {
+    echo 'Usage: pad-status [--expect 12-hex-upstream-revision]'
+}
+
+expected=
+case "$#:${1-}" in
+    0:) ;;
+    1:--help) usage; exit 0 ;;
+    2:--expect)
+        expected=$2
+        case "$expected" in
+            *[!0-9a-f]*|'') usage >&2; exit 2 ;;
+        esac
+        if [ "${#expected}" -ne 12 ]; then usage >&2; exit 2; fi ;;
+    *) usage >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'Run this read-only check on the tablet under macOS.' >&2
+    exit 2
+fi
+
+# project_identity.py emits "onepluspad-2pro-macos VERSION (REVISION)".
+firmware=$(ioreg -p IODeviceTree -n chosen -r -d 1 -l 2>/dev/null |
+    sed -nE 's/^.*"system-firmware-version" = <?"onepluspad-2pro-macos ([0-9]+\.[0-9]+\.[0-9]+) \(([0-9a-f]{12})\)">?[[:space:]]*$/\1 \2/p' |
+    head -n 1)
+product=$(sw_vers -productVersion | grep -E '^[0-9]+(\.[0-9]+){1,2}$' || true)
+build=$(sw_vers -buildVersion | grep -E '^[0-9]+[A-Z][0-9]+[a-z]?$' || true)
+cpus=$(sysctl -n hw.ncpu | grep -E '^[0-9]+$' || true)
+memory=$(sysctl -n hw.memsize | grep -E '^[0-9]+$' || true)
+battery=$(pmset -g batt 2>/dev/null | awk '/InternalBattery/ {
+    if (match($0, /[0-9]+%/)) { print substr($0, RSTART, RLENGTH); exit }
+}')
+revision=${firmware##* }
+version=${firmware% *}
+printf 'macos=%s\nbuild=%s\nfirmware=%s\nupstream_revision=%s\ncpu_count=%s\nmemory_bytes=%s\nbattery=%s\n' \
+    "${product:-unknown}" "${build:-unknown}" "${version:-unknown}" "${revision:-unknown}" \
+    "${cpus:-unknown}" "${memory:-unknown}" "${battery:-unknown}"
+if [ -z "$revision" ]; then
+    echo 'Unrecognized project firmware. The running revision is unverified.' >&2
+    exit 2
+fi
+if [ -n "$expected" ] && [ "$revision" != "$expected" ]; then
+    echo 'Unexpected upstream revision. Check whether the previous version booted.' >&2
+    exit 1
+fi

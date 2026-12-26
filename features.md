@@ -1,0 +1,35 @@
+# Features
+
+## Purpose
+
+用 GitHub 托管运行器验证 OPPO Pad 4 Pro 的适配改动，减少需要拿真机反复安装的次数。
+
+## Status Rules
+
+`implemented` 表示仓库里已有可运行的实现。真机结论另列。`planned` 表示尚未实施，`deferred` 表示依赖还不具备。
+
+## Current Capabilities
+
+| 功能与状态 | 做法与位置 | 验证范围和下一步 |
+| --- | --- | --- |
+| 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
+| 离线更新回归 · implemented | `.github/workflows/opd2409.yml` 调用上游模拟分区测试，覆盖同版本更新、空间不足、中断续跑 | 上游事务测试使用 OPD2413 模型。OPD2409 容量和 12 GB 内存另测，不能合并推断真机已通过。 |
+| 型号显示和预览 · implemented | `patches/0001-installer-model.patch` 使用后端型号，`scripts/preview-installer.py` 在中英文安装和维护页验证三种型号 | 使用合成数据。后端按分区布局判定的型号可能与铭牌不同，首次启动仍需核对。 |
+| 启动后只读检查 · implemented | `scripts/pad-status` 输出精简状态，可核对 12 位上游提交号。模拟命令测试在 `tests/test_status.py` | 设备端命令输出格式仍需实测。上游版本相同的不同下游补丁不能仅凭该字段区分。 |
+
+## Planned Features
+
+- **真机基线 · planned**。核对 OPD2409、物理内存、容量、ColorOS 完整版本与可用恢复路径，再记录启动和外设结果。入口见 `.github/ISSUE_TEMPLATE/device.yml`。
+- **自定义驱动更新 · deferred**。需要独立验证内核与驱动的构建输入、许可、兼容布局和回退步骤。上游 `--update-only` 缩小打包范围，仍需先构建启动组件。现有 CI 不生成可刷写的驱动更新包。
+
+## Technical Principles
+
+区分模拟、编译、真机验证。只公开合成界面，原厂固件、Apple 文件与设备报告不进入构建附件。没有接入自动刷写或重启设备的流程。
+
+## Delivery Plan
+
+先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
+
+## Change Log
+
+- 2026-12-26 新增按改动选择任务、安装界面补丁、模拟更新测试、双语预览与版本检查。

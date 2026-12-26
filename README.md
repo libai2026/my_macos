@@ -18,13 +18,32 @@ This independent community project has no affiliation with or endorsement from A
 
 **If Apple or its authorized representative informs us that this project may not remain public, we will immediately stop builds and distribution, remove releases under our control and take this public repository offline upon receipt and verification of the notice.** Rights holders may contact us via [Issues](https://github.com/libai2026/my_macos/issues/new). Please identify the material and provide a verifiable official contact without posting confidential information. We cannot recall third-party copies or independent forks.
 
-## 在 GitHub 上构建
+## 不刷机时怎么验证
 
-进入 [Actions → OPD2409](https://github.com/libai2026/my_macos/actions/workflows/opd2409.yml)，选择 **Run workflow** 和 `main`。无需在本地虚拟机安装 Docker、编译内核或下载系统镜像。
+在 [Actions → OPD2409](https://github.com/libai2026/my_macos/actions/workflows/opd2409.yml) 选择 **Run workflow** 和 `main`，再按需要选模式。所有模式都在 GitHub 上运行，无需连接平板。
 
-- `check` 测试 OPD2409 的 256 GB 双系统容量和空间不足时的拒绝逻辑，并编译上游内存映射测试，包含模拟 12 GB 的设备树。
-- `installer` 在 GitHub 托管的 Ubuntu 运行器上构建 ARM64 安装环境。摘要记录大小和 SHA-256。安装环境与完整 macOS 系统盘是两个不同的产物。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，本仓库只公布构建结果，不上传镜像。
-- 提交到 `main` 涉及构建输入时自动运行，拉取请求只执行离线检查。工作流只读仓库，无需另配密钥。
+| 模式 | 验证内容 | 结果 |
+| --- | --- | --- |
+| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、同版本更新、空间不足及中断恢复 | 测试记录 |
+| `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，4 张模拟截图保留 7 天 |
+| `installer` | 在主分支同时执行预览和 ARM64 安装环境编译 | 摘要记录大小和 SHA-256，不上传镜像 |
+
+主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.16.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
+
+更新事务测试使用上游的 OPD2413 模拟分区。OPD2409 的容量测试和界面预览独立运行。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
+
+## 已安装 macOS 后核对版本
+
+把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v0.16.0。
+
+```sh
+sh pad-status
+sh pad-status --expect 99d7077fe9ae
+```
+
+脚本不需要管理员权限，不联网，不写分区。它只输出系统与固件版本、上游提交号、CPU 核数、系统报告的内存字节数和电量。可在更新前后分别保存输出，用 `diff -u before.txt after.txt` 对比。不要公开未经检查的设备报告。
+
+退出码 0 表示读到了固件版本，指定提交号时还表示匹配。1 表示提交号不符，可检查是否回退了旧版。2 表示无法确认版本、参数有误或系统不适用。上游提交号不能区分基于同一版本的不同本地补丁，请另记主仓库提交和 Actions 链接。
 
 ## 开发
 
