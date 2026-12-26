@@ -11,6 +11,11 @@
 | 0005 | wuyi-levard · [#650](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/650) · [bdf49124](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/bdf4912484fa90ac72b2990f09bb1f78dd01fbcc) | desktop 与带种子的 boot 均要求 `--persistent-data --esp`，无种子的临时启动仍可用。 |
 | 0006 | cyq1017 · [#618](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/618) · [e8425f35](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/e8425f351821e27c5734483256298096780b9637) | 主机模拟弱电源、充电切换、低电量和遥测恢复，仅增加测试。 |
 | 0007 | cyq1017 · [59df5e77](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/59df5e7763b0059c1e4a2c92668b194673f27c1a) · 下游适配 | 下载前检查 Linux 主机能否运行 `unshare -r true`，仅显示当前限制，测试实际诊断。 |
+| 0008 | cyq1017、yzddmr6 · [#694](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/694) · `31a078eb`、`9482002a` | 按文件身份判断是否需要复制，测试软链接输出目录。 |
+| 0009 | cyq1017、yzddmr6 · [#695](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/695) · `3495f905`、`b541988e` | 主机整盘同时写备份 GPT，分阶段仍由 finish 收尾。缓存键在原有 root_identity 间接覆盖的基础上显式纳入写盘脚本。 |
+| 0010 | yzddmr6 · [8cbc2027](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8cbc202725c5405303e51d6f6a4baa6a322665d9) | 扣除头、位图和 24 GiB 下载区后，按页计算最多 40 GiB 的工作区。组装函数按板级配置拒绝不足 64 GiB 的分区。 |
+
+0008、0009 各自整合原始修复和维护者后续修订。0009 保留模拟写入断言，增加缓存测试。0010 使用本版已有的板级配置和最小容量检查。测试覆盖恰好 64 GiB、低于下限和 221 GiB 的合成输入。OPD2409 的 256 GB 默认双系统分区大于 64 GiB。这里的 GPT 指 macOS 系统盘内部的分区表，没有更改平板物理盘的分区布局。CI 不运行需要真实 APFS 工具的系统卷替换测试。
 
 0005、0006 保留上游原始补丁。0007 保留原作者，调整诊断并改用预检入口验证成功路径和缺失软件包提示。三项的依赖、验证范围及其余候选见[逐项审查记录](../docs/upstream-03aee499.md)。
 
@@ -35,8 +40,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0008-installer-ui.patch
-git add patches/0008-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0011-installer-ui.patch
+git add patches/0011-installer-ui.patch
 git diff --cached --stat
 ```
 
