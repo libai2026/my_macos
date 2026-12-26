@@ -6,6 +6,8 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.16.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83)，保留完整来源和许可。
 
+本仓库的[源码标签](https://github.com/libai2026/my_macos/tags)沿用上游版本号。[本仓库 v0.16.0](https://github.com/libai2026/my_macos/tree/v0.16.0) 固定了[上游同名预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.16.0)，另含[本仓库的补丁](https://github.com/libai2026/my_macos/tree/v0.16.0/patches)。后续回移修复可在 `main` 跟进，已发布的标签保持不变。详见[标签规则](CONTRIBUTING.md#源码标签)。
+
 ## Apple 权利声明与关停承诺
 
 本项目由社区独立维护，与 Apple Inc.、OPPO、一加和高通均无隶属或授权关系。Apple、macOS 等商标归各自权利人所有。本仓库不提供 macOS 系统文件、Apple 专有镜像、密钥或设备备份。使用 Apple 软件须遵守其[许可协议](https://www.apple.com/legal/sla/docs/macOS27.pdf)，该协议将 macOS 的安装和使用限定在 Apple 品牌计算机上。本声明不授予额外许可。
