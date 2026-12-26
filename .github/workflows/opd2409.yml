@@ -53,8 +53,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends mtools
           python3 upstream/tests/installer/test_tablet.py -v \
             TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
+            TabletFlows.test_update_from_computer_without_esp_installer_dir_creates_it \
             TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
             TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
+          python3 upstream/tests/installer/test_install.py -v \
+            Acceptance.test_update_boot_rolls_back_on_oserror
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: check
