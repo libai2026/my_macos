@@ -1,0 +1,41 @@
+# 维护 OPD2409 分支
+
+## 第一次核对设备
+
+先在“设置 → 关于本机”记录型号、物理内存、存储容量和完整的 ColorOS 版本号。内存扩展不计入物理内存。可以直接使用[兼容性反馈表](https://github.com/libai2026/my_macos/issues/new?template=device.yml)。不必连接电脑或更改任何设置。
+
+| 证据 | 能确认的范围 |
+| --- | --- |
+| [社区记录](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/245#issuecomment-7952604332) | OPD2409 的 256 GB 版本有人在 v0.14.1 使用 Android 和 macOS 双系统。该记录未说明内存，且当时遇到手写笔问题。 |
+| [适配者记录](https://github.com/cescqh-cloud/pad4pro-macos#实机验证状态) | 16 GB + 512 GB 机型有升级和启动记录。 |
+| [启动模式差异](https://github.com/cescqh-cloud/pad4pro-macos/issues/3) | 同一型号在不同固件和解锁状态下进入引导程序的表现有差异。 |
+| [本仓库的自动检查](https://github.com/libai2026/my_macos/actions/workflows/opd2409.yml) | 仅核对代码、模拟输入及构建结果。12 GB + 256 GB 的真机启动、日常使用与恢复要分别记录。 |
+
+## 修改与验证
+
+1. 从最新的 `main` 创建分支。用 `git submodule update --init` 取回固定版本，先检查子模块内有没有自己的未提交修改。
+2. 在本仓库维护测试和工作流。若要修改上游代码，请先阅读其贡献指南，把可公开的源码差异保存为独立补丁并在工作流中显式应用，再验证应用后的源码。初始版本直接构建上游，尚无设备补丁。不要把只存在本机的子模块提交号推给其他人。
+3. 提交拉取请求，说明适用配置、可复现的现象和验证范围。检查工作流、子模块地址和新增代码后再合并。合入主线的构建输入变化会自动触发云端构建，纯文档变更可手动运行。
+4. 验证记录应包含本仓库提交、上游版本、Actions 链接和测试阶段。只公开必要的脱敏片段。
+
+## 跟进上游版本
+
+主线只跟进有发布附件的版本。不要将上游开发分支与旧版预构建包混用。以下命令只检查元数据。
+
+```sh
+git -C upstream fetch origin main --tags
+git -C upstream log --oneline HEAD..origin/main
+git -C upstream show origin/main:VERSION
+gh release list --repo yzddmr6/onepluspad-2pro-macos --limit 5
+```
+
+选定标签后，核对源码差异、许可和发布说明，确认对应的 `PREBUILT-SHA256SUMS`。上游版本可能被标为预览版，请用明确的标签查询。
+
+```sh
+tag=v0.16.0
+gh api "repos/yzddmr6/onepluspad-2pro-macos/releases/tags/$tag" \
+  --jq '.assets[] | select(.name == "PREBUILT-SHA256SUMS") | .digest'
+git -C upstream rev-parse "$tag^{commit}"
+```
+
+审核通过后，在新分支将子模块切到对应标签，更新 `PREBUILT.sha256`、README 版本及链接。容量变化要先复核分区和对齐规则，再决定是否更新预期值。若升级失败，可通过回退本仓库的升级提交恢复源码指针与校验文件。Git 回退不能恢复平板数据。

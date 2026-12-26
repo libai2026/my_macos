@@ -1,0 +1,40 @@
+name: OPD2409 兼容性反馈
+description: 记录一个配置的实际表现或离线测试结果
+title: "[OPD2409] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开页面。请勿粘贴序列号、设备地址、个人账号、分区文件或完整日志。
+        填表无需解锁、刷机、升级或降级。权利人通知请使用普通 Issue。
+  - type: input
+    id: model
+    attributes:
+      label: 型号、物理内存和存储容量
+      placeholder: OPD2409，12 GB + 256 GB
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: ColorOS 完整版本号（未知可留空）
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 验证阶段
+      options:
+        - 原厂系统信息
+        - 云端构建或离线测试
+        - 设备识别
+        - 真机启动
+        - 外设或日常使用
+        - 恢复
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 实际结果与预期差异
+      description: 写明复现条件、版本或 Actions 链接，以及已脱敏的最小错误片段。
+    validations:
+      required: true

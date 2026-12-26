@@ -28,6 +28,8 @@ This independent community project has no affiliation with or endorsement from A
 
 ## 开发
 
+参见[维护指南与实机证据](CONTRIBUTING.md)和[兼容性反馈表](https://github.com/libai2026/my_macos/issues/new?template=device.yml)。
+
 ```sh
 git clone --recurse-submodules https://github.com/libai2026/my_macos.git
 cd my_macos
