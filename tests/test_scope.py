@@ -26,7 +26,8 @@ class Scope(unittest.TestCase):
             git('commit', '--allow-empty', '-qm', 'base')
             initial = git('rev-parse', 'HEAD')
             for path, want in [('tests/test.py', 'check'), ('scripts/preview-installer.py', 'preview'),
-                               ('patches/model.patch', 'installer'), ('scripts/check-device', 'check')]:
+                               ('patches/model.patch', 'installer'), ('scripts/fetch-ui-inputs.py', 'installer'),
+                               ('scripts/pad-status', 'check')]:
                 before = git('rev-parse', 'HEAD')
                 file = Path(tmp) / path
                 file.parent.mkdir(exist_ok=True)

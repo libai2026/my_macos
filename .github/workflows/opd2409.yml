@@ -70,6 +70,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ninja-build python3-pil
+          python3 scripts/fetch-ui-inputs.py "$RUNNER_TEMP/ui/inputs"
           upstream/boot/installer/ui/test-protocol "$RUNNER_TEMP/ui"
           /usr/bin/python3 scripts/preview-installer.py "$RUNNER_TEMP/ui" "$RUNNER_TEMP/previews"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -103,7 +104,7 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Build the ARM64 installer on the hosted runner
         run: |
-          mkdir -p "$RUNNER_TEMP/inputs"
+          python3 scripts/fetch-ui-inputs.py "$RUNNER_TEMP/inputs"
           upstream/tools/installer-build --inputs "$RUNNER_TEMP/inputs" \
             --output "$RUNNER_TEMP/installer" --prebuilt-sums "$PWD/PREBUILT-SHA256SUMS"
       - name: Report the build without publishing firmware or disk images
