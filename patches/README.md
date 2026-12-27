@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前八份差异逐文件沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前九份差异逐文件沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -12,6 +12,7 @@
 | 0011 | yzddmr6 · [#721](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/721) · [eb9659ba](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/eb9659ba89c3d1021c868fda248ccd9644bd151c) | 保留上游两个重启键，检查 USB、忙碌状态和过期事件。 |
 | 0012 | yzddmr6 · [#732](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/732) · [d7aff8f2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d7aff8f2edccd2b8fd72963f6c1c68cc58cc4231)、`8cbc2027` | 核对分区选项和续装 GPT，检查更新时清除旧的安装选项。 |
 | 0013 | 本仓库 · [#696 后续](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/696) | 启动写入失败后，即使恢复 ESP 报错也尝试一次启动备份，验证两种恢复结果及异常链。 |
+| 0014 | 本仓独立实现 · [Mini v0.5.3 审查](../docs/pad-mini-0.5.3.md) | 触屏全新安装先在 RAM 验证安装环境，复查电量后写盘。模拟断网、错版、缺文件、低电量和续装场景。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -19,7 +20,7 @@
 
 0004 的判断依据是 `/run/installer-host`。触屏端开始事务时，如果发现电脑在本次启动期间通过 USB 执行过命令，就提示在电脑上查看进度，停用本页重试、关机等操作。标记会保留到本次启动结束，无法说明电脑端当前进度。该补丁不监控事务开始后新接入的电脑。升级时需复核上游的会话判定、错误恢复和界面协议。
 
-目录测试使用模拟下载。[构建脚本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/tools/installer-build)默认指向上游发布的安装镜像。[镜像校验](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/boot/installer/erhai-self-image)要求内核、初始内存盘和设备树与运行环境匹配。定制补丁会改变初始内存盘，端到端验证需要匹配的安装镜像。以上测试无法判断 [OPD2409 升级后卡开机的报告 #726](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/726) 的原因。
+目录测试使用模拟下载，主线另用本机 HTTP 服务核对真实编译产物。[构建脚本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/tools/installer-build)默认指向上游发布的安装镜像。[镜像校验](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/boot/installer/erhai-self-image)要求内核、初始内存盘和设备树与运行环境匹配。定制补丁会改变初始内存盘，端到端验证需要匹配的安装镜像。以上测试无法判断 [OPD2409 升级后卡开机的报告 #726](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/726) 的原因。
 
 ## 修改现有源码
 
@@ -36,8 +37,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0014-installer-ui.patch
-git add patches/0014-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0015-installer-ui.patch
+git add patches/0015-installer-ui.patch
 git diff --cached --stat
 ```
 

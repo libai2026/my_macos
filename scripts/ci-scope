@@ -9,7 +9,7 @@ case "$1" in
     push)
         if ! git cat-file -e "$3^{commit}" 2>/dev/null; then
             echo installer
-        elif ! git diff --quiet "$3" HEAD -- upstream .gitmodules 'patches/*.patch' scripts/apply-patches scripts/fetch-ui-inputs.py PREBUILT.sha256; then
+        elif ! git diff --quiet "$3" HEAD -- upstream .gitmodules 'patches/*.patch' scripts/apply-patches scripts/fetch-ui-inputs.py scripts/check-installer.py PREBUILT.sha256; then
             echo installer
         elif ! git diff --quiet "$3" HEAD -- scripts/preview-installer.py .github/workflows/opd2409.yml; then
             echo preview

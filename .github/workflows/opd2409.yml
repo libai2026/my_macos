@@ -92,7 +92,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools
           python3 upstream/tests/installer/test_tablet.py -v \
-            Protocol BootRollback SelfUpdate \
+            Protocol BootRollback SelfUpdate ProgressRate \
+            TabletFlows.test_opd2409_checks_the_environment_before_the_first_write \
+            TabletFlows.test_environment_retry_keeps_partial_bytes_in_this_session \
+            TabletFlows.test_environment_preflight_preserves_interrupted_esp_and_log \
+            TabletFlows.test_resume_reuses_the_checked_environment_without_rewriting_it \
+            TabletFlows.test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste \
+            TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+            TabletFlows.test_a_stop_after_every_write_resumes \
             TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
             TabletFlows.test_update_rehooks_boot_a_with_the_installer_boot_version \
             TabletFlows.test_a_stop_before_the_mark_resumes_with_it \
@@ -141,6 +148,7 @@ jobs:
     env:
       ERHAI_BUILD_JOBS: '4'
       ERHAI_PULL_IMAGE: '1'
+      MIRROR_PORT: '43879'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -160,7 +168,18 @@ jobs:
         run: |
           python3 scripts/fetch-ui-inputs.py "$RUNNER_TEMP/inputs"
           upstream/tools/installer-build --inputs "$RUNNER_TEMP/inputs" \
-            --output "$RUNNER_TEMP/installer" --prebuilt-sums "$PWD/PREBUILT-SHA256SUMS"
+            --output "$RUNNER_TEMP/installer" --prebuilt-sums "$PWD/PREBUILT-SHA256SUMS" \
+            --release-base "http://127.0.0.1:$MIRROR_PORT"
+      - name: Verify the built image before discarding it
+        shell: bash
+        run: |
+          if ! command -v cpio >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends cpio
+          fi
+          xz -dc "$RUNNER_TEMP/installer/esp/initramfs.img" |
+            cpio --quiet -i --to-stdout etc/erhai-installer.json > "$RUNNER_TEMP/metadata.json"
+          python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$RUNNER_TEMP/metadata.json" "$MIRROR_PORT"
       - name: Report the build without publishing firmware or disk images
         run: |
           cd "$RUNNER_TEMP/installer"
