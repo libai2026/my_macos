@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前三十一份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，0033 的 XNU 补丁及测试沿用 [APSL-2.0](APSL-2.0.txt)，0036 的 GPU 驱动和测试沿用 [NativeAdreno MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前三十二份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，0033 的 XNU 补丁及测试沿用 [APSL-2.0](APSL-2.0.txt)，0036 的 GPU 驱动和测试沿用 [NativeAdreno MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -35,6 +35,7 @@
 | 0034 | percyHu1997 · [#783](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/783) · [15bc7275](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/15bc727557cbf4e3904882d988b83456ee9bffec) | 静止画面以整行计算 30 Hz 周期。内屏切换模式时同步更新两路时序。主机模拟初始化和各档互切。 |
 | 0035 | stmtc233 · [#791](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/791) · [317c6d55](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/317c6d554c478d07803a980b4ee8ff64e76302e0) · 下游适配 | 依据帧周期等待垂直同步，保留总时限。外接屏直接由总像素和时钟求周期。检查小数刷新率、总时限边沿和真实中断丢失。 |
 | 0036 | cyq1017 · [5ad7e1b4](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5ad7e1b41a0d78fcc410b42c42944013ffe27a87) | GPU 访问失败退出时，最后一名读者通知等待访问结束的线程。主机模型覆盖电源状态变化时的退出。 |
+| 0037 | cyq1017 · [3e114314](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/3e114314a864e4baf0b167de4a319af2ff461887) | 手写笔升压初始化未收到答复时进入休眠，也向同一就绪电源域请求释放。模拟请求串行发送和休眠确认。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -59,8 +60,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0037-installer-ui.patch
-git add patches/0037-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0038-installer-ui.patch
+git add patches/0038-installer-ui.patch
 git diff --cached --stat
 ```
 
