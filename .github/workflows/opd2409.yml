@@ -21,6 +21,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  thermal-snapshot:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check synthetic thermal snapshots with macOS plutil
+        run: python3 tests/test_thermal.py -v
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -68,7 +77,7 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
-      - name: Check Bluetooth, USB and kernel sleep policies with host fixtures
+      - name: Check Bluetooth, USB, sleep, thermal and low power policies with host fixtures
         working-directory: upstream
         shell: python
         run: |
@@ -78,7 +87,9 @@ jobs:
           suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
           tests = {case['name']: case for case in suite}
           for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
-                       'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics'):
+                       'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
+                       'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
+                       'gpu-opp-policy', 'thermald-notify-map'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
                   subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],
