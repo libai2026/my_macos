@@ -1,0 +1,343 @@
+From c253d24dda6ea01332fce39e45c4ed3658b5360b Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:38:25 +0800
+Subject: [PATCH] installer: verify the release archives before erasing
+ userdata
+
+Use one cache verifier for preflight and assembly. Keep the verified archives in tmpfs and pass that directory to assembly. Check interrupted transactions until the erase has been recorded, then preserve scratch reuse. Exercise bad sums, missing and damaged archives, retries, power loss and changed layouts.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 101 +++++++++++++++++++++++++++++++++
+ tools/build-support/tablet.py  |  33 ++++++-----
+ tools/installer/tablet.py      |  53 +++++++++--------
+ 3 files changed, 150 insertions(+), 37 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index aea1ea82..0d29d317 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -496,6 +496,17 @@ class TabletFlows(unittest.TestCase):
+         self.dir = Path(self.temp.name)
+         self.log = io.StringIO()
+         self.release(MACOS)
++        self.mirror = self.dir / 'mirror'
++        self.mirror.mkdir()
++        names = runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))['ARCHIVE_NAMES'].values()
++        self.archives = {name: name.encode() for name in names}
++        self.sums = self.dir / 'prebuilt.sha256'
++        self.sums.write_text(''.join(f'{host.sha(data)}  {name}\n' for name, data in self.archives.items()))
++        for name, data in self.archives.items():
++            (self.mirror / name).write_bytes(data)
++        release = self.dir / 'release.json'
++        release.write_text(json.dumps(dict(assets=str(self.mirror))))
++        self.enterContext(mock.patch.object(tablet, 'RELEASE', release))
+         patched = mock.patch.object(tablet.system_disk, 'SystemUpdate', FakeSystem)
+         patched.start()
+         self.addCleanup(patched.stop)
+@@ -509,6 +520,7 @@ class TabletFlows(unittest.TestCase):
+     def tablet(self, table=None, boot=None, name='tablet'):
+         t = Tablet(self.dir / name, table or host.stock_table(), boot or self.android_boot, self.aux)
+         t.assembly = FakeAssembly(self.dir / (name + '-assembly'), self.fx, t)
++        t.assembly.SUMS = self.sums
+         return t
+ 
+     def installer(self, t, mode, layout=None, region='zh_CN', events=None, run=0, account=None, sizes=None):
+@@ -789,6 +801,95 @@ class TabletFlows(unittest.TestCase):
+                 self.assertFalse(list((t.root / 'run/erhai').glob('installer.img*')))
+                 self.assertFalse(list(app.work.rglob('initramfs.img')))
+ 
++    def test_opd2409_archive_failure_keeps_stock_data(self):
++        names = list(self.archives)
++        lines = self.sums.read_text()
++        for fault in ('missing-sums', 'unlisted', 'absent', 'corrupt', 'battery'):
++            with self.subTest(fault=fault):
++                t = self.tablet(opd2409_stock(), name=fault)
++                t.assembly.expected_model = 'opd2409'
++                for name in ('proc/cmdline', 'run/erhai/abl-cmdline'):
++                    (t.root / name).write_text(ABL.replace('prjname=24926', 'prjname=24924') + '\n')
++                before = t.table
++                last = self.mirror / names[-1]
++                last.write_bytes(self.archives[last.name])
++                self.sums.write_text(lines)
++                if fault == 'missing-sums':
++                    self.sums.unlink()
++                elif fault == 'unlisted':
++                    self.sums.write_text(lines.splitlines()[0])
++                elif fault == 'absent':
++                    last.unlink()
++                elif fault == 'corrupt':
++                    last.write_bytes(b'wrong build')
++                received = []
++
++                def count(step, done, total):
++                    if step == 'check':
++                        received.append(done)
++                        if fault == 'battery' and done == len(b'installer.img') + sum(map(len, self.archives.values())):
++                            t.power(10, False)
++
++                app = self.installer(t, 'install', 'android-macos', sizes=dict(android=64))
++                app.events.transferred = count
++                reason = {'missing-sums': self.sums.name, 'unlisted': 'lists no', 'absent': last.name,
++                          'corrupt': 'SHA-256', 'battery': 'Battery at 10%'}
++                with self.assertRaisesRegex((OSError, ValueError, RuntimeError), reason[fault]), \
++                        contextlib.redirect_stdout(self.log):
++                    app.run()
++                self.assertEqual(t.table, before)
++                self.assertEqual(self.boot_a(t), self.android_boot)
++                self.assertFalse(self.tablet_writes(t))
++                self.assertFalse(any('--setrw' in command for command in app.channel.commands))
++                self.assertEqual(received, sorted(received))
++                self.assertEqual(app.env_bytes, 0)
++
++    def test_archive_retry_rechecks_ram_and_hands_verified_files_to_assembly(self):
++        t = self.tablet()
++        first, second, _, last = self.archives
++        (self.mirror / last).unlink()
++        with self.assertRaisesRegex(FileNotFoundError, last), contextlib.redirect_stdout(self.log):
++            self.installer(t, 'install', 'android-macos').run()
++        self.assertFalse(self.tablet_writes(t))
++        cache = t.root / 'run/erhai/prebuilt'
++        (self.mirror / first).unlink()   # only the valid cache is available
++        (cache / second).write_bytes(b'stale')
++        (self.mirror / last).write_bytes(self.archives[last])
++        assemble = t.assembly.assemble
++
++        def offline(**kwargs):
++            self.assertEqual(kwargs['prebuilt_source'], cache)
++            self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, self.archives)
++            return assemble(**kwargs)
++
++        t.assembly.assemble = offline
++        self.run_installer(self.installer(t, 'install', 'android-macos', run=1))
++        self.check_installed(t, 'android-macos')
++
++    def test_archives_required_until_userdata_erase_is_recorded(self):
++        last = list(self.archives)[-1]
++        for cut, android in [('format:macos_esp', 64), ('flash:macos_nvram', 96), ('flash:macos_nvram', 64)]:
++            with self.subTest(cut=cut, android=android):
++                (self.mirror / last).write_bytes(self.archives[last])
++                t = self.tablet(name=f'{cut}-{android}')
++                self.stop_after(self.installer(t, 'install', 'android-macos', sizes=dict(android=64)), cut)
++                shutil.rmtree(t.root / 'run/erhai/prebuilt', ignore_errors=True)
++                (self.mirror / last).unlink()
++                t.events.clear()
++                table, esp = t.table, t.esp()
++                app = self.installer(t, 'install', 'android-macos', sizes=dict(android=android), run=1)
++                if cut == 'flash:macos_nvram' and android == 64:
++                    with mock.patch.object(t.assembly, 'assemble', wraps=t.assembly.assemble) as assemble:
++                        self.run_installer(app)
++                    self.assertEqual(assemble.call_args.kwargs['prebuilt_source'], str(self.mirror))
++                    self.check_installed(t, 'android-macos', android=64)
++                else:
++                    with self.assertRaisesRegex(FileNotFoundError, last), contextlib.redirect_stdout(self.log):
++                        app.run()
++                    self.assertEqual((t.table, t.esp()), (table, esp))
++                    self.assertFalse(self.tablet_writes(t))
++                    self.assertFalse(any('--setrw' in command for command in app.channel.commands))
++
+     def test_environment_retry_keeps_partial_bytes_in_this_session(self):
+         t = self.tablet()
+         original = t.assembly.download
+diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
+index 82ad6841..72f7d27d 100644
+--- a/tools/build-support/tablet.py
++++ b/tools/build-support/tablet.py
+@@ -59,6 +59,8 @@ STAGES, BESIDE_STAGES = 8, 5   # of an assembly's progress: beside an installed
+ CHUNK = 128 * MIB   # an APFS chunk of 4 KiB blocks: the container grows by whole chunks
+ MODULE = Path('/lib/modules/apfs.ko')
+ PROGRAMS = Path('/opt/erhai/bin')         # mkapfs, apfsck and macho-inventory built for the tablet
++PREBUILT = runpy.run_path(str(SUPPORT / 'prebuilt.py'))
++PREBUILT_ESTIMATE = 50 * MIB   # nominal transfer size until the archives are local
+ SUMS = Path('/opt/erhai/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
+ APPLE = ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')
+ SCAN = 'EFI/DARWIN/scan'   # on the ESP: what an update needs of the installed system's trust (root-inventory.json, ...)
+@@ -282,12 +284,13 @@ def parse_sha256sums(text):
+     return want
+ 
+ 
+-def prebuilt(source, sums, cache, output, progress=None):
+-    """The release's prebuilt archives from SOURCE (a release download URL or a directory), checked against SUMS (the
+-    installation environment's list), unpacked into OUTPUT as tools/build's hydrate leaves them."""
+-    module = runpy.run_path(str(SUPPORT / 'prebuilt.py'))
++def fetch_prebuilt(source, sums, cache, progress=None):
++    """Populate CACHE with this release's verified archives, without unpacking them."""
++    if not source:
++        version = (REPO / 'VERSION').read_text().strip()
++        source = f'{PREBUILT["DEFAULT_RELEASE_BASE"]}/v{version}'
+     want = parse_sha256sums(Path(sums).read_text())
+-    names = list(module['ARCHIVE_NAMES'].values())
++    names = list(PREBUILT['ARCHIVE_NAMES'].values())
+     if missing := [n for n in names if n not in want]:
+         raise ValueError(f'{sums} lists no {", ".join(missing)}')
+     sizes = {}
+@@ -302,7 +305,13 @@ def prebuilt(source, sums, cache, output, progress=None):
+             continue
+         url = f'{str(source).rstrip("/")}/{name}' if re.match(r'https?://', str(source)) else Path(source) / name
+         _get(url, cache / name, progress, want[name])
+-    module['unpack'](cache, output)
++
++
++def prebuilt(source, sums, cache, output, progress=None):
++    """The release's prebuilt archives from SOURCE (a release download URL or a directory), checked against SUMS (the
++    installation environment's list), unpacked into OUTPUT as tools/build's hydrate leaves them."""
++    fetch_prebuilt(source, sums, cache, progress)
++    PREBUILT['unpack'](cache, output)
+     return output
+ 
+ 
+@@ -533,12 +542,11 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
+     # What a previous attempt finished is kept: the OS image (decrypted again, the zeroing cleared its place) and the
+     # other members as their plain images.
+     version = (REPO / 'VERSION').read_text().strip()
+-    source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
+     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
+-    prebuilt_bytes = sum((Path(source) / n).stat().st_size for n in runpy.run_path(str(SUPPORT / 'prebuilt.py'))
+-                         ['ARCHIVE_NAMES'].values()) if Path(str(source)).is_dir() else 50 * MIB
++    prebuilt_bytes = sum((Path(prebuilt_source) / n).stat().st_size for n in PREBUILT['ARCHIVE_NAMES'].values()) \
++        if prebuilt_source and Path(prebuilt_source).is_dir() else PREBUILT_ESTIMATE
+     fetched = Progress(progress, 'download', prebuilt_bytes + sum(m['compressed'] for m in members.values()))
+-    prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
++    prebuilt(prebuilt_source, sums, downloads / 'prebuilt', output, fetched)
+     runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
+     images, encrypted = {}, []
+     for component in ('OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS', 'StaticTrustCache', 'Cryptex1,SystemTrustCache',
+@@ -723,11 +731,10 @@ def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebu
+     tools = apfs_vm.Local(work, module, programs)
+     installed = json.loads((esp / 'EFI/DARWIN/VERSION').read_text())
+     version = (REPO / 'VERSION').read_text().strip()
+-    source = prebuilt_source or f'{runpy.run_path(str(SUPPORT / "prebuilt.py"))["DEFAULT_RELEASE_BASE"]}/v{version}'
+     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
+     kernelcache = members['KernelCache']
+-    fetched = Progress(progress, 'download', 50 * MIB + kernelcache['compressed'])
+-    prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
++    fetched = Progress(progress, 'download', PREBUILT_ESTIMATE + kernelcache['compressed'])
++    prebuilt(prebuilt_source, sums, downloads / 'prebuilt', output, fetched)
+     runpy.run_path(str(SUPPORT / 'wifi.py'))['place_firmware'](output / 'wifi/install', model)
+     archive = download_member(ipsw, kernelcache, downloads, fetched, apple_mirror)
+     anchor = work / 'disk.json'
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index fc698497..23a8e074 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -388,7 +388,7 @@ class TabletInstaller(main.Installer):
+     def holds_env(self, path):
+         return self.channel.run(f'if erhai-self-image {quote(path)}; then echo present; fi') == 'present'
+ 
+-    def prepare_install_env(self, work):
++    def prepare_install_env(self, work, progress):
+         """Before partitioning, verify the running environment in RAM or reuse it on an unchanged, resumed ESP."""
+         own, directory = self.own_env()
+         if self.resumed:
+@@ -397,7 +397,7 @@ class TabletInstaller(main.Installer):
+                     return directory, None
+         staged = work / 'env'
+         # /run is tmpfs. Keep the downloader's .part across retries, never on the old ESP.
+-        self.stage_env(self.path('/run/erhai/installer.img'), staged, own['url'])
++        self.stage_env(self.path('/run/erhai/installer.img'), staged, own['url'], progress)
+         need(self.holds_env(staged), 'The staged installer environment is incomplete or differs from this build')
+         return directory, staged
+ 
+@@ -423,29 +423,23 @@ class TabletInstaller(main.Installer):
+         """VERSION's installer.img from URL, put on the ESP for the boot menu: this release's, or, with its SHA256, another's."""
+         staged, image = self.work / 'installer-env', root / DIR / 'installer.img'
+         image.parent.mkdir(parents=True, exist_ok=True)
+-        self.stage_env(image, staged, url, root=root, sha256=sha256)
+-        self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
+-
+-    def stage_env(self, image, staged, url, *, root=None, sha256=None):
+-        module = self.assembly()
+         size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
+-        step = 'check' if root is None else 'download'
+-        if root is not None:
+-            part = image.with_name(image.name + '.part')
+-            self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
++        part = image.with_name(image.name + '.part')
++        self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
+ 
+         def arrived(name, done, total):
+-            if name == 'check':
+-                self.events.transferred(name, done, total)
+-            else:
+-                self.env_bytes = done
+-                self.events.transferred(name, done, None)   # its total comes with the assembly's
++            self.env_bytes = done
++            self.events.transferred(name, done, None)   # its total comes with the assembly's
+ 
++        self.stage_env(image, staged, url, self.assembly()['Progress'](arrived, 'download', size), sha256)
++        self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
++
++    def stage_env(self, image, staged, url, progress, sha256=None):
+         def check(part):
+             if sha256:
+                 need(main.digest(part) == sha256, f'{url}: SHA-256 {main.digest(part)}, expected {sha256}')
+             self.channel.run(f'erhai-self-image {quote(staged)} --from {quote(part)}' + (' --any' if sha256 else ''))
+-        module['download'](url, image, module['Progress'](arrived, step, size), check)
++        self.assembly()['download'](url, image, progress, check)
+         image.unlink()
+ 
+     def start_env(self, root, directory, staged=None):
+@@ -564,7 +558,8 @@ class TabletInstaller(main.Installer):
+         self.events.step('check')
+         self.check_power()
+         self.check_memory()
+-        self.assembly()['preflight']()
++        module = self.assembly()
++        module['preflight']()
+         esp = self.read_esp()
+         state = self.start(esp)
+         self.resumed = state is not None
+@@ -578,13 +573,23 @@ class TabletInstaller(main.Installer):
+         self.manifest['layout'] = self.args.layout
+         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+             prepared = None
++            source = assets()
+             if not keep:
+-                prepared = self.prepare_install_env(Path(tmp))
++                # A state saved at format still has userdata to erase. Later resumes can reuse scratch offline.
++                before_erase = state is None or 'erase:userdata' not in state['completed']
++                size = int(self.fb.variable('partition-size:boot_a'), 16)
++                total = size + (module['PREBUILT_ESTIMATE'] if before_erase else 0)
++                progress = module['Progress'](self.events.transferred, 'check', total)
++                prepared = self.prepare_install_env(Path(tmp), progress)
++                if before_erase:
++                    cache = self.path('/run/erhai/prebuilt')
++                    module['fetch_prebuilt'](source, module['SUMS'], cache, progress)
++                    source = cache
+                 self.check_power()
+             self.state = state
+-            self.apply_install(esp, keep, prepared)
++            self.apply_install(esp, keep, prepared, source)
+ 
+-    def apply_install(self, esp, keep, prepared):
++    def apply_install(self, esp, keep, prepared, source):
+         if self.resumed:
+             # The assembled ESP files lived only in RAM: re-run assemble before files:macos_esp (like main.py verify-boot).
+             if f'assemble:{MACOS_NAME}' in self.state['completed'] and 'files:macos_esp' not in self.state['completed']:
+@@ -634,7 +639,7 @@ class TabletInstaller(main.Installer):
+             erase=lambda name: self.fb.run('erase', name),
+             flash=lambda name: self.flash_nvram(new),
+             environment=lambda name: self.fetch_env(new, prepared),
+-            assemble=lambda name: self.assemble(new),
++            assemble=lambda name: self.assemble(new, source),
+             files=lambda name: self.write_esp_files(new, keep),
+             boot=lambda name: self.write_boot(keep),
+         )
+@@ -662,7 +667,7 @@ class TabletInstaller(main.Installer):
+         zero_image(image, table.part('macos_nvram').size)
+         self.fb.flash('macos_nvram', image)
+ 
+-    def assemble(self, table):
++    def assemble(self, table, source):
+         recipe_path = self.work / 'recipe.toml'
+         try:
+             DESKTOP['save_private'](recipe_path, recipe(self.region, **self.account))
+@@ -670,7 +675,7 @@ class TabletInstaller(main.Installer):
+             self.assembled = self.assembly()['assemble'](
+                 device=CFG['disk'] + str(table.part(MACOS_NAME).number), layout=self.args.layout, recipe=recipe_path,
+                 downloads=self.downloads(), progress=self.transferred, model=self.model['name'],
+-                prebuilt_source=assets())
++                prebuilt_source=source)
+         finally:
+             recipe_path.unlink(missing_ok=True)
+         print('Assembly: ' + json.dumps(self.assembled.get('stats')), flush=True)

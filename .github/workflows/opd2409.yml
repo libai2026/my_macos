@@ -94,6 +94,9 @@ jobs:
           python3 upstream/tests/installer/test_tablet.py -v \
             Protocol BootRollback SelfUpdate ProgressRate \
             TabletFlows.test_opd2409_checks_the_environment_before_the_first_write \
+            TabletFlows.test_opd2409_archive_failure_keeps_stock_data \
+            TabletFlows.test_archive_retry_rechecks_ram_and_hands_verified_files_to_assembly \
+            TabletFlows.test_archives_required_until_userdata_erase_is_recorded \
             TabletFlows.test_environment_retry_keeps_partial_bytes_in_this_session \
             TabletFlows.test_environment_preflight_preserves_interrupted_esp_and_log \
             TabletFlows.test_resume_reuses_the_checked_environment_without_rewriting_it \
@@ -141,7 +144,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   installer:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.check.outputs.mode == 'installer'
+    if: >-
+      needs.check.outputs.mode == 'installer' && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/dev/')))
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -177,9 +183,14 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends cpio
           fi
+          meta="$RUNNER_TEMP/installer-metadata"
+          mkdir "$meta"
           xz -dc "$RUNNER_TEMP/installer/esp/initramfs.img" |
-            cpio --quiet -i --to-stdout etc/erhai-installer.json > "$RUNNER_TEMP/metadata.json"
-          python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$RUNNER_TEMP/metadata.json" "$MIRROR_PORT"
+            (cd "$meta" && cpio --quiet -id --no-absolute-filenames \
+              etc/erhai-installer.json opt/erhai/release.json opt/erhai/prebuilt.sha256)
+          cmp PREBUILT-SHA256SUMS "$meta/opt/erhai/prebuilt.sha256"
+          python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$meta/etc/erhai-installer.json" \
+            "$MIRROR_PORT" "$meta/opt/erhai"
       - name: Report the build without publishing firmware or disk images
         run: |
           cd "$RUNNER_TEMP/installer"

@@ -39,3 +39,7 @@ class InstallerDelivery(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('rejected a different initramfs', result.stdout)
+                (fixture.dir / 'release.json').write_text(json.dumps(dict(version=version, assets=base)))
+                result = subprocess.run([*command, fixture.dir], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Archive source differs', result.stderr)
