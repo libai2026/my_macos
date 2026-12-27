@@ -34,3 +34,28 @@ sh pad-thermal
 - [#534](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/534) 是 OPD2409 16+512 的 v0.14.1 报告。CPU 峰值 103°C，某次面板同时显示 CPU 98°C、机身测点 55°C、电池 35°C、整机 18.8 W。缺少同条件对照，不能据此认定充电、刷新率或某个驱动是主因。
 - [v0.17.0 板级定义](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L11-L24) 规定 CPU 和 GPU 的被动降频点分别是 118°C 和 105°C，另有 XO 保护。[机身传感器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L59-L61) 只做遥测。这些芯片阈值不能用作安全接触温度。没有改动硬件保护或充电参数。
 - [0033](../patches/0033-usb-sleep.patch) 回移上游空口误唤醒修复。原始报告来自 OPD2413。主机测试验证空口角色切换和真实接入状态的判定。现有安装环境构建不重编 macOS 内核，不能让原版 v0.17.0 自动获得修复。尚无 OPD2409 实机功耗、温度或续航对照。
+
+## 静止画面下的刷新率
+
+上游 [#773](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/773) 报告 OPD2413 在 90 Hz 模式下切换画面时偶有黑闪。亮屏且画面静止时，内部面板原本可将刷新率降到约 30 Hz。0034 修正了静止帧的整行时序，0035 减少将正常垂直同步误判为丢失、不再进入静止降刷的情况。这些源码改动需要重新构建并运行显示驱动才会生效。
+
+模拟已覆盖内屏 90、120、144 Hz 模式互切和亮屏静止，以及外接屏的等待边界。尚未实测是否消除黑闪或降低温度。验证时可固定亮度、供电和刷新率，比较静止桌面、滚动窗口、停止滚动后的整机功耗和操作流畅度。不要把亮屏降刷算作系统休眠。
+
+## 播放视频时 GPU 长时间处于高频档
+
+上游 [#929](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/929) 报告 v0.17.0 播放视频时 GPU 忙时约 26%，却经常请求较高频率。该报告没有给出逐帧截止时间，不能据此判定 GPU 一定可以降频。[#925](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/925) 也提到低电量模式下滚动和拖窗变卡。分支保留原有频率策略。
+
+已安装项目版 macOS 且设备温度正常时，可以把 [pad-gpu](../scripts/pad-gpu) 复制到平板，播放日常观看的视频时执行以下命令。无需安装 Python。脚本间隔 10 秒读取两次驱动计数，中间不轮询、不产生测试负载。
+
+```sh
+sh pad-gpu
+```
+
+在同一应用暂停视频、画面静止后，再运行一次。两次尽量保持屏幕亮度、刷新率、应用窗口和供电条件一致。另用 `sh pad-thermal` 记录相邻时间的整机功耗和温度，记下有无卡顿或追帧。不要把两次瞬时温度之差直接归因于 GPU。
+
+- `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
+- `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、休眠时间占计入时长的百分比。GPU 醒着时也可能空闲，这两项不必合计为 100%。
+- `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各档增量毫秒数。
+- `gpu_submits` 是提交次数，多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
+
+脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。

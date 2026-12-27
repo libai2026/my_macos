@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
       - name: Check synthetic thermal snapshots with macOS plutil
         run: python3 tests/test_thermal.py -v
+      - name: Compare synthetic GPU counters with macOS awk
+        run: python3 tests/test_gpu_sample.py -v
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

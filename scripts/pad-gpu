@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Difference two read-only DCVS reports. No polling or load generation between them.
+set -eu
+export LC_ALL=C
+case "$#:${1-}" in
+    0:) ;;
+    1:--help) echo 'Usage: pad-gpu  (two samples, 10 seconds apart)'; exit 0 ;;
+    *) echo 'Usage: pad-gpu' >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'Run this read-only check on the tablet under macOS.' >&2
+    exit 2
+fi
+
+unavailable() {
+    echo 'GPU counters unavailable or inconsistent. No interval reported.' >&2
+    exit 2
+}
+
+first=$(sysctl -n machdep.sm8750_gpu_busy 2>/dev/null) || unavailable
+case "$first" in 'busy_us '*) ;; *) unavailable ;; esac
+sleep 10
+last=$(sysctl -n machdep.sm8750_gpu_busy 2>/dev/null) || unavailable
+
+# Sm8750Gpu.cpp sysctlGpuBusy: level 0 is asleep, up to 16 active GMU levels.
+# The driver updates its counters asynchronously. Normalize by the reported
+# residency interval and reject resets, mismatched tables and partial records.
+printf '%s\n%s\n' "$first" "$last" | awk '
+    function invalid() { bad=1; exit 1 }
+    function counter(v) { return v ~ /^[0-9]+$/ && v+0 <= 9007199254740991 }
+    {
+        if (NR>2 || NF<13 || NF>28 || $1!="busy_us" || $3!="low_busy_us" ||
+            $5!="submits" || $7!="bursts" || $9!="low_submits" || $11!="ms_at_mhz") invalid()
+        if (NR==2 && NF!=fields) invalid()
+        fields=NF
+        for (i=2; i<=10; i+=2) {
+            if (!counter($i) || $i+0<base[i]) invalid()
+            delta[i]=$i-base[i]
+            base[i]=$i+0
+        }
+        for (i=12; i<=NF; ++i) {
+            if (split($i,p,":")!=2 || !counter(p[1]) || !counter(p[2])) invalid()
+            mhz=p[1]+0
+            if ((i==12 && mhz!=0) || (i>12 && mhz<=freq[i-1]) ||
+                (NR==2 && (mhz!=freq[i] || p[2]+0<base[i]))) invalid()
+            freq[i]=mhz
+            delta[i]=p[2]-base[i]
+            base[i]=p[2]+0
+        }
+    }
+    END {
+        if (bad || NR!=2) exit 1
+        for (i=12; i<=fields; ++i) {
+            total+=delta[i]
+            weighted+=freq[i]*delta[i]
+        }
+        if (!total || delta[2]>total*1000) exit 1
+        awake=total-delta[12]
+        printf "gpu_accounted_ms=%.0f\ngpu_busy_pct=%.2f\ngpu_asleep_pct=%.2f\n", total, delta[2]/(10*total), 100*delta[12]/total
+        printf "gpu_submits=%.0f\n", delta[6]
+        if (awake) printf "gpu_awake_vote_mhz=%.2f\n", weighted/awake
+        else print "gpu_awake_vote_mhz=unknown"
+        for (i=13; i<=fields; ++i)
+            printf "gpu_vote_%.0f_mhz_ms=%.0f\n", freq[i], delta[i]
+    }' || unavailable
