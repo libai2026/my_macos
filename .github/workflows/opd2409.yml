@@ -148,6 +148,10 @@ jobs:
             Acceptance.test_install_with_host_android_backup \
             Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot \
             Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+            Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions \
+            Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents \
+            Acceptance.test_resume_rejects_changed_table_and_bundle \
+            Acceptance.test_next_boot_install_resume_preview_and_validation \
             Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
   preview:
