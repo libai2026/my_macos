@@ -53,6 +53,7 @@ jobs:
       - name: Check backup GPT, cache invalidation and tablet workspace
         working-directory: upstream
         run: |
+          python3 tests/image/test_system_update.py -v
           python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse
           python3 tests/build/test_build_cache.py -v \
             ScopedKeysAndInputVerificationTest.test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity

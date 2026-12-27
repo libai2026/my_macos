@@ -1,0 +1,79 @@
+From 528b35c58254892655c4f0bfa5584aeb2a092fa9 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:22:56 +0800
+Subject: [PATCH] image: reject short RAW reads in StoreImage.pages()
+
+Check that StoreImage.pages() reads the full n * PAGE bytes for each RAW
+chunk and raise OSError on a short read, matching PlainDisk.pages().
+
+Add a unit test covering intact and truncated RAW chunks.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: GPT 6.3 <noreply@openai.com>
+---
+ image/system_disk.py              |  5 ++++-
+ tests/image/test_system_update.py | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/image/system_disk.py b/image/system_disk.py
+index c9255ea1..c5193e4e 100644
+--- a/image/system_disk.py
++++ b/image/system_disk.py
+@@ -444,7 +444,10 @@ class StoreImage:
+                 blocks, offset = self.chunks[i]
+                 n = min(end, self.starts[i] + blocks) - block
+                 self.handle.seek(offset + (block - self.starts[i]) * PAGE)
+-                out += self.handle.read(n * PAGE)
++                data = self.handle.read(n * PAGE)
++                if len(data) != n * PAGE:
++                    raise OSError(f'{self.handle.name}: short read at block {block} of the store image')
++                out += data
+             else:
+                 n = min(end, self.starts[i + 1] if i + 1 < len(self.starts) else end) - block
+                 out += bytes(n * PAGE)
+diff --git a/tests/image/test_system_update.py b/tests/image/test_system_update.py
+index b98e54c6..925c11b8 100644
+--- a/tests/image/test_system_update.py
++++ b/tests/image/test_system_update.py
+@@ -4,6 +4,7 @@
+ from pathlib import Path
+ import struct
+ import sys
++import tempfile
+ import types
+ import unittest
+ import uuid
+@@ -39,5 +40,32 @@ class KeptVolumes(unittest.TestCase):
+             self.volumes(0x201)
+ 
+ 
++class StoreImageShortRead(unittest.TestCase):
++    def test_intact_and_truncated_raw_chunks(self):
++        pages = 1
++        base = 1 + system_disk.bitmap_blocks(pages)
++        payload = bytes(range(256)) * (system_disk.PAGE // 256)
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / 'store.img'
++            writer = system_disk.SparseWriter(path, base + pages)
++            writer.put(base, payload)
++            writer.close()
++            store = system_disk.StoreImage(path, pages)
++            try:
++                self.assertEqual(store.pages(0, 1), payload)
++            finally:
++                store.handle.close()
++            size = path.stat().st_size
++            for cut in (1, system_disk.PAGE):
++                with path.open('r+b') as handle:
++                    handle.truncate(size - cut)
++                store = system_disk.StoreImage(path, pages)
++                try:
++                    with self.assertRaisesRegex(OSError, 'short read'):
++                        store.pages(0, 1)
++                finally:
++                    store.handle.close()
++
++
+ if __name__ == '__main__':
+     unittest.main()
