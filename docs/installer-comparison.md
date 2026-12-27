@@ -7,7 +7,7 @@
 | 项目及星数 | 解决了什么问题 | 本分支的决定 |
 | --- | --- | --- |
 | [OPPO Pad Mini](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release) · 3,953 | v0.5.3 以后的 [4200d48f](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/4200d48fac1e9064a6a09f0dcbd024b4d8898b75) 修复 UFS 并发测试把单块探测也拖到超时的问题，并检查控制器意外重置次数。 | 借鉴对副作用的断言。恢复中断测试逐项检查实际写入序列、旧分区表和 ESP 文件。此提交只改 Mini 模拟器，不能修复 OPD2409 存储驱动。[上一轮审查](pad-mini-0.5.3.md)已覆盖附件预检和下载续传。 |
-| [OnePlus Pad 2 Pro](https://github.com/yzddmr6/onepluspad-2pro-macos) · 2,713 | [#812](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/812) 修正电脑端在 fastbootd 下先报 B 槽的误导提示。[#795](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/795) 报告安装器挂载 ESP 成功后仍无法写入。 | 回移 [21ef5166](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/21ef51662b8a49d90c0c0b8176a08e3457e8d02b) 的代码和测试为 0017。暂缓 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551)，它会自动修复 FAT 并删除找回的文件。先在可丢弃的文件系统上验证写入前后只读状态、备份保留和中断行为。 |
+| [OnePlus Pad 2 Pro](https://github.com/yzddmr6/onepluspad-2pro-macos) · 2,713 | [#812](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/812) 修正电脑端在 fastbootd 下先报 B 槽的误导提示。[#795](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/795) 报告安装器挂载 ESP 成功后仍无法写入。 | 回移 [21ef5166](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/21ef51662b8a49d90c0c0b8176a08e3457e8d02b) 的代码和测试为 0017。0029 参考 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551) 的可写挂载和只读标记检查。暂缓自动修复 FAT 和删除找回文件，避免改动唯一的备份。 |
 | [edk2-msm](https://github.com/edk2-porting/edk2-msm) · 2,610 | [按设备配置读取引导镜像头版本](https://github.com/edk2-porting/edk2-msm/commit/7b1ba02348e17d32de7d1aa143f1ffa3679a8046)，[为特定机型启用 A/B 槽](https://github.com/edk2-porting/edk2-msm/commit/afa335171a241369e50f3348e5f1131cbd2cba39)。 | [所查版本](https://github.com/edk2-porting/edk2-msm/tree/e1952621f419f8db60ed28271264e1b5184c571d)未找到 OPD2409 板级配置。保留本机型的 A 槽限制，补测 B 槽、双活动和无活动均拒绝恢复。 |
 | [Asahi Installer](https://github.com/AsahiLinux/asahi-installer) · 964 | [计算 APFS 缩容下限](https://github.com/AsahiLinux/asahi-installer/blob/09279fb91264160f8cb7960289370069bef479f9/src/main.py#L815-L842)时取预留空间与系统报告下限中的较大值，区分总空闲量与可分配空间。 | 本项目升级要在空闲区内组装系统，已有[连续空间检查](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/tools/installer/tablet.py#L719-L765)及碎片化测试。保留该检查，后续可在确认页展示所需空间和最大两段可用空间。Mac 的 diskutil 和预留数值不适用。 |
 | [macOSOniPad](https://github.com/nfzerox/macOSOniPad) · 466 | [5bc9590b](https://github.com/nfzerox/macOSOniPad/commit/5bc9590ba2c904d44f7735919c122308c9662792) 将固定约 60 秒的 Wi-Fi 断线定位到 iPadOS 与 macOS 驱动事件结构差异。 | 仅参考按断线周期、原因和唤醒时间归类的排查思路。芯片与驱动栈不同，没有证据指向同一根因，不移植二进制改动。 |
@@ -46,7 +46,7 @@
 
 - 电脑安装可能没在 ESP 上留原件。启动镜像仍完整时可继续兼容的重装。需要 Android 的布局先用引导制作工具检查输入格式，不能把纯 macOS 的启动镜像当作 Android 原件。
 - 启动镜像断写且缺少原件时，停止安装。纯 macOS 目标也要检查备用镜像中已有的 AVB 尾部能否解析。没有实现自动修复。
-- 这些检查依赖能读到 ESP 上的记录或残留文件。ESP 挂载失败与改表后还未格式化可能表现相同。若记录、备份文件和续装状态全部消失，也无法仅从现场判断是否曾有备份。
+- 这些检查依赖能读到 ESP 上的记录或残留文件。ESP 挂载失败时，0029 只为符合[空白分区条件](#esp-与续装检查)的全新安装保留入口。若记录、备份文件和续装状态全部消失，也无法仅从现场判断是否曾有备份。
 
 ### 离线另存
 
@@ -63,6 +63,23 @@ python3 scripts/save-android-backup.py /private/second-disk/android-copy
 离线检查也会核对原厂记录、整数长度和已知非原件标记。它无法读取设备实际分区长度，文件与清单一致仍不足以判定可恢复。
 
 恢复使用 `table.txt` 和三份启动镜像，`gpt.bin` 仅按记录校验摘要并归档。此副本不含用户文件、完整固件或安装续跑状态。模拟验证了原目录移走后，电脑端仍能读取副本并完成模拟恢复。未在真机验证写入、启动或救援。
+
+## ESP 与续装检查
+
+0028 和 0029 针对触屏安装器。只读标记检查限于触屏端的 `TabletInstaller.esp()`。更新流程沿用电脑端代码写入部分文件时，仍走原有的挂载路径。电脑端的挂载方式和续装流程未改。模拟使用临时文件、合成启动镜像和模拟挂载，未验证真实 FAT、UFS 掉电或特定 ColorOS 与 OTA 版本。
+
+| 现场情况 | 触屏端的处理 |
+| --- | --- |
+| 启动输入与板级配置不符 | 对照板级配置检查 `boot_a` 字节数。需要 Android 时，复用组装工具检查内核格式、入口和 Stage 0 跳转距离。实际组装时仍要核对完整载荷大小。 |
+| 续装或启动分区断写后的更新需要 Android 备份 | 比较当前 `init_boot_a`、`vendor_boot_a` 与已核验备份的摘要。任一不符就停止。普通更新保持原流程。 |
+| GPT 有 ESP 但无法挂载 | 保留布局重装会停止。全新安装仅在下述空白分区条件满足时继续。卸载失败也会上报。 |
+| 挂载时或同步后变成只读 | 明确请求可写挂载，写入前和正常同步后检查只读标记，异常时尝试卸载。不会自动修复 FAT 或清理找回文件。 |
+| 续装记录损坏或步骤顺序不可能 | 核对设备、分区表、布局、安装模式和已完成步骤，在下载和写盘前停止。USB 调试设置只接受布尔值，缺项默认关闭。换地区或设置账户后重新组装的合法次序仍可继续。 |
+| 记录显示已写完 `boot_a` | 跳过写入前检查当前引导结构、Stage 0 和是否包含 Android。与布局不符时保留记录并停止。 |
+
+改写 GPT 后、格式化前若发生中断，未格式化的 ESP 也可能无法挂载。仅当内核中的内置分区位置、大小和身份与 GPT 一致，当前启动镜像能解析为未挂钩的 Android v4 且内核检查通过，才分块读取整个 ESP。所有字节均可读且为零才允许继续已确认的全新安装。该检查多读一遍分区，旧数据即使只剩一个非零字节也会阻止重试。全零无法证明先前的分区布局或固件来源。
+
+若另一次全新安装写完 GPT 却没来得及格式化，原位置可能仍有旧记录。只有旧记录本身合法、磁盘和受保护分区一致、ESP 起止位置相同且末三个分区标识均已更换时，才忽略旧记录。单个标识异常会停止。检查不能证明所有已记录步骤都已持久化，也不能恢复已丢失的备份。即使成功挂载，仍可能存在读写故障或文件系统损坏。
 
 ## 分区表中断测试
 

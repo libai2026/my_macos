@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前二十二份差异逐文件沿用原许可。0017、0021、0024、0025 和 0026 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前二十四份差异逐文件沿用原许可。0017、0021、0024、0025 和 0026 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -26,6 +26,8 @@
 | 0025 | 本仓独立实现 · [电脑端恢复重连](../docs/installer-comparison.md#分区表中断测试) | 写表入口复核 GPT。电脑端恢复跨重连保留规划时的表，若布局已变则停止。 |
 | 0026 | 本仓独立实现 · [启动备份预检](../docs/installer-comparison.md#启动备份预检) | 电脑端和触屏端恢复逐一核对三份启动分区长度、备份来源与原厂记录。外部采集也检查已知非原件标记。 |
 | 0027 | 本仓独立实现 · [首份备份复用](../docs/installer-comparison.md#启动备份预检) | 触屏安装、续装和断写更新先验证留存原件及启动输入。更新预检失败时保留 ESP 日志。 |
+| 0028 | 本仓独立实现 · [启动输入检查](../docs/installer-comparison.md#esp-与续装检查) | 触屏安装前对照板级容量，复用引导组装工具的内核和跳转距离检查。续装与断写更新复核辅助启动分区。 |
+| 0029 | 挂载检查参考 yzddmr6 的 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551)（BSD-2-Clause-Patent），续装检查为本仓实现 | 检查挂载和同步后的只读状态，保护无法读取的 ESP，核对续装记录和已写入的引导。未引入自动修复或删除找回文件。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -50,8 +52,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0028-installer-ui.patch
-git add patches/0028-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0030-installer-ui.patch
+git add patches/0030-installer-ui.patch
 git diff --cached --stat
 ```
 

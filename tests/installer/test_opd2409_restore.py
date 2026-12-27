@@ -135,7 +135,8 @@ class StockRecovery(unittest.TestCase):
         with self.assertRaisesRegex(error, message), contextlib.redirect_stdout(self.flow.log):
             app.run()
         self.assertEqual(self.pad.events, [])
-        self.assertFalse(any('--setrw' in cmd or '-o rw' in cmd for cmd in app.channel.commands))
+        self.assertFalse(any('--setrw' in cmd for cmd in app.channel.commands))
+        self.check_mounts(app.channel.commands)
         self.assertEqual((asdict(self.pad.table), self.pad.esp(), self.triplet()), before)
 
     def check_rejected(self, path, replacement, error, message):
@@ -480,12 +481,13 @@ class StockRecovery(unittest.TestCase):
             self.assertIn('GPT verification failed', self.sent[-1]['detail'])
             self.server.handle(dict(action='poweroff'))
             self.assertEqual(self.power, ['poweroff'])
-            self.assertFalse(any('--setrw' in c or '-o rw' in c for c in commands))
+            self.assertFalse(any('--setrw' in c for c in commands))
+            self.check_mounts(commands)
             self.assertFalse(any('--backup=' in c for c in commands))
 
-    def reject_preflight(self, mode, reason, layout='android-macos'):
+    def reject_preflight(self, mode, reason, layout='android-macos', fault=None):
         before = self.pad.esp(), self.triplet(), asdict(self.pad.table)
-        self.start_ui(selected=mode)
+        self.start_ui(fault, selected=mode)
         if mode != 'update':
             self.server.handle(dict(action='layout', id=layout))
             self.server.handle(dict(action='default_account'))
@@ -596,6 +598,184 @@ class StockRecovery(unittest.TestCase):
             record[key]['boot_a']['sha256'] = digest(data)
         self.record.write_text(json.dumps(record))
         self.reject_preflight('install', 'invalid AVB footer', layout='macos')
+
+    def test_boot_capacity_checked_before_install(self):
+        boot = self.pad.root / 'dev/disk/by-partlabel/boot_a'
+        live = boot.read_bytes()
+        for size in (len(live) - sim.BLOCK, len(live) + sim.BLOCK):
+            with self.subTest(size=size):
+                boot.write_bytes(live[:size].ljust(size, b'\0'))
+                self.reject_preflight('install', 'boot_a size differs')
+        boot.write_bytes(live)
+        self.install_server('reinstall-macos', damaged=False)
+
+    def test_incompatible_android_kernel_stops_before_partitioning(self):
+        boot = self.backup / 'android/boot_a.img'
+        record = json.loads(self.record.read_bytes())
+        oversized = sim.host.make_arm64_image(image_size=sim.HOOK['BRANCH_LIMIT'] + sim.HOOK['PAGE'])
+        for kernel, reason in [(bytes(4096), 'Android kernel'), (oversized, 'Stage 0 placement')]:
+            with self.subTest(reason=reason):
+                sim.HOOK['seal_boot_image'](sim.host.make_v4_android_raw(kernel), sim.host.BOOT_BYTES, None,
+                                            sim.host.AVBTOOL, boot)
+                parsed = sim.HOOK['read_android_v4'](boot.read_bytes())
+                self.assertEqual(parsed['kernel'], kernel)
+                self.assertIsNotNone(parsed['avb'])
+                for key in ('current', 'android'):
+                    record[key]['boot_a']['sha256'] = digest(boot.read_bytes())
+                self.record.write_text(json.dumps(record))
+                self.reject_preflight('install', reason)
+
+    def test_resume_rechecks_auxiliary_boot_partitions(self):
+        app = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        self.flow.stop_after(app, 'format:macos_esp')
+        self.pad.events.clear()
+        for name in ORDER[:2]:
+            with self.subTest(name=name):
+                path = self.pad.root / 'dev/disk/by-partlabel' / name
+                path.write_bytes(bytes(len(self.original[name])))
+                self.reject_preflight('install', 'Live ' + name + ' differ')
+                path.write_bytes(self.original[name])
+        self.install_server('install', damaged=False)
+        self.assertTrue(self.server.installer.resumed)
+        self.assertNotIn('format', [e[0] for e in self.pad.events])
+
+    def test_torn_update_needs_matching_auxiliary_partitions(self):
+        self.damage_live_footer()
+        path = self.pad.root / 'dev/disk/by-partlabel/vendor_boot_a'
+        path.write_bytes(bytes(len(self.original['vendor_boot_a'])))
+        self.reject_preflight('update', 'Live vendor_boot_a differ')
+        path.write_bytes(self.original['vendor_boot_a'])
+        self.start_ui(selected='update')
+        self.confirm_ui('done')
+        self.assertIn(('flash', 'boot_a'), self.pad.events)
+
+    def test_corrupt_state_never_restarts_as_a_fresh_install(self):
+        first = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        self.flow.stop_after(first, 'format:macos_esp')
+        self.pad.events.clear()
+        path = self.backup.parent / 'state.json'
+        saved = path.read_bytes()
+        record = json.loads(saved)
+        self.assertEqual(record['completed'], ['table:gpt'])
+        for change in (dict(serial='OTHER'), dict(table={}), dict(table=dict(record['table'], guid='OTHER')),
+                       dict(mode='update'), dict(esp=False), dict(keep_android_linux=True),
+                       dict(debug_channel='false'), dict(layout='android-linux-macos'), dict(region=[]),
+                       dict(completed='table:gpt')):
+            with self.subTest(field=next(iter(change))):
+                path.write_text(json.dumps(dict(record, **change)))
+                self.reject_preflight('install', 'installation state')
+        record['table']['parts'][-1]['guid'] = 'OTHER'
+        path.write_text(json.dumps(record))
+        self.reject_preflight('install', 'installation state')
+        for data in (b'{', b'[]', b'null'):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                self.reject_preflight('install', 'installation state')
+        path.unlink()
+        path.mkdir()
+        self.reject_preflight('install', 'installation state')
+        path.rmdir()
+        path.write_bytes(saved)
+        self.install_server('install', damaged=False)
+        self.assertTrue(self.server.installer.resumed)
+        self.assertNotIn('format', [e[0] for e in self.pad.events])
+
+    def test_invalid_step_order_cannot_skip_boot_or_erase(self):
+        first = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        self.flow.stop_after(first, 'format:macos_esp')
+        self.pad.events.clear()
+        path = self.backup.parent / 'state.json'
+        record = json.loads(path.read_bytes())
+        prefix = ['table:gpt', 'format:macos_esp', 'erase:userdata', 'erase:metadata', 'flash:macos_nvram']
+        env, assemble, files, boot = 'environment:macos_esp', 'assemble:macos', 'files:macos_esp', 'boot:boot_a'
+        for steps in ([], prefix[1:], prefix[:2] + ['unknown'], prefix[:2] * 2, prefix[:2] + ['erase:metadata'],
+                      prefix + [files], prefix + [assemble, files], prefix + [env, files, assemble],
+                      prefix + [env, boot], prefix + [boot, boot]):
+            with self.subTest(steps=steps):
+                path.write_text(json.dumps(dict(record, completed=steps)))
+                self.reject_preflight('install', 'installation state')
+
+    def test_reinstall_journal_does_not_allow_gpt_step(self):
+        first = self.flow.installer(self.pad, 'reinstall-macos', run=50)
+        self.flow.stop_after(first, 'format:macos_esp')
+        self.pad.events.clear()
+        path = self.backup.parent / 'state.json'
+        record = json.loads(path.read_bytes())
+        self.assertEqual(record['completed'], [])
+        path.write_text(json.dumps(dict(record, completed=['table:gpt'])))
+        self.reject_preflight('reinstall-macos', 'installation state')
+
+    def test_repeat_resume_after_boot_and_changed_region(self):
+        first = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        first.mark_boot = Mock(side_effect=sim.Stop)
+        with self.assertRaises(sim.Stop), contextlib.redirect_stdout(self.flow.log):
+            first.run()
+        self.pad.events.clear()
+        live = self.pad.root / 'dev/disk/by-partlabel/boot_a'
+        completed = live.read_bytes()
+        self.damage_live_footer()
+        self.reject_preflight('install', 'Completed boot step')
+        live.write_bytes(self.original['boot_a'])
+        self.reject_preflight('install', 'Completed boot step')
+        live.write_bytes(completed)
+        second = self.flow.installer(self.pad, 'install', 'android-macos', region='en_GB', run=51)
+        self.flow.stop_after(second, 'assemble:macos')
+        steps = json.loads(self.pad.esp()[sim.tablet.STATE])['completed']
+        self.assertEqual(steps[-2:], ['boot:boot_a', 'environment:macos_esp'])
+        third = self.flow.installer(self.pad, 'install', 'android-macos', region='en_GB', run=52)
+        self.flow.run_installer(third)
+        self.assertTrue(third.resumed)
+        self.assertFalse(any(e[0] in ('table', 'format', 'flash', 'erase') for e in self.pad.events))
+        self.assertNotIn(sim.tablet.STATE, self.pad.esp())
+
+    def test_esp_mount_and_unmount_failures_preserve_installed_backup(self):
+        for operation in ('mount', 'umount'):
+            with self.subTest(operation=operation):
+                def fault(app):
+                    run = app.channel.run
+
+                    def fail(command, *args, **kwargs):
+                        if operation == 'mount' and 'mount -t vfat -o ro' in command:
+                            raise RuntimeError('cannot mount')
+                        result = run(command, *args, **kwargs)
+                        if operation == 'umount' and 'umount ' in command:
+                            raise RuntimeError('cannot unmount')
+                        return result
+
+                    app.channel.run = fail
+
+                self.reject_preflight('install', 'unreadable ESP|cannot unmount', fault=fault)
+
+    def test_preformat_restart_needs_blank_matching_esp_and_usable_kernel(self):
+        self.pad = self.new_pad('before-format')
+        first = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        self.flow.stop_after(first, 'table:gpt')
+        self.pad.events.clear()
+        part = self.pad.table.part('macos_esp')
+        block = self.pad.root / f'dev/sda{part.number}'
+        with block.open('wb') as disk:
+            disk.seek(part.size - 1)
+            disk.write(b'X')
+        self.reject_preflight('install', 'unreadable ESP')
+        with block.open('wb') as disk:
+            disk.truncate(part.size - 1)
+        self.reject_preflight('install', 'unreadable ESP')
+        block.unlink()
+        self.reject_preflight('install', 'No such file|unreadable ESP')
+        with block.open('wb') as disk:
+            disk.truncate(part.size)
+        start = self.pad.root / f'sys/class/block/sda{part.number}/start'
+        old = start.read_bytes()
+        start.write_text('0')
+        self.reject_preflight('install', 'Kernel partition differs')
+        start.write_bytes(old)
+        boot = self.pad.root / 'dev/disk/by-partlabel/boot_a'
+        data = boot.read_bytes()
+        boot.write_bytes(sim.host.make_v4_android_raw(b'').ljust(len(data), b'\0'))
+        self.reject_preflight('install', 'Android kernel', layout='macos')
+        boot.write_bytes(data)
+        self.install_server('install', damaged=False)
+        self.assertIn(('erase', 'userdata'), self.pad.events)
 
     def test_tablet_gpt_preflight_protects_existing_esp_and_log(self):
         for mode in ('install', 'reinstall-macos'):

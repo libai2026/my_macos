@@ -109,6 +109,11 @@ jobs:
             TabletFlows.test_resume_reuses_the_checked_environment_without_rewriting_it \
             TabletFlows.test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste \
             TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+            TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+            TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+            TabletFlows.test_a_full_install_keeps_the_tablets_debug_channel \
+            TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
+            TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on \
             TabletFlows.test_a_stop_after_every_write_resumes \
             TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
             TabletFlows.test_update_rehooks_boot_a_with_the_installer_boot_version \

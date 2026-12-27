@@ -1,0 +1,100 @@
+From 17cdec5b4c835a522b1d2174c93e69f365b34d97 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:21:42 +0800
+Subject: [PATCH] installer: check boot inputs before tablet installation and
+ resume
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+平板端预先核对启动分区容量、内核和 Stage 0 位置。续装和断写更新复核当前辅助分区。
+
+Reuse the builder checks before tablet installation. Verify auxiliary boot contents against the checked copy on resume and interrupted updates, keeping normal updates and restore unchanged.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tools/boot-hook.py        |  8 ++++----
+ tools/installer/tablet.py | 15 +++++++++------
+ 2 files changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/tools/boot-hook.py b/tools/boot-hook.py
+index 9f7749a4..75fb7fcf 100755
+--- a/tools/boot-hook.py
++++ b/tools/boot-hook.py
+@@ -390,9 +390,11 @@ def inspect_android_kernel(kernel):
+     if imm & 0x02000000:
+         imm -= 0x04000000
+     target = 4 + imm * 4
+     need(64 <= target <= len(kernel) - 4, 'Android kernel primary_entry branch target outside kernel')
+-    return code1, image_size
++    stage0_off = align(image_size, PAGE)
++    need(stage0_off - 4 < BRANCH_LIMIT, 'Stage 0 placement exceeds arm64 unconditional branch range')
++    return code1, image_size, stage0_off
+ 
+ 
+ def read_android_v4(data):
+     avb = parse_avb_footer(data)
+@@ -697,11 +699,9 @@ def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android,
+     return bytes(buf)
+ 
+ 
+ def compose_with_android(kernel, stage0, meta_pos, shim, board, ramdisk_len):
+-    orig_code1, orig_img_size = inspect_android_kernel(kernel)
+-    stage0_off = align(orig_img_size, PAGE)
+-    need(stage0_off - 4 < BRANCH_LIMIT, 'Stage 0 placement exceeds arm64 unconditional branch range')
++    orig_code1, orig_img_size, stage0_off = inspect_android_kernel(kernel)
+     uefi_off = align(stage0_off + len(stage0), SHIM_ALIGN)
+     end = uefi_off + len(shim)
+     total_img_size = align(end, PAGE)
+     window_limit = board['initrd_top'] - board['dtb_window'] - align(ramdisk_len, PAGE)
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index eeabf33c..0cff4df2 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -524,37 +524,40 @@ class TabletInstaller(main.Installer):
+ 
+     def check_boot_source(self, esp):
+         """Check the first backup before reusing it or changing the ESP. A resume needs the record saved with its state."""
+         info = self.boot_info()
++        hook = runpy.run_path(str(main.HOOK_TOOL))
++        board = hook['load_board_config'](self.board_toml, self.gop_toml)
++        need(info['boot_a']['bytes'] == board['boot_bytes'], 'boot_a size differs from this board')
+         record = esp.get('backup')
+         if 'backup' in esp or esp.get('state'):
+             need(isinstance(record, dict) and 'android_source' in record, 'Missing or invalid ESP backup record')
+             if record['android_source'] is None:
+                 need(record.get('android') == {} and not esp['any_android'], 'The ESP backup is incomplete')
+                 need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
+             else:
+                 need(esp['android'], 'The ESP backup is incomplete')
+-                target, saved = self.load_backup()
+-                self.original_table(target, saved, info)
++                target, record = self.load_backup()
++                self.original_table(target, record, info)
+                 self.args.android_backup = target / 'android'
+         android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
+         if not self.resumed and self.mode != 'update':
+             # backup() may select the Linux switch archive instead of the live boot. Check the file write_boot will use.
+             backup = self.prepare_backup(info)
+             record = json.loads((backup / 'backup.json').read_text())
+             if record['android_source']:
+                 self.args.android_backup = backup / 'android'
+-                if android:
+-                    self.check_aux_boot(info, record)
+         if self.args.android_backup:
++            if android:
++                self.check_aux_boot(info, record)
+             source = self.args.android_backup / 'boot_a.img'
+         else:
+             source = self.live_boot()
+             need(self.inspect_boot(source)[0], 'Writing boot_a was cut short, and the ESP holds no original Android backup')
+         # A complete standalone boot cannot supply Android. Even without Android, a cut needs a usable version source.
+-        hook = runpy.run_path(str(main.HOOK_TOOL))
+         if android:
+-            hook['read_android_v4'](source.read_bytes())
++            image = hook['read_android_v4'](source.read_bytes())
++            hook['inspect_android_kernel'](image['kernel'])
+         elif self.args.android_backup:
+             hook['parse_avb_footer'](source.read_bytes())
+ 
+     def prepare_backup(self, info):
