@@ -77,7 +77,7 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
-      - name: Check Bluetooth, USB, sleep, thermal and low power policies with host fixtures
+      - name: Check display, Bluetooth, USB, sleep, thermal and low power policies with host fixtures
         working-directory: upstream
         shell: python
         run: |
@@ -89,7 +89,7 @@ jobs:
           for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
                        'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
                        'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
-                       'gpu-opp-policy', 'thermald-notify-map'):
+                       'gpu-opp-policy', 'thermald-notify-map', 'display'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
                   subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],
