@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前十份差异逐文件沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前十一份差异逐文件沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@
 | 0013 | 本仓库 · [#696 后续](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/696) | 启动写入失败后，即使恢复 ESP 报错也尝试一次启动备份，验证两种恢复结果及异常链。 |
 | 0014 | 本仓独立实现 · [Mini v0.5.3 审查](../docs/pad-mini-0.5.3.md) | 触屏全新安装先在 RAM 验证安装环境，复查电量后写盘。模拟断网、错版、缺文件、低电量和续装场景。 |
 | 0015 | 本仓独立实现 · [发布归档预检](../docs/pad-mini-0.5.3.md#0015-在清除数据前核验发布归档) | 验证四个归档，复用内存缓存。模拟清单缺失、摘要错误、断电续装和容量变更。 |
+| 0016 | 本仓独立实现 · [分段响应与续传验证](../docs/pad-mini-0.5.3.md#0016-校验分段响应并保留断点) | 覆盖响应头缺失、区间错位、总长变化、中途拒绝、短区间、整文件与分段之间切换。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -38,8 +39,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0016-installer-ui.patch
-git add patches/0016-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0017-installer-ui.patch
+git add patches/0017-installer-ui.patch
 git diff --cached --stat
 ```
 

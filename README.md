@@ -6,6 +6,8 @@
 
 **首次安装风险**　触屏全新安装先验证安装镜像和四个配套归档，再改分区。定制版本需要同次构建的私有镜像源。GitHub 只执行回环自测，未提供可刷镜像。全新安装仍会清空数据，后续系统下载也可能失败。详见[Pad Mini v0.5.3 审查与本仓预检](docs/pad-mini-0.5.3.md)。
 
+**解锁前先确认恢复条件。** 解锁 Bootloader 本身会清空用户数据。若系统更新正在等待重启，先弄清更新状态和目标版本。安装与恢复都需要引导程序的 fastboot。若只能进入 fastbootd，或 fastboot 界面一闪就退回 Android，请停止安装。电脑返回 `OKAY` 也不能证明已进入正确模式。不要在 fastbootd 里把安装镜像写入任何分区。参见[上游安装指南](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/21ef51662b8a49d90c0c0b8176a08e3457e8d02b/docs/INSTALL.md#进入-fastboot)。
+
 **启动与唤醒仍需实测。** v0.17.0 推迟了开机早期的 CPU 休眠，并改进蓝牙唤醒后的恢复。内存解压失败的根因仍未查明，电池供电时息屏掉电也没有排除。详见[逐项审查记录](docs/upstream-0.17.0.md)。
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.17.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)，保留完整来源和许可。
@@ -30,7 +32,7 @@ This independent community project has no affiliation with or endorsement from A
 
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
-| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、全新安装前的镜像和归档核验、系统盘参数、备份 GPT、最小分区空间、触屏分区方案与中断恢复、欢迎页重启、软链接打包、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、安装环境自更新、启动与 ESP 恢复失败、蓝牙与 USB 休眠、CPU 空闲与唤醒策略 | 测试记录 |
+| `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、全新安装前的镜像和归档核验、分段下载与异常响应的断点保护、系统盘参数、备份 GPT、最小分区空间、触屏分区方案与中断恢复、欢迎页重启、软链接打包、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、安装环境自更新、启动与 ESP 恢复失败、蓝牙与 USB 休眠、CPU 空闲与唤醒策略 | 测试记录 |
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、调整大小页和 USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，8 张模拟截图保留 7 天 |
 | `installer` | 在主分支或手动选择的 `dev/` 分支同时执行预览和 ARM64 编译，回读同次构建的镜像及四个配套归档 | 摘要记录大小和 SHA-256，不上传镜像 |
 
