@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Check synthetic thermal snapshots with macOS plutil
+      - name: Check synthetic thermal snapshots and standby intervals on macOS
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
@@ -96,7 +96,14 @@ jobs:
         run: |
           python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
             --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
-      - name: Check display, Bluetooth, USB, sleep, pen charging and thermal policies with host fixtures
+      - name: Check first and last CPU idle latency holds around nested SCM calls
+        working-directory: upstream
+        run: |
+          headers=drivers/common/include
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$headers" "$headers/tests/scm_lock_host.cpp" -o "$RUNNER_TEMP/scm-lock"
+          "$RUNNER_TEMP/scm-lock"
+      - name: Check display, peripheral idle, wake sources and thermal policies with host fixtures
         working-directory: upstream
         shell: python
         run: |
@@ -105,7 +112,9 @@ jobs:
 
           suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
           tests = {case['name']: case for case in suite}
-          for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
+          for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-idle', 'usb-sleep',
+                       'wifi-pcie-sleep', 'ufs-sleep-clocks', 'kernel-ipcc-s2idle',
+                       'kernel-pdc-wake', 'kernel-rpmh-cache',
                        'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
                        'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
                        'gpu-opp-policy', 'gpu-idle', 'gpu-ceiling', 'power-pen-link',
