@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前二十六份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前二十七份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 中的 `adreno830/` 源码和测试保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -30,8 +30,9 @@
 | 0031 | 本仓独立实现 · [电脑续装进度](../docs/installer-comparison.md#电脑端续装检查) | 按实际操作顺序核对记录，检查试启动所需的驻留安装器、已完成的引导写入和保留的启动分区。 |
 | 0032 | 本仓独立实现 · [电脑续装身份](../docs/installer-comparison.md#电脑端续装检查) | 保留布局重装时，写回设备文件前核对两份身份文件。缺失或不一致时拒绝生成替代身份。 |
 | 0035 | stmtc233 · [#791](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/791) · [317c6d55](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/317c6d554c478d07803a980b4ee8ff64e76302e0) · 下游适配 | 上游已包含内屏修复。保留外接屏的总像素和时钟计算，覆盖小数刷新率与超长帧。 |
+| 0038 | 本仓独立实现 · [GPU 空闲状态更新](../docs/gpu-slumber.md) | 模拟两组错开的计时、提频到期、亮屏和服务线程登记等待时的通知。 |
 
-本次移除 0017、0019、0033、0034、0036、0037。上游已包含对应代码和回归，见[本次迁移记录](../docs/upstream-1.0.0.md)和[上次升级记录](../docs/upstream-0.17.0.md)。
+迁移到 v1.0.0 时移除 0017、0019、0033、0034、0036、0037。上游已包含对应代码和回归，见[本次迁移记录](../docs/upstream-1.0.0.md)和[上次升级记录](../docs/upstream-0.17.0.md)。
 
 0012 仅允许全新安装调节容量。中断后修改容量会重新开始安装。自更新检查使用上游渠道，确认切换到新版安装环境可能丢失下游定制。0013 不增加写入目标，系统已替换时仍不回写旧 ESP。持续写入错误可能导致恢复失败。
 
@@ -54,8 +55,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0038-installer-ui.patch
-git add patches/0038-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0039-installer-ui.patch
+git add patches/0039-installer-ui.patch
 git diff --cached --stat
 ```
 
