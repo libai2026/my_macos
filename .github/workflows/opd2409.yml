@@ -91,7 +91,7 @@ jobs:
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mtools
+          sudo apt-get install -y --no-install-recommends mtools gdisk
           python3 tests/installer/test_opd2409_restore.py -v
           python3 upstream/tests/installer/test_boot_slot.py -v
           python3 upstream/tests/installer/test_transport.py -v \
@@ -135,6 +135,7 @@ jobs:
             Acceptance.test_update_refuses_an_unfinished_boot_a_without_this_tablets_backup \
             Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes \
             Acceptance.test_stock_backup_sync_failure_stops_before_writes \
+            Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot \
             Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
             Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
