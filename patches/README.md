@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前二十六份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030 和 0031 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前二十七份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -30,6 +30,7 @@
 | 0029 | 挂载检查参考 yzddmr6 的 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551)（BSD-2-Clause-Patent），续装检查为本仓实现 | 检查挂载和同步后的只读状态，保护无法读取的 ESP，核对续装记录和已写入的引导。未引入自动修复或删除找回文件。 |
 | 0030 | 本仓独立实现 · [电脑续装输入](../docs/installer-comparison.md#电脑端续装检查) | 预览和执行前复核原厂启动备份、布局、模式和分区容量。保留 Android 时比对两个辅助启动分区。 |
 | 0031 | 本仓独立实现 · [电脑续装进度](../docs/installer-comparison.md#电脑端续装检查) | 按实际操作顺序核对记录，检查试启动所需的驻留安装器、已完成的引导写入和保留的启动分区。 |
+| 0032 | 本仓独立实现 · [电脑续装身份](../docs/installer-comparison.md#电脑端续装检查) | 保留布局重装时，写回设备文件前核对两份身份文件。缺失或不一致时拒绝生成替代身份。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -54,8 +55,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0032-installer-ui.patch
-git add patches/0032-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0033-installer-ui.patch
+git add patches/0033-installer-ui.patch
 git diff --cached --stat
 ```
 

@@ -159,6 +159,10 @@ jobs:
             Acceptance.test_parked_installer_carries_the_boot_version_abl_reads \
             Acceptance.test_reset_and_resume_at_each_post_gpt_operation \
             Acceptance.test_resume_reruns_trial_boot_when_boot_target_changes \
+            Acceptance.test_keeping_resume_needs_the_retained_identity_until_written \
+            Acceptance.test_keeping_resume_never_regenerates_identity_during_writeback \
+            Acceptance.test_resume_a_keeping_installation \
+            Acceptance.test_keeping_android_and_linux_keeps_the_identity_or_refuses \
             Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
   preview:

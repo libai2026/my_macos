@@ -1,0 +1,104 @@
+From 5cc25d0c78798ef273d8f93bc67dbc45473ed744 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:03:45 +0800
+Subject: [PATCH] installer: retain the original identity across a host
+ reinstall reset
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+保留数据的电脑重装续跑前和回写设备文件时检查身份副本。文件缺失、损坏或不一致时停止，避免无意生成新身份。已完成回写的流程无需这些临时文件。
+
+Match the saved identity to the retained ESP copy before preview and again at writeback. Reject missing, damaged or substituted identities and cover loss between the two checks. Leave fresh identity generation unchanged.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 45 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 11 +++++++-
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 8eff807a..18451d0e 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -1632,6 +1632,51 @@ class Acceptance(unittest.TestCase):
+         self.assertEqual(same.fb.trial_boots, 0)
+         self.assertEqual(same.state['completed'][-1], 'flash-boot:boot_a')
+ 
++    def test_keeping_resume_needs_the_retained_identity_until_written(self):
++        first = self.keep_app('identity', installed_table(), self.hooked_android_boot)
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        current = first.work / 'identity/IDENTITY.BIN'
++        kept = first.work / 'kept/IDENTITY.BIN.prev'
++        original = current.read_bytes()
++        current.unlink()
++        self.refuse_resume(first, 'identity')
++        self.assertFalse(current.exists())
++        current.write_bytes(original[:-1])
++        self.refuse_resume(first, 'identity')
++        current.write_bytes(identity.generate())
++        self.refuse_resume(first, 'identity')
++        current.write_bytes(original)
++        kept.unlink()
++        self.refuse_resume(first, 'identity')
++        kept.write_bytes(original)
++        done = self.resume_app(first, True)
++        self.run_app(done)
++        self.assertEqual(done.channel.files['/run/esp/' + identity.FILE], original)
++        current.unlink()
++        kept.unlink()
++        self.run_app(self.resume_app(done, False))
++        self.assertFalse(current.exists())
++
++    def test_keeping_resume_never_regenerates_identity_during_writeback(self):
++        first = self.keep_app('late', installed_table(), self.hooked_android_boot)
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        resumed = self.resume_app(first, True)
++        current = first.work / 'identity/IDENTITY.BIN'
++        write = resumed.write_device_files
++
++        def lose_file(*args, **kwargs):
++            current.unlink()
++            write(*args, **kwargs)
++
++        resumed.write_device_files = lose_file
++        with self.assertRaisesRegex(ValueError, 'identity'):
++            self.run_app(resumed)
++        self.assertFalse(current.exists())
++        self.assertNotIn('device-files:macos_esp', resumed.state['completed'])
++        self.assertNotIn('/run/esp/' + identity.FILE, resumed.channel.files)
++
+     def test_resume_rejects_changed_table_and_bundle(self):
+         app = self.app(apply=True, layout='linux-macos')
+         self.run_app(app)
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index a1ad64a5..d3b1f95b 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -726,6 +726,8 @@ class Installer:
+             need(live == verified, 'Completed boot_a write differs from the verified image')
+         elif verified is None:
+             self.check_parked_boot(live)
++        if keep and 'device-files:macos_esp' not in done:
++            self.identity_file()
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -782,7 +784,14 @@ class Installer:
+     def identity_file(self):
+         """The identity this installation writes to the ESP (tools/installer/identity.py), kept in --work/identity."""
+         path = self.work / 'identity/IDENTITY.BIN'
+-        if path.is_file():
++        if self.args.action == 'resume' and self.state['keep_android_linux']:
++            # The ESP may already be gone. Never generate a replacement if the work directory lost the original.
++            kept = self.work / 'kept/IDENTITY.BIN.prev'
++            need(path.is_file() and kept.is_file(), 'Missing retained identity in the work directory')
++            data = path.read_bytes()
++            identity.unpack(data)
++            need(data == kept.read_bytes(), 'Saved identity differs from the retained ESP copy')
++        elif path.is_file():
+             identity.unpack(path.read_bytes())
+         else:
+             data = identity.generate()

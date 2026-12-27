@@ -42,6 +42,8 @@ This independent community project has no affiliation with or endorsement from A
 
 **中断后不要直接重装。** 如果引导分区（ESP）无法挂载，或续装记录与现场不符，请保留现有备份和错误信息。安装器会[检查 ESP 和续装记录](docs/installer-comparison.md#esp-与续装检查)，不会自动修复文件系统。这些检查无法确认某个 ColorOS 版本能否启动。
 
+电脑端安装中断后，请先完整保留原工作目录和安装包。[电脑端续装检查](docs/installer-comparison.md#电脑端续装检查)会核对备份、安装模式、步骤顺序、引导状态和需要写回的设备身份。
+
 恢复会擦除 Android 用户数据，启动分区备份无法找回个人文件。改写分区表后可能失去原 ESP。已有安装器备份可在电脑上[离线核验并另存](docs/installer-comparison.md#离线另存)。已验证[分区表中断和电脑端恢复模拟](docs/installer-comparison.md#分区表中断测试)，仍无跨重启自动恢复保证。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
 
 **定制安装器的在线更新尚未验证。** 维护页的「检查新版本」查询上游发布。确认更新安装环境后，下一次启动可能使用上游原版，失去本仓库的定制改动。安装器需要补齐本地环境时，默认从上游下载 `installer.img`。如果下载镜像与运行中的定制环境不匹配，安装器会拒绝使用。详见[补丁来源与验证范围](patches/README.md)。
