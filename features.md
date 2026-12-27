@@ -39,6 +39,7 @@
 | 离线更新回归 · implemented | `.github/workflows/opd2409.yml` 覆盖同版本更新、空间不足、中断续跑、0018 跨版本更新源文件关闭，以及[缺目录和启动分区 I/O 故障](patches/README.md) | OPD2413 覆盖跨版本更新，OPD2409 使用合成文件覆盖同版本更新和启动断写。仍须真机验证。 |
 | 型号显示和预览 · implemented | `patches/0001-installer-model.patch` 使用后端型号，`scripts/preview-installer.py` 在中英文安装和维护页验证三种型号 | 使用合成数据。后端按分区布局判定的型号可能与铭牌不同，首次启动仍需核对。 |
 | USB 操作提示 · implemented | `patches/0004-installer-usb-session.patch` 将电脑操作标记与安装失败分开处理，提示页不提供重试和关机 | 模拟更新、重试及双语提示。在触屏事务开始和欢迎页重启时检查，不显示电脑实时进度。 |
+| 发热排查 · implemented | [pad-thermal](docs/thermal.md) 分列温度、功耗、频率、低电量状态和睡眠计数。 | 合成数据验证单位、缺值、隐私和两模块状态差异。仍需真机确认读数。 |
 | 启动后只读检查 · implemented | `scripts/pad-status` 输出精简状态，可核对 12 位上游提交号。模拟命令测试在 `tests/test_status.py` | 设备端命令输出格式仍需实测。上游版本相同的不同下游补丁不能仅凭该字段区分。 |
 
 ## Planned Features
@@ -56,6 +57,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-27 增加 macOS 只读发热排查脚本和模拟数据测试，区分机身、芯片、电池温度和 USB 唤醒。
 
 - 2026-12-27 回移上游 6fe42da5。验证 USB-C 空口状态变化不会误判为接入充电器。未改充电或温控参数。
 

@@ -62,6 +62,10 @@ This independent community project has no affiliation with or endorsement from A
 | 128 GiB | 89 GiB |
 | 153 GiB | 64 GiB（下限） |
 
+## 发热与待机耗电
+
+见[发热与待机耗电排查](docs/thermal.md)。已经安装项目版 macOS 的设备可以用 [pad-thermal](scripts/pad-thermal) 只读查看各测点温度、功耗、低电量模式和 USB 唤醒次数。无需为了排查而刷机。
+
 ## 已安装 macOS 后核对版本
 
 把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v0.17.0。

@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# One read per service. Keep registry data in memory and emit only typed scalars.
+set -eu
+export LC_ALL=C
+case "$#:${1-}" in
+    0:) ;;
+    1:--help) echo 'Usage: pad-thermal'; exit 0 ;;
+    *) echo 'Usage: pad-thermal' >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'Run this read-only check on the tablet under macOS.' >&2
+    exit 2
+fi
+
+snapshot() {
+    ioreg -a -r -c "$1" -d 1 2>/dev/null || return 1
+}
+
+# Capture before starting the individual plutil processes. These reads are sequential.
+thermal=$(snapshot Sm8750Thermal) || thermal=
+policy=$(snapshot Sm8750Policy) || policy=
+battery=$(snapshot AppleSmartBattery) || battery=
+sleep_status=$(sysctl -n machdep.sm8750_sleep 2>/dev/null) || sleep_status=
+
+field() {
+    value=$(printf '%s' "$data" | plutil -extract "0.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
+    printf '%s %s\n' "$1" "${value:-unknown}"
+}
+
+{
+    data=$thermal
+    field cpu_c hottest-cpu-deci-c
+    field gpu_c gpu-temp-deci-c
+    field skin_c skin-mC
+    field xo_c xo-mC
+    field thermal_state thermal-state
+    field thermal_lpm low-power-mode bool
+    for n in 0 1; do
+        field "cpu${n}_mhz" "cpu$n-current-khz"
+        field "cpu${n}_ceiling_mhz" "cpu$n-ceiling-khz"
+    done
+    data=$policy
+    field policy_lpm sm8750-policy-lpm
+    field gpu_policy_limit_mhz sm8750-policy-gpu-khz
+    data=$battery
+    field battery_c Temperature
+    field system_w PowerTelemetryData.SystemLoad
+    field external AppleRawExternalConnected bool
+    field charging IsCharging bool
+    # Count only the named fields of the kernel summary, never print the raw report.
+    printf '%s\n' "$sleep_status" | awk -F";" '
+        {
+            for (i=1; i<=NF; i++) {
+                n=split($i, words, " ")
+                if (words[1]=="suspends" && words[2] ~ /^[0-9]+$/) suspends=words[2]
+                if (words[1]=="wakes:")
+                    for (j=2; j<n; j+=2)
+                        if (words[j]=="usb" && words[j+1] ~ /^[0-9]+$/) usb=words[j+1]
+            }
+        }
+        END {
+            print "suspends", (length(suspends) ? suspends : "unknown")
+            print "usb_wakes", (length(usb) ? usb : "unknown")
+        }'
+} | awk '
+    BEGIN { scale["cpu_c"]=scale["gpu_c"]=10; scale["battery_c"]=100; scale["skin_c"]=scale["xo_c"]=1000 }
+    {
+        key=$1
+        v=$2
+        if (v == "true") v=1
+        if (v == "false") v=0
+        if (v !~ /^-?[0-9]+$/ || NF != 2) v="unknown"
+        else if (key in scale) {
+            # IORegistry may expose signed 32-bit temperatures as unsigned integers.
+            if (v >= 2147483648) v-=4294967296
+            v=sprintf("%.2f", v / scale[key])
+            if (key != "battery_c") have_temp=1
+        } else if (key ~ /_mhz$/ || key == "system_w") v=sprintf("%.3f", v / 1000)
+        print key "=" v
+        if (key == "policy_lpm") policy=v
+        if (key == "thermal_lpm") thermal=v
+    }
+    END {
+        result="unknown"
+        if (policy ~ /^[01]$/ && thermal ~ /^[01]$/)
+            result=(policy != thermal ? "mismatch" : (policy ? "on" : "off"))
+        print "lpm_agreement=" result
+        if (!have_temp) exit 2
+    }'
