@@ -92,6 +92,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools
           python3 tests/installer/test_opd2409_restore.py -v
+          python3 upstream/tests/installer/test_boot_slot.py -v
+          python3 upstream/tests/installer/test_transport.py -v \
+            TransportTest.test_serial_roundtrip_and_exit_status \
+            TransportTest.test_installer_port_is_chosen_by_tablet_serial \
+            TransportTest.test_fastboot_executable_records_exact_argv
           python3 upstream/tests/installer/test_tablet.py -v \
             Protocol BootRollback SelfUpdate ProgressRate \
             TabletFlows.test_opd2409_checks_the_environment_before_the_first_write \
@@ -117,8 +122,12 @@ jobs:
             TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
             TabletFlows.test_update_from_computer_without_esp_installer_dir_creates_it \
             TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
+            TabletFlows.test_update_closes_the_beside_disk_after_its_last_read_or_failure \
             TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
           python3 upstream/tests/installer/test_install.py -v \
+            ReadMacos.test_reads_in_pieces_and_asks_again_for_a_damaged_one \
+            Acceptance.test_fastbootd_takes_precedence_over_slot_and_unlock_advice \
+            Acceptance.test_a_damaged_partition_table_leaves_the_tablet_running \
             Acceptance.test_installer_pack_native_stages_esp_for_macos_and_linux_layouts \
             Acceptance.test_update_boot_a_rollback_and_readback_failure \
             Acceptance.test_update_goes_on_after_it_was_cut_off_with_boot_a_in_hand \

@@ -146,6 +146,63 @@ class StockRecovery(unittest.TestCase):
             self.pad.events.clear()
         self.check_restored()
 
+    def test_restore_refuses_slot_b_or_ambiguous_active_flags(self):
+        a, b = (sim.BOOT_PARTN[name] for name in ('boot_a', 'boot_b'))
+        active, inactive = sim.BOOT_FLAGS[a], sim.BOOT_FLAGS[b]
+        for flags, error, reason in [
+            ((inactive, active), ValueError, 'Only active slot A'),
+            ((active, active), RuntimeError, 'Active boot slots'),
+            ((inactive, inactive), RuntimeError, 'Active boot slots'),
+        ]:
+            with self.subTest(flags=flags), patch.dict(sim.BOOT_FLAGS, {a: flags[0], b: flags[1]}):
+                self.assert_refused(error, reason)
+
+    def test_retry_after_partial_boot_writes(self):
+        table, esp = asdict(self.pad.table), self.pad.esp()
+        for index, target in enumerate(ORDER):
+            with self.subTest(target=target):
+                device = self.pad.root / 'dev/disk/by-partlabel' / target
+                original = self.original[target]
+                device.write_bytes(bytes(b ^ 0xff for b in original))
+                previous = device.read_bytes()
+                app = self.restore()
+                flash = app.fb.flash
+
+                def cut(name, path):
+                    if name != target:
+                        return flash(name, path)
+                    with device.open('r+b') as out:
+                        out.write(path.read_bytes()[:sim.BLOCK])
+                    raise sim.Stop()
+
+                app.fb.flash = cut
+                with self.assertRaises(sim.Stop), contextlib.redirect_stdout(self.flow.log):
+                    app.run()
+                self.assertEqual(device.read_bytes(), original[:sim.BLOCK] + previous[sim.BLOCK:])
+                self.assertEqual(self.pad.events, [('flash', name) for name in ORDER[:index]])
+                self.assertEqual((asdict(self.pad.table), self.pad.esp()), (table, esp))
+                self.pad.events.clear()
+        self.check_restored()
+
+    def test_bad_gpt_verification_stops_before_erase(self):
+        app = self.restore()
+        run = app.channel.run
+
+        def reject_verify(command, *args, **kwargs):
+            if command.startswith('sgdisk --verify '):
+                return 'GPT verification error'
+            return run(command, *args, **kwargs)
+
+        app.channel.run = reject_verify
+        with self.assertRaisesRegex(ValueError, 'GPT verification failed'), contextlib.redirect_stdout(self.flow.log):
+            app.run()
+        self.assertEqual(self.pad.events, [('flash', name) for name in ORDER] + [('table', 'gpt')])
+        self.assertEqual(self.triplet(), self.original)
+        # The fake table has already changed. There is no longer a named ESP to retry from.
+        self.assertEqual(self.pad.table, self.stock)
+        self.assertFalse(app.has_esp(self.pad.table))
+        self.assertIn('blockdev --setro ' + sim.CFG['disk'], app.channel.commands)
+
 
 if __name__ == '__main__':
     unittest.main()

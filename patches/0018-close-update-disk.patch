@@ -1,0 +1,146 @@
+From c2fcf2f4ab25598ced189c24cd2f6ee560e64130 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 11:04:22 +0800
+Subject: [PATCH] installer: close the tablet update source after deferred page
+ reads
+
+Opening a new PlainDisk at each inspection leaves file descriptors to garbage collection. Keep the assembled disk open across both inspections and the deferred reads, and close it even when construction or a write fails.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 42 ++++++++++++++++++++++++++++++
+ tools/installer/tablet.py      | 47 ++++++++++++++++++----------------
+ 2 files changed, 67 insertions(+), 22 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 0d29d317..d8f4b1e5 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1253,6 +1253,48 @@ class TabletFlows(unittest.TestCase):
+         t.cut = None
+         return t
+ 
++    def test_update_closes_the_beside_disk_after_its_last_read_or_failure(self):
++        plain = tablet.system_disk.PlainDisk
++
++        for fault in (None, 'pages', 'construction'):
++            with self.subTest(fault=fault):
++                opened, reads = [], []
++
++                def source(path, offset):
++                    disk = plain(path, offset)
++                    opened.append(disk)
++                    return disk
++
++                class ReadingSystem(FakeSystem):
++                    def __init__(self, *args, **kwargs):
++                        super().__init__(*args, **kwargs)
++                        if self.disk and fault == 'construction':
++                            raise OSError('cannot read the installed system')
++
++                    def replace(self):
++                        plan, update = super().replace()
++                        blocks = update.blocks
++
++                        def read(step):
++                            if step == 'pages':
++                                reads.append(self.disk.pages(0, 1))
++                            yield from blocks(step)
++
++                        update.blocks = read
++                        return plan, update
++
++                with mock.patch.object(tablet.system_disk, 'PlainDisk', source), \
++                        mock.patch.object(tablet.system_disk, 'SystemUpdate', ReadingSystem):
++                    if fault == 'construction':
++                        with self.assertRaisesRegex(OSError, 'cannot read the installed system'):
++                            self.change_macos('construction')
++                    else:
++                        self.change_macos(f'disk-{fault}', cut=fault)
++                        self.assertEqual([len(data) for data in reads], [BLOCK])
++                self.assertTrue(opened)
++                self.assertTrue(all(disk.handle.closed for disk in opened))
++                self.assertEqual(len(opened), 1)
++
+     def test_an_update_to_another_macos_commits_it_with_its_files_staged(self):
+         t = self.change_macos('changed')
+         files = self.esp_files(t)
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 23a8e074..4d6bea5a 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -166,7 +166,7 @@ class TabletInstaller(main.Installer):
+         self.outputs = {}
+         self.env_bytes = 0
+         self.resumed = False
+-        self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
++        self.beside = None   # the layout, open source disk and reserved runs of a cross-version update
+         work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
+         args = argparse.Namespace(
+             serial=fastboot.variable('serialno'), fastboot='local', bundle=None, installer_image=None, port=None,
+@@ -806,20 +806,26 @@ class TabletInstaller(main.Installer):
+         self.name_staged(self.installed_system(), self.esp_device())
+         self.events.step('download')
+         self.fetch_env(self.table)
+-        self.outputs.update(self.assemble_beside(change['place']) if change else self.boot_components())
+-        version = json.loads(self.file('version').read_text())
+-        files = {role: dict(name=Path(path).name, bytes=Path(path).stat().st_size, sha256=main.digest(path))
+-                 for role, path in self.outputs.items()}
+-        self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
+-        if not change:
+-            self.events.step('boot')
+-        if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
+-            self.write_boot(False)
+-        assembly = self.assembly()
+-        volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
+-        if volumes:
+-            self.write_store(volumes, volumes.STEPS)
+-        super().update()
++        try:
++            self.outputs.update(self.assemble_beside(change['place']) if change else self.boot_components())
++            version = json.loads(self.file('version').read_text())
++            files = {role: dict(name=Path(path).name, bytes=Path(path).stat().st_size, sha256=main.digest(path))
++                     for role, path in self.outputs.items()}
++            self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
++            if not change:
++                self.events.step('boot')
++            if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
++                self.write_boot(False)
++            assembly = self.assembly()
++            volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
++            if volumes:
++                self.write_store(volumes, volumes.STEPS)
++            super().update()
++        finally:
++            if self.beside:
++                _, disk, _ = self.beside
++                self.beside = None
++                disk.handle.close()
+ 
+     def downloads(self):
+         path = self.work / 'downloads'
+@@ -845,7 +851,9 @@ class TabletInstaller(main.Installer):
+             device=self.macos_device(), place=place, layout=self.args.layout, recipe=region if region.is_file() else None,
+             downloads=self.downloads(), progress=self.transferred, model=self.model['name'], prebuilt_source=assets())
+         print('Assembly: ' + json.dumps(result['stats']), flush=True)
+-        self.beside = result['layout'], place['disk']
++        offset, size = place['disk']
++        held = [(offset // system_disk.PAGE, size // system_disk.PAGE)]
++        self.beside = result['layout'], system_disk.PlainDisk(self.path(self.macos_device()), offset), held
+         return dict(result['files'], **{role: result['esp'] / rel for role, rel, _ in main.ESP_FILES
+                                         if (result['esp'] / rel).is_file()})
+ 
+@@ -863,12 +871,7 @@ class TabletInstaller(main.Installer):
+ 
+     def installed_system(self):
+         """The installed system disk, against the one assembled beside it if any."""
+-        record = disk = None
+-        held = []
+-        if self.beside:
+-            record, (offset, size) = self.beside
+-            disk = system_disk.PlainDisk(self.path(self.macos_device()), offset)
+-            held = [(offset // system_disk.PAGE, size // system_disk.PAGE)]
++        record, disk, held = self.beside or (None, None, ())
+         return system_disk.SystemUpdate(self.read_macos, system_disk.store_pages(self.table.part(MACOS_NAME).size), record, disk, held)
+ 
+     def put_system(self, update, steps):
