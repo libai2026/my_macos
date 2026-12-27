@@ -16,7 +16,7 @@ sh pad-thermal
 
 - **亮屏使用时发热**。在设备冷却后，记录同一轻量任务和任务结束后的读数。保持供电、亮度、刷新率及环境相近，一次只改变一项。若原本使用平衡模式，可开启低电量模式，等设置稳定后对比。无需关闭已有的省电措施或跑压力测试。
 - **插电时发热**。对照外接供电、充电状态、电池温度和整机估算功耗。外接供电时也可能没有充电。不要为排查特意接上快充。
-- **息屏耗电或反复亮屏**。在同一次开机内，拔掉外设，正常锁屏前和下次唤醒后各取一次。比较 `suspends` 和 `usb_wakes` 的增量。睡眠次数未增加时不能判断 USB 误唤醒。若空口反复出现两项同步增长，优先检查 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787)。不要在休眠期间循环采样。
+- **息屏耗电或反复亮屏**。用下方的待机对照，先区分休眠未发生、被取消和发生后又被唤醒。不要在休眠期间循环采样。
 
 | 输出 | 含义和限制 |
 | --- | --- |
@@ -26,8 +26,31 @@ sh pad-thermal
 | `cpu0_mhz`、`cpu1_mhz`、对应的 `_ceiling_mhz` | 两簇当时报告的频率和上限（MHz）。单点频率不能说明持续负载。 |
 | `policy_lpm`、`thermal_lpm`、`lpm_agreement` | 策略和温控模块各自收到的低电量状态。两者均开启显示 on，均关闭显示 off。切换时可能短暂 mismatch，持续不一致再检查策略传递。两者一致也不能证明实际功耗已下降。 |
 | `gpu_policy_limit_mhz` | 策略请求的 GPU 上限，0 表示该策略未要求限频。实际频率与其他温控限制需另查。 |
+| `suspends`、`sleep_aborted`、`sleep_cancelled`、`sleep_total_ms`、`usb_wakes` | 本次开机以来的休眠尝试次数、中止次数、取消次数、累计休眠毫秒数和 USB 唤醒次数。尝试次数包含中止和取消。 |
 
 数据按服务先后读取，驱动可能保留上次有效读数。缺失或类型不符显示 `unknown`。退出码 2 表示参数、系统不适用或未读到温控驱动的温度。单次读数无法判断热源或设备安全。
+
+## 待机前后对照
+
+仅在已经运行项目版 macOS、设备温度正常时使用。拔掉不需要的外设，执行一次命令。看到提示后正常锁屏，下次主动唤醒并解锁后，回到原终端按回车。脚本只读两次 `machdep.sm8750_sleep`，中间等键盘输入，不设置定时唤醒，不阻止系统休眠，也不保存日志。重启或关闭终端会结束这次对照。
+
+```sh
+sh pad-thermal --standby
+```
+
+结果均为两次读取之间的增量。先记下大致锁屏时长，再按下表判断。
+
+| 现象 | 能判断什么 |
+| --- | --- |
+| `sleep_attempts=0` | 内核没有记录新的休眠尝试。锁屏、显示器熄灭和系统休眠是不同状态。先核对是否有播放、下载等活动。 |
+| 尝试次数等于 `sleep_cancelled` 与 `sleep_aborted` 之和 | 所有尝试都被取消或中止。例如合盖后立即开盖可能取消休眠。不能把这段时间算作 USB 唤醒。 |
+| `sleep_ms` 明显短于锁屏时长 | 内核只在部分时间记录到休眠。对照唤醒原因和使用情况，排查入睡延迟或过早唤醒。 |
+| `usb_wakes` 在空口反复增加 | 对照外设与电源变化，参考 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787)。`power_key_wakes`、`lid_wakes`、`volume_down_wakes`、`timer_wakes`、`irq_wakes` 和 `keyboard_wakes` 分别统计电源键、开盖、音量减、定时器、其他中断和键盘。主动唤醒也计入。 |
+| `sleep_ms` 较长，`cxsd_ms` 和 `ddr_ms` 却很短 | 后两项是 RPMh 记录的 CX 电源域和内存低功耗状态累计时长增量，另列 `aosd_ms`。可作为检查深层省电状态的线索。各项可重叠，也涵盖锁屏前和唤醒后的活动，不能相加或直接换算成功耗。 |
+
+休眠未启用、主要计数缺失、倒退或与尝试次数不符时，脚本退出 2，不输出区间结果。可选 RPMh 时长读不到或倒退时单项显示 `unknown`。脚本不测电流，不能定位具体耗电应用。
+
+上游 v1.0.0 的 [XNU 休眠入口和报告](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0062-k27-sm8750-sleep-1-macOS-s-system-sleep-as-suspend-to.patch#L1031-L1037)分别维护尝试次数和累计时长。[取消路径](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch#L162-L173)在次数增加之后执行。脚本读取唤醒结果中的 `cancelled`，不重复加上驱动的取消请求或被拒次数。[RPMh 统计](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L328-L371)已由内核换算为秒和毫秒。
 
 ## 已核对的代码和证据
 
@@ -58,11 +81,17 @@ sh pad-thermal
 sh pad-gpu
 ```
 
-在同一应用暂停视频、画面静止后，再运行一次。两次尽量保持屏幕亮度、刷新率、应用窗口和供电条件一致。另用 `sh pad-thermal` 记录相邻时间的整机功耗和温度，记下有无卡顿或追帧。不要把两次瞬时温度之差直接归因于 GPU。
+在同一应用暂停视频、画面静止后，运行下面的静置对照。
+
+```sh
+sh pad-gpu --idle
+```
+
+[板级默认值](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L578-L585)是连续 4 秒没有新工作才尝试让 GPU 休眠。静置模式先静默等待 5 秒，再取相隔 10 秒的两次读数。自定义启动参数、动画或后台提交都可能延后休眠。等待结束不保证 GPU 已经休眠。两次尽量保持屏幕亮度、刷新率、应用窗口和供电条件一致。另用 `sh pad-thermal` 记录相邻时间的整机功耗和温度，记下有无卡顿或追帧。不要把两次瞬时温度之差直接归因于 GPU。
 
 - `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
-- `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、休眠时间占计入时长的百分比。GPU 醒着时也可能空闲，这两项不必合计为 100%。
+- `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。驱动也可能把恢复过程记入零档。GPU 醒着时也可能空闲，这两项不必合计为 100%。
 - `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各档增量毫秒数。
 - `gpu_submits` 是提交次数，多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
 
-脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。
+脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。

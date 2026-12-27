@@ -21,6 +21,7 @@
 | GPU 休眠等待 · implemented | 上游 v1.0.0 在访问失败时复用正常退出通知，避免计数已归零仍等到超时。 | 模拟电源状态切换。请求 GX 失败的并发时序与真机耗时待测。 |
 | 手写笔休眠供电 · implemented | 上游 v1.0.0 在升压请求未完成时排队释放，沿用原有超时。 | 主机模拟串行应答，未测实际供电和待机电流。 |
 | 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 报告机型是 OPD2413。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
+| 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源和 RPMh 时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
 | 温控与省电回归 · implemented | GitHub 在 Linux 运行传感器通道、调频、GPU 档位、节能策略和通知测试。在 macOS 使用系统 plutil 解析合成样本。 | 验证逻辑与解析，不测量真实温度、功耗或睡眠时长。 |
 | 电源状态回归 · implemented | 在 GitHub 上用 ASan 与 UBSan 运行上游 power-source 测试 | 验证合成事件下的发布频率和状态转换，未调整驱动或充电参数。 |
 | 系统盘打包与组装 · implemented | 上游识别同一文件，0009 验证备份 GPT 与缓存键，0010 在写盘前检查容量下限，上游 v1.0.0 拒绝电脑端稀疏镜像 RAW 块短读 | 模拟分阶段写入、64 GiB 下限和打包路径。完整 APFS 组装仍待验证。 |
@@ -45,7 +46,7 @@
 | 离线更新回归 · implemented | `.github/workflows/opd2409.yml` 覆盖同版本更新、空间不足、中断续跑、0018 跨版本更新源文件关闭，以及[缺目录和启动分区 I/O 故障](patches/README.md) | OPD2413 覆盖跨版本更新，OPD2409 使用合成文件覆盖同版本更新和启动断写。仍须真机验证。 |
 | 型号显示和预览 · implemented | `patches/0001-installer-model.patch` 使用后端型号，`scripts/preview-installer.py` 在中英文安装和维护页验证三种型号 | 使用合成数据。后端按分区布局判定的型号可能与铭牌不同，首次启动仍需核对。 |
 | USB 操作提示 · implemented | `patches/0004-installer-usb-session.patch` 将电脑操作标记与安装失败分开处理，提示页不提供重试和关机 | 模拟更新、重试及双语提示。在触屏事务开始和欢迎页重启时检查，不显示电脑实时进度。 |
-| 视频播放功耗排查 · implemented | [pad-gpu](docs/thermal.md#播放视频时-gpu-长时间处于高频档) 间隔 10 秒读两次累计计数，区分忙时、休眠和各频率档的驻留时长。 | 使用合成样本。没有测量实际视频帧率、GPU 物理时钟或功耗。 |
+| 视频播放功耗排查 · implemented | [pad-gpu](docs/thermal.md#播放视频时-gpu-长时间处于高频档) 间隔 10 秒读两次累计计数，区分忙时、零档和各频率档的驻留时长。`--idle` 先等 5 秒。 | 使用合成样本。没有测量实际视频帧率、GPU 物理时钟或功耗。 |
 | 发热排查 · implemented | [pad-thermal](docs/thermal.md) 分列温度、功耗、频率、低电量状态和睡眠计数。 | 合成数据验证单位、缺值、隐私和两模块状态差异。仍需真机确认读数。 |
 | 启动后只读检查 · implemented | `scripts/pad-status` 输出精简状态，可核对 12 位上游提交号。模拟命令测试在 `tests/test_status.py` | 设备端命令输出格式仍需实测。上游版本相同的不同下游补丁不能仅凭该字段区分。 |
 
@@ -65,6 +66,7 @@
 
 ## Change Log
 
+- 2026-12-28 补充待机前后与 GPU 静置对照。CI 增加 SCM 嵌套持有、USB 空闲、Wi-Fi PCIe、UFS 时钟、IPCC、PDC 和 RPMh 测试。
 - 2026-12-28 迁移到 v1.0.0，修复短分段取消后的循环，保留 ESP 找回文件和外屏小数帧长，补充安装环境 ISC 检查。
 - 2026-12-28 在 GitHub 检查 GPU 电源状态、空闲、频率上限和手写笔供电，记录 v1.0.0 迁移差异。
 - 2026-12-28 回移手写笔升压初始化期间的休眠释放修复和桥接测试。
