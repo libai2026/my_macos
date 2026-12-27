@@ -1,0 +1,85 @@
+From 5ad7e1b41a0d78fcc410b42c42944013ffe27a87 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:47:03 +0800
+Subject: [PATCH] gpu: wake drain() waiters when accessBegin() backs off
+
+Both backoff paths in A830PowerState::accessBegin() decremented access_
+without calling changed() when it reached zero, unlike acquire() and
+accessEnd(). A concurrent reader backing off after drain() observed
+access_ > 0 left drain() sleeping for the full drainUs timeout.
+
+Reuse accessEnd(false) on both backoff paths so the last departing
+reader wakes drain() waiters.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: GPT 6.3 <noreply@openai.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Sm8750Gpu/adreno830/A830PowerState.cpp    |  4 +--
+ .../adreno830/tests/test_a830powerstate.cpp   | 25 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+index 3dbf5841..d6bc6d1d 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+@@ -118,13 +118,13 @@ bool A830PowerState::accessBegin(bool gx)
+ {
+     __atomic_fetch_add(&access_,1u,__ATOMIC_SEQ_CST);
+     if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)!=A830PowerActive) {
+-        __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
++        accessEnd(false);
+         return false;
+     }
+     /* P2: GX may be collapsed between submissions; OOB_GPU (reference counted in A830Gmu) keeps it up. */
+     if(gx && ifpcActive()) {
+         if(ops_.oobSet(ops_.context)!=kIOReturnSuccess) {
+-            __atomic_fetch_sub(&access_,1u,__ATOMIC_SEQ_CST);
++            accessEnd(false);
+             return false;
+         }
+         __atomic_fetch_add(&gxAccess_,1u,__ATOMIC_SEQ_CST);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+index 0e8e28f3..019d87d4 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+@@ -610,6 +610,30 @@ static void testSuspend()
+     CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding && gSinkCause==A830FaultWake && !gPower.suspended());
+ }
+ 
++/* A reader that comes while drain() waits, and leaves again as the phase is no longer Active, wakes it as accessEnd() does. */
++static void testAccessBeginBackoffWakesDrain()
++{
++    static A830PowerState *target;
++    static unsigned wakes;
++    resetAll();
++    wakes=0;
++    A830PowerEnv env=gPowerEnv;
++    env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t) {
++        target->accessEnd(false);
++        CHECK(wakes==1);
++        CHECK(!target->accessBegin(false));
++        CHECK(wakes==2 && ready(arg));
++    };
++    env.wakeEvent=[](void *,const void *) {++wakes;};
++    A830PowerState p;
++    target=&p;
++    CHECK(p.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
++    p.setFaultSink(sink,nullptr);
++    p.start(2,2);
++    CHECK(p.accessBegin(false));
++    CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
++}
++
+ int main()
+ {
+     testInit();
+@@ -626,6 +650,7 @@ int main()
+     testSuspendTargets();
+     testSuspendMachine();
+     testSuspend();
++    testAccessBeginBackoffWakesDrain();
+     std::printf("PASS: A830 power states (%u checks)\n",gChecks);
+     return 0;
+ }
