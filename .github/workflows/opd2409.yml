@@ -79,7 +79,12 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
-      - name: Check display, Bluetooth, USB, sleep, thermal and low power policies with host fixtures
+      - name: Test Adreno 830 power transitions with ASan and UBSan
+        working-directory: upstream
+        run: |
+          python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
+            --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
+      - name: Check display, Bluetooth, USB, sleep, pen charging and thermal policies with host fixtures
         working-directory: upstream
         shell: python
         run: |
@@ -91,7 +96,8 @@ jobs:
           for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
                        'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
                        'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
-                       'gpu-opp-policy', 'thermald-notify-map', 'display'):
+                       'gpu-opp-policy', 'gpu-idle', 'gpu-ceiling', 'power-pen-link',
+                       'erhai-pen-charger', 'thermald-notify-map', 'display'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
                   subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],

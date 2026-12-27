@@ -35,6 +35,13 @@ sh pad-thermal
 - [v0.17.0 板级定义](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L11-L24) 规定 CPU 和 GPU 的被动降频点分别是 118°C 和 105°C，另有 XO 保护。[机身传感器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L59-L61) 只做遥测。这些芯片阈值不能用作安全接触温度。没有改动硬件保护或充电参数。
 - [0033](../patches/0033-usb-sleep.patch) 回移上游空口误唤醒修复。原始报告来自 OPD2413。主机测试验证空口角色切换和真实接入状态的判定。现有安装环境构建不重编 macOS 内核，不能让原版 v0.17.0 自动获得修复。尚无 OPD2409 实机功耗、温度或续航对照。
 
+## 进入休眠时的两个时序问题
+
+- [0036](../patches/0036-gpu-drain.patch) 修正 GPU 访问失败后漏通知的问题。最后一个读者退出时，正在等待的线程可能仍等到默认的 100 毫秒时限。这个时限不能换算成每次休眠节省的时间，也不能解释播放视频时的持续高频。
+- [0037](../patches/0037-pen-suspend.patch) 处理手写笔充电升压请求刚发出、还未收到答复就进入休眠的情况。此时驱动也会在同一电源域就绪时请求释放供电。未验证硬件是否实际断电，也未改平板电池的充电策略。
+
+两项修复均需重新构建对应驱动才会生效。现有采样脚本不能直接观察这两个时序。若已有实机反馈，可补充休眠前是否刚启动、手写笔是否吸附、唤醒是否迟缓。详见[版本与验证记录](upstream-1.0.0-review.md)。
+
 ## 静止画面下的刷新率
 
 上游 [#773](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/773) 报告 OPD2413 在 90 Hz 模式下切换画面时偶有黑闪。亮屏且画面静止时，内部面板原本可将刷新率降到约 30 Hz。0034 修正了静止帧的整行时序，0035 减少将正常垂直同步误判为丢失、不再进入静止降刷的情况。这些源码改动需要重新构建并运行显示驱动才会生效。
