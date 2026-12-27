@@ -35,7 +35,7 @@ jobs:
         run: python3 tests/test_gpu_sample.py -v
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
     steps:
@@ -91,6 +91,29 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
+      - name: Run upstream dependency checks on the isolated GPU slumber patch
+        run: |
+          tree="$RUNNER_TEMP/gpu-review"
+          git -C upstream worktree add --quiet --detach "$tree" HEAD
+          git -C "$tree" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            am "$PWD/patches/0038-gpu-slumber-status.patch"
+          cd "$tree"
+          TURNIPMETAL="$TURNIPMETAL_DIR" python3 tools/pr-check --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/gpu-slumber.md"
+      - name: Compile-check the S10 service binding with the macOS host fixtures
+        working-directory: upstream
+        run: |
+          a=drivers/soc/gpu/Sm8750Gpu/adreno830
+          t="$TURNIPMETAL_DIR"
+          inc="$RUNNER_TEMP/a830-start-include"
+          mkdir -p "$inc/IOKit" "$inc/libkern/c++" "$inc/kern"
+          for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h kern/task.h; do
+            echo '#include "GpuHost.h"' > "$inc/$h"
+          done
+          echo '#include "Adreno830HostClock.h"' > "$inc/kern/clock.h"
+          c++ -std=c++23 -DGPU_HOST_TEST -DADRENO830_MACOS -fsyntax-only \
+            -I"$inc" -I"$a/tests" -I"$t/tests/kernel" -I"$t" -I"$t/kernel" -I"$t/kernel/ArmSmmu4K" \
+            -Idrivers/soc/gpu -I"$a" -I"$a/../kits/AdrenoPM4" -Idrivers/common/{include,scm,rpmh} \
+            -I"$a/platform/sm8750" -Idrivers/board/erhai/gpu "$a/Adreno830Start.cpp"
       - name: Test Adreno 830 power transitions with ASan and UBSan
         working-directory: upstream
         run: |
