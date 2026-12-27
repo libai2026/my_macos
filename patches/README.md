@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前二十份差异逐文件沿用原许可。0017、0021、0024 和 0025 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前二十二份差异逐文件沿用原许可。0017、0021、0024、0025 和 0026 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -24,6 +24,8 @@
 | 0023 | 本仓独立实现 · [触屏安装预检](../docs/installer-comparison.md#分区表中断测试) | 全新安装、续装和重装先核对 GPT。重装预检失败时保留原 ESP 日志。 |
 | 0024 | 本仓独立实现 · [电脑端安装预检](../docs/installer-comparison.md#分区表中断测试) | 规划与备份前检查 GPT。覆盖全新安装和保留布局安装的预览与执行。 |
 | 0025 | 本仓独立实现 · [电脑端恢复重连](../docs/installer-comparison.md#分区表中断测试) | 写表入口复核 GPT。电脑端恢复跨重连保留规划时的表，若布局已变则停止。 |
+| 0026 | 本仓独立实现 · [启动备份预检](../docs/installer-comparison.md#启动备份预检) | 电脑端和触屏端恢复逐一核对三份启动分区长度、备份来源与原厂记录。外部采集也检查已知非原件标记。 |
+| 0027 | 本仓独立实现 · [首份备份复用](../docs/installer-comparison.md#启动备份预检) | 触屏安装、续装和断写更新先验证留存原件及启动输入。更新预检失败时保留 ESP 日志。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -48,8 +50,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0026-installer-ui.patch
-git add patches/0026-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0028-installer-ui.patch
+git add patches/0028-installer-ui.patch
 git diff --cached --stat
 ```
 

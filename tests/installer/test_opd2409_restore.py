@@ -178,6 +178,77 @@ class StockRecovery(unittest.TestCase):
             self.assert_refused(ValueError, 'Protected partitions differ')
         self.check_restored()
 
+    def reject_both_restores(self, reason):
+        self.assert_refused(ValueError, reason)
+        host = self.recovery_host(self.backup, self.pad.table)
+        with contextlib.redirect_stdout(self.flow.log):
+            host.connect()
+            with self.assertRaisesRegex(ValueError, reason):
+                host.restore_android()
+        self.assertFalse(any('flash' in c or c[0] in ('erase', 'reboot') for c in host.fb.commands))
+        self.assertFalse(any('--setrw' in c or 'reboot-bootloader' in c for c in host.channel.commands))
+
+    def test_matching_record_cannot_override_live_partition_sizes(self):
+        saved = self.record.read_bytes()
+        for name, data in self.original.items():
+            path = self.backup / 'android' / (name + '.img')
+            for changed in (data[:-1], data + b'\0'):
+                with self.subTest(name=name, size=len(changed)):
+                    record = json.loads(saved)
+                    record['current'][name] = record['android'][name] = dict(bytes=len(changed), sha256=digest(changed))
+                    path.write_bytes(changed)
+                    self.record.write_text(json.dumps(record))
+                    self.reject_both_restores('Original Android triplet backup differs')
+            path.write_bytes(data)
+        self.record.write_bytes(saved)
+        self.check_restored()
+
+    def test_restore_source_and_original_record_consistency(self):
+        saved = self.record.read_bytes()
+        for field, reason in [('source', 'no original Android boot'), ('hash', 'triplet backup differs'),
+                              ('bytes', 'triplet backup differs')]:
+            with self.subTest(field=field):
+                record = json.loads(saved)
+                entry = record['current']['boot_a']
+                if field == 'source':
+                    record['android_source'] = 'unknown'
+                elif field == 'hash':
+                    entry['sha256'] = '0' * 64
+                else:
+                    entry['bytes'] = float(entry['bytes'])
+                self.record.write_text(json.dumps(record))
+                self.reject_both_restores(reason)
+                self.backup_cli(self.backup, success=False)
+        # An external original can legitimately differ from the installed boot at capture.
+        record = json.loads(saved)
+        record['android_source'] = 'host-archive'
+        record['current']['boot_a']['sha256'] = digest(self.triplet()['boot_a'])
+        self.record.write_text(json.dumps(record))
+        self.backup_cli(self.backup)
+        self.check_restored()
+
+    def test_non_original_boot_refused_at_capture_restore_and_offline(self):
+        path = self.backup / 'android/boot_a.img'
+        record = json.loads(self.record.read_bytes())
+        record['android_source'] = 'host-archive'
+        for marker, reason in [(sim.main.INSTALLER_MARK, 'RAM installer'), (b'erhai.boot=mainline', 'Linux'),
+                               (sim.main.STAGE0_META_MAGIC, 'already carries Stage 0')]:
+            with self.subTest(marker=marker):
+                data = marker + self.original['boot_a'][len(marker):]
+                path.write_bytes(data)
+                record['android']['boot_a']['sha256'] = digest(data)
+                self.record.write_text(json.dumps(record))
+                self.reject_both_restores(reason)
+                self.backup_cli(self.backup, success=False)
+                host = self.recovery_host(self.backup, self.pad.table)
+                host.args.android_backup = path.parent
+                with contextlib.redirect_stdout(self.flow.log):
+                    host.connect()
+                    with self.assertRaisesRegex(ValueError, reason) as error:
+                        host.backup(host.boot_info())
+                self.assertNotIn('flash ', str(error.exception))
+                self.assertFalse((host.work / 'backup/backup.json').exists())
+
     def test_retry_after_each_completed_boot_write_before_gpt(self):
         table, esp = asdict(self.pad.table), self.pad.esp()
         for index, stop in enumerate(ORDER, 1):
@@ -411,6 +482,120 @@ class StockRecovery(unittest.TestCase):
             self.assertEqual(self.power, ['poweroff'])
             self.assertFalse(any('--setrw' in c or '-o rw' in c for c in commands))
             self.assertFalse(any('--backup=' in c for c in commands))
+
+    def reject_preflight(self, mode, reason, layout='android-macos'):
+        before = self.pad.esp(), self.triplet(), asdict(self.pad.table)
+        self.start_ui(selected=mode)
+        if mode != 'update':
+            self.server.handle(dict(action='layout', id=layout))
+            self.server.handle(dict(action='default_account'))
+        self.assertEqual(self.sent[-1]['screen'], 'confirm', self.sent[-1])
+        commands = self.confirm_ui('error')
+        self.assertEqual(self.sent[-1]['step'], 'check')
+        self.assertRegex(self.sent[-1]['detail'], reason)
+        self.server.handle(dict(action='poweroff'))
+        self.assertEqual(self.power, ['poweroff'])
+        self.assertFalse(any('--setrw' in c for c in commands))
+        self.check_mounts(commands)
+        self.assertEqual(self.pad.events, [])
+        self.assertEqual((self.pad.esp(), self.triplet(), asdict(self.pad.table)), before)
+
+    def test_damaged_first_backup_stops_install_and_reinstall(self):
+        path = self.backup / 'android/boot_a.img'
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        for mode in ('install', 'reinstall-macos'):
+            with self.subTest(mode=mode):
+                self.reject_preflight(mode, 'triplet backup differs')
+        path.write_bytes(data)
+        saved = self.record.read_bytes()
+        self.record.write_text(json.dumps(dict(json.loads(saved), serial='OTHER')))
+        self.reject_preflight('reinstall-macos', 'different tablet')
+        self.record.write_bytes(b'{')
+        self.reject_preflight('install', 'backup record')
+        self.record.unlink()
+        self.reject_preflight('install', 'backup record')
+        self.record.write_bytes(saved)
+        path.unlink()
+        self.reject_preflight('reinstall-macos', 'incomplete')
+        # A null record with even one remaining Android file is not an empty backup.
+        self.record.write_text(json.dumps(dict(json.loads(saved), android_source=None, android={})))
+        self.reject_preflight('install', 'incomplete')
+
+    def test_resume_checks_saved_original_before_userdata_erase(self):
+        app = self.flow.installer(self.pad, 'install', 'android-macos', run=50, sizes=dict(android=64))
+        self.flow.stop_after(app, 'format:macos_esp')
+        self.pad.events.clear()
+        self.assertNotIn('erase:userdata', json.loads(self.pad.esp()[sim.tablet.STATE])['completed'])
+        path = self.backup / 'android/init_boot_a.img'
+        data = path.read_bytes()
+        path.write_bytes(bytes(len(data)))
+        self.reject_preflight('install', 'triplet backup differs')
+        path.write_bytes(data)
+        missing = self.backup.rename(self.backup.with_name('missing'))
+        self.reject_preflight('install', 'backup record')
+        self.reject_preflight('install', 'backup record', layout='macos')
+        missing.rename(self.backup)
+        self.install_server('install', damaged=False)
+        self.assertIn(('erase', 'userdata'), self.pad.events)
+
+    def damage_live_footer(self):
+        path = self.pad.root / 'dev/disk/by-partlabel/boot_a'
+        data = path.read_bytes()
+        self.assertEqual(data[-64:-60], b'AVBf')
+        path.write_bytes(data[:-60] + bytes(60))
+        self.assertFalse(sim.tablet.TabletInstaller.inspect_boot(path)[0])
+
+    def test_interrupted_update_checks_backup_before_writes(self):
+        path = self.backup / 'android/boot_a.img'
+        data = path.read_bytes()
+        path.write_bytes(bytes(len(data)))
+        self.damage_live_footer()
+        self.reject_preflight('update', 'triplet backup differs')
+        path.write_bytes(data)
+        self.start_ui(selected='update')
+        self.confirm_ui('done')
+        self.assertIn(('flash', 'boot_a'), self.pad.events)
+        self.assertIn(b'STEP boot', self.pad.esp()[sim.tablet.LOG])
+
+    def test_normal_update_does_not_consume_original(self):
+        (self.backup / 'android/boot_a.img').unlink()
+        self.start_ui(selected='update')
+        self.confirm_ui('done')
+        self.assertNotIn(('flash', 'boot_a'), self.pad.events)
+        self.assertNotIn('installer-device boot-info', self.server.installer.channel.commands)
+
+    def test_no_original_reinstall_needs_intact_live_boot(self):
+        self.backup.rename(self.backup.with_name('absent'))
+        (self.backup / 'lun4-gpt').mkdir(parents=True)
+        self.install_server('reinstall-macos', damaged=False)
+        self.assertIsNone(json.loads(self.record.read_bytes())['android_source'])
+        self.install_server('reinstall-macos', damaged=False)
+        app = self.flow.installer(self.pad, 'reinstall-macos', run=50)
+        self.flow.stop_after(app, 'format:macos_esp')
+        self.pad.events.clear()
+        self.damage_live_footer()
+        for mode in ('reinstall-macos', 'install'):
+            with self.subTest(mode=mode):
+                self.reject_preflight(mode, 'cut short')
+
+    def test_android_layout_needs_android_input_before_erase(self):
+        app = self.flow.installer(self.pad, 'install', 'macos', run=50)
+        self.flow.run_installer(app)
+        self.pad.events.clear()
+        self.backup.rename(self.backup.with_name('absent'))
+        self.reject_preflight('install', 'Android boot image|no-Android')
+
+    def test_macos_only_rejects_unusable_backup_after_cut(self):
+        self.damage_live_footer()
+        path = self.backup / 'android/boot_a.img'
+        data = path.read_bytes()[:-60] + bytes(60)
+        path.write_bytes(data)
+        record = json.loads(self.record.read_bytes())
+        for key in ('android', 'current'):
+            record[key]['boot_a']['sha256'] = digest(data)
+        self.record.write_text(json.dumps(record))
+        self.reject_preflight('install', 'invalid AVB footer', layout='macos')
 
     def test_tablet_gpt_preflight_protects_existing_esp_and_log(self):
         for mode in ('install', 'reinstall-macos'):

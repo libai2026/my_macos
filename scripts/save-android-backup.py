@@ -12,8 +12,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'upstream/tools/installer'))
 import layout  # noqa: E402
+from main import Installer, TRIPLET  # noqa: E402
 
-IMAGES = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 SOURCES = ('current-stock-layout', 'host-archive', 'erhai-switch-android-archive')
 
 
@@ -45,14 +45,20 @@ def check(folder, manifest='backup.json'):
             layout.validate(saved)
             require(layout.identify(saved)['name'] == 'opd2409' and saved.guid == record['disk_guid'],
                     '机型或磁盘记录不符')
-    for name in IMAGES:
+    for name in TRIPLET:
         path = regular(folder / 'android' / (name + '.img'))
         size = path.stat().st_size
         entry = record['android'][name]
-        require(size > 0 and type(entry['bytes']) is int and size == entry['bytes'] == record['current'][name]['bytes'],
-                name + ' 长度不符')
+        current = record['current'][name]
+        require(type(entry['bytes']) is int and type(current['bytes']) is int and
+                0 < size == entry['bytes'] == current['bytes'], name + ' 长度不符')
+        require(record['android_source'] != 'current-stock-layout' or current == entry, name + ' 原厂记录不一致')
         with path.open('rb') as stream:
             require(hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256'], name + ' 摘要不符')
+    try:
+        Installer.check_original_boot((folder / 'android/boot_a.img').read_bytes())
+    except ValueError:
+        raise BackupError('boot_a 含安装器、Linux 或 Stage 0 标记，请核对原厂备份') from None
 
 
 def save(source, target):
@@ -61,7 +67,7 @@ def save(source, target):
     target.mkdir(mode=0o700)
     try:
         (target / 'android').mkdir(mode=0o700)
-        files = ['gpt.bin', 'table.txt'] + [f'android/{name}.img' for name in IMAGES]
+        files = ['gpt.bin', 'table.txt'] + [f'android/{name}.img' for name in TRIPLET]
         # A partial copy must never look like a restore set, including after a process interruption.
         for name in [*files, 'backup.json']:
             dest = target / (name if name != 'backup.json' else '.record')

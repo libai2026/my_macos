@@ -1,0 +1,101 @@
+From 26f114e4751ecd50c880000f981299ddc132110b Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:19:25 +0800
+Subject: [PATCH] installer: check Android originals against live partition
+ sizes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+核对三份启动镜像的来源、长度和原厂记录，拒绝带已知非原件标记的外部备份。恢复时允许实时内容不同。
+
+Check recorded sizes and stock identities against full partition lengths on both restore paths. Reject known non-original boot markers at capture and restore without requiring live content to match.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tools/installer/main.py   | 30 +++++++++++++++++++-----------
+ tools/installer/tablet.py |  2 +-
+ 2 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index badfbb09..f052d884 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -305,6 +305,8 @@ class Installer:
+             source = 'erhai-switch-android-archive'
+         else:
+             source = self.no_android_backup(current, android)
++        if source and source != 'current-stock-layout':
++            self.check_original_boot((android / 'boot_a.img').read_bytes())
+         for name in TRIPLET if source else ():
+             path = android / (name + '.img')
+             android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
+@@ -323,12 +325,10 @@ class Installer:
+         """A stock GPT alone does not prove a stock boot. Refuse installer, Linux and Stage 0 markers."""
+         head = raw_boot[:4096]
+         need(INSTALLER_MARK not in head,
+-             'boot_a holds the RAM installer that an earlier installation put there before it stopped; it is not '
+-             'the original Android boot. Run again with that installation\'s Android backup, '
+-             '--android-backup EARLIER_WORK/backup/android, or first flash EARLIER_WORK/backup/current/boot_a.img '
+-             'to boot_a')
+-        need(b'erhai.boot=mainline' not in head, 'Current boot is Linux; supply --android-backup')
+-        need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; supply --android-backup')
++             'This boot_a image holds the RAM installer and is not the original Android boot. '
++             'For installation supply the original triplet with --android-backup')
++        need(b'erhai.boot=mainline' not in head, 'This boot_a image contains Linux; supply the original Android backup')
++        need(STAGE0_META_MAGIC not in raw_boot, 'This boot_a image already carries Stage 0; supply the original Android backup')
+ 
+     @staticmethod
+     def copy_current(current, android):
+@@ -1380,7 +1380,7 @@ class Installer:
+     def owns_backup(self, record):
+         return record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid
+ 
+-    def original_table(self, backup, record):
++    def original_table(self, backup, record, info):
+         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
+         already on the disk as it was saved, the stock one."""
+         need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
+@@ -1390,17 +1390,25 @@ class Installer:
+         need((saved.guid, saved.sectors, saved.last) == (self.table.guid, self.table.sectors, self.table.last),
+              'Backup disk identity or geometry differs')
+         need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
+-        need(record.get('android_source'), 'The backup holds no original Android boot')
++        source = record.get('android_source')
++        need(source in ('current-stock-layout', 'host-archive', 'erhai-switch-android-archive'),
++             'The backup holds no original Android boot from a known source')
+         for name in TRIPLET:
+             path = backup / 'android' / (name + '.img')
+-            need(path.stat().st_size == record['android'][name]['bytes'] and
+-                 digest(path) == record['android'][name]['sha256'], 'Original Android triplet backup differs')
++            current, original = record['current'][name], record['android'][name]
++            # The partition length survives an interrupted write, its contents need not.
++            need(type(current['bytes']) is int and type(original['bytes']) is int and
++                 0 < info[name]['bytes'] == current['bytes'] == original['bytes'] == path.stat().st_size and
++                 (source != 'current-stock-layout' or current == original) and digest(path) == original['sha256'],
++                 'Original Android triplet backup differs')
++        self.check_original_boot((backup / 'android/boot_a.img').read_bytes())
+         self.verify_gpt()
+         return stock(saved) if kind.endswith('macos') else saved
+ 
+     def restore_android(self):
+         backup = self.args.backup.resolve()
+-        original = self.original_table(backup, json.loads((backup / 'backup.json').read_text()))
++        record = json.loads((backup / 'backup.json').read_text())
++        original = self.original_table(backup, record, self.boot_info())
+         # park_boot reconnects and replaces self.table. Retain the input to this plan across that restart.
+         planned_from = self.table
+         cmd = commands(planned_from, original)
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 755c9aa7..44b6018d 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -924,7 +924,7 @@ class TabletInstaller(main.Installer):
+         self.check_power()
+         need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
+         backup, record = self.load_backup()
+-        original = self.original_table(backup, record)
++        original = self.original_table(backup, record, self.boot_info())
+         self.events.step('boot')
+         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
+             self.fb.flash(name, backup / 'android' / (name + '.img'))
