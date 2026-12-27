@@ -68,7 +68,8 @@ print(str(obj).lower())
             thermal_lpm='0', cpu0_mhz='900.000', cpu1_mhz='4320.000',
             cpu0_ceiling_mhz='2400.000', cpu1_ceiling_mhz='4320.000', policy_lpm='0',
             gpu_policy_limit_mhz='0.000', battery_c='35.00', system_w='18.800',
-            external='1', charging='0', suspends='22', usb_wakes='21', lpm_agreement='off'))
+            external='1', charging='0', suspends='22', usb_wakes='21', sleep_aborted='0',
+            sleep_cancelled='unknown', sleep_total_ms='1234', lpm_agreement='off'))
 
     def test_missing_fields_and_disagreement(self):
         self.service('Sm8750Thermal', {
@@ -99,6 +100,89 @@ print(str(obj).lower())
         got = self.sample(code=2)
         for key in ('skin_c', 'thermal_state', 'lpm_agreement', 'suspends', 'usb_wakes'):
             self.assertEqual(got[key], 'unknown')
+
+    def standby(self, before, after, *, code=0, key='\n'):
+        self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_sleep" ] || exit 1
+echo PRIVATE >&2
+echo read >> calls
+if [ -f seen ]; then cat after; else touch seen; cat before; fi''')
+        self.command('ioreg', 'touch polled; exit 1')
+        for name in ('seen', 'calls'):
+            (self.root / name).unlink(missing_ok=True)
+        (self.root / 'before').write_text(before)
+        (self.root / 'after').write_text(after)
+        result = subprocess.run([SCRIPT, '--standby'], cwd=self.root, text=True, input=key,
+                                env={'PATH': f'{self.root}:/usr/bin:/bin'}, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        self.assertNotIn('PRIVATE', result.stdout + result.stderr)
+        self.assertFalse((self.root / 'polled').exists())
+        if code:
+            self.assertEqual(result.stdout, '')
+        else:
+            self.assertEqual((self.root / 'calls').read_text().splitlines(), ['read', 'read'])
+        return dict(line.split('=') for line in result.stdout.splitlines())
+
+    # XNU k27 0062/0064, including the separate cancellation diagnostic.
+    base = ('on; state 3, poll 100 ms, wake mask 0x13, max 0 s; '
+            'suspends 5 (aborted 1), last 123 ms by usb, total 890 ms; '
+            'wakes: power-key 1 lid 0 usb 2 volume-down 0 timer 0 irq 0 keyboard 0 cancelled 1; '
+            'driver cancels 1 (3 refused); LLCC island reserved; '
+            'rpmh aosd 5 entries 1.999 s, cxsd 2 entries 0.009 s, ddr  1 entries 0.000 s; smem PRIVATE')
+
+    def test_cancel_and_abort_are_attempts_without_time_asleep(self):
+        for reason, old, new in [('cancelled', 'cancelled 1', 'cancelled 2'),
+                                 ('aborted', 'aborted 1', 'aborted 2')]:
+            after = self.base.replace('suspends 5', 'suspends 6').replace(old, new)
+            got = self.standby(self.base, after.replace('123 ms by usb', f'0 ms by {reason}'))
+            self.assertEqual(got['sleep_attempts'], '1')
+            self.assertEqual(got['sleep_' + reason], '1')
+            self.assertEqual(got['sleep_ms'], '0')
+            self.assertEqual(got['usb_wakes'], '0')
+
+    def test_sleep_wake_sources_and_rpmh_time_are_independent(self):
+        after = (self.base.replace('suspends 5', 'suspends 9').replace('total 890', 'total 600890')
+                 .replace('usb 2', 'usb 4').replace('timer 0', 'timer 1').replace('irq 0', 'irq 1')
+                 .replace('1.999 s', '600.001 s').replace('0.009 s', '590.009 s')
+                 .replace('ddr  1 entries 0.000', 'ddr. 2 entries 599.002'))
+        self.assertEqual(self.standby(self.base, after), dict(
+            sleep_attempts='4', sleep_aborted='0', sleep_cancelled='0', sleep_ms='600000',
+            power_key_wakes='0', lid_wakes='0', usb_wakes='2', volume_down_wakes='0',
+            timer_wakes='1', irq_wakes='1', keyboard_wakes='0',
+            aosd_ms='598002', cxsd_ms='590000', ddr_ms='599002'))
+
+    def test_first_suspend_and_large_totals_do_not_round_to_seconds(self):
+        base = (self.base.replace('suspends 5', 'suspends 0').replace('aborted 1', 'aborted 0')
+                .replace('123 ms by usb', '0 ms by none').replace('total 890', 'total 0')
+                .replace('power-key 1', 'power-key 0').replace('usb 2', 'usb 0')
+                .replace('cancelled 1', 'cancelled 0'))
+        after = (base.replace('suspends 0', 'suspends 1').replace('0 ms by none', '1 ms by lid')
+                 .replace('total 0', 'total 1').replace('lid 0', 'lid 1'))
+        got = self.standby(base.replace('1.999 s', '123456.999 s'), after.replace('1.999 s', '123457.000 s'))
+        self.assertEqual(got['sleep_ms'], '1')
+        self.assertEqual(got['lid_wakes'], '1')
+        self.assertEqual(got['aosd_ms'], '1')
+
+    def test_no_sleep_and_missing_rpmh_are_not_a_zero_residency_reading(self):
+        got = self.standby(self.base, self.base.split('rpmh')[0] + 'rpmh not mapped')
+        self.assertEqual(got['sleep_attempts'], '0')
+        self.assertEqual(got['sleep_ms'], '0')
+        for key in ('aosd_ms', 'cxsd_ms', 'ddr_ms'):
+            self.assertEqual(got[key], 'unknown')
+        got = self.standby(self.base, self.base.replace('1.999 s', '0.900 s'))
+        self.assertEqual(got['aosd_ms'], 'unknown')
+
+    def test_standby_rejects_reset_partial_inconsistent_and_disabled_reports(self):
+        for after in ('', 'PRIVATE', self.base.replace('on;', 'off;'), self.base.replace('usb 2', 'usb 3'),
+                      self.base.replace('total 890', 'total 800'), self.base.replace('total 890', 'total 891'),
+                      self.base.replace('usb 2', 'usb 1').replace('lid 0', 'lid 1'),
+                      self.base.replace('timer 0', 'usb 0'), self.base.replace('lid 0', 'lid PRIVATE'),
+                      self.base.split(' cancelled')[0], self.base + '\n' + self.base):
+            with self.subTest(after=after):
+                self.standby(self.base, after, code=2)
+        self.standby(self.base, '', key='', code=2)
+        self.assertEqual((self.root / 'calls').read_text(), 'read\n')
+        self.standby('off; PRIVATE', '', code=2)
+        self.assertEqual((self.root / 'calls').read_text(), 'read\n')
 
     def test_wrong_platform_or_argument(self):
         self.assertEqual(self.sample('--write', code=2), {})
