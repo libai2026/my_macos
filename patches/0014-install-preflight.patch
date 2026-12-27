@@ -1,0 +1,380 @@
+From ee8728be7103b48366867da84e2fdf0a34e68cf5 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:51:39 +0800
+Subject: [PATCH] installer: verify the running environment before fresh
+ install writes
+
+Stage the matching environment under the RAM work directory during checks. Preserve the old ESP log and resume state until validation succeeds and recheck power before committing. Reuse verified files when resuming. Cover OPD2409 geometry, failed preflights and interrupted installations.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py  | 137 ++++++++++++++++++++++++++++++--
+ tools/installer/setup_server.py |  12 ++-
+ tools/installer/tablet.py       |  81 ++++++++++++++-----
+ 3 files changed, 203 insertions(+), 27 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 6f98992f..aea1ea82 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -369,6 +369,7 @@ class FakeAssembly:
+         self.tablet = tablet_
+         self.recipes = []
+         self.network = True
++        self.expected_model = 'opd2413'
+ 
+     def outputs(self, layout, version='test-new', macos=MACOS, system=SYSTEM, records=RECORDS):
+         out = self.root / 'outputs'
+@@ -400,7 +401,7 @@ class FakeAssembly:
+         return destination
+ 
+     def assemble(self, device, layout, recipe, downloads, progress, model, prebuilt_source=None):
+-        assert model == 'opd2413', model
++        assert model == self.expected_model, model
+         assert recipe.stat().st_mode & 0o777 == 0o600
+         self.recipes.append(Path(recipe).read_text())
+         progress('download', 1 << 20, 2 << 20)
+@@ -463,6 +464,14 @@ class ShownSteps(setup.Server):
+             case.assertEqual(list(shown), sorted(shown), self.mode)
+ 
+ 
++def opd2409_stock():
++    import layout
++    stock = host.model_stock_table(host.MODEL_SUPER_LAST['opd2409'])
++    sectors = layout.DISK_PRESETS[256]
++    return replace(stock, sectors=sectors, last=sectors - 6,
++                   parts=stock.parts[:-1] + [replace(stock.parts[-1], last=sectors - 6)])
++
++
+ class TabletFlows(unittest.TestCase):
+     @classmethod
+     def setUpClass(cls):
+@@ -731,6 +740,116 @@ class TabletFlows(unittest.TestCase):
+                 self.assertEqual(t.table, table)
+                 self.assertFalse([e for e in t.events if e[0] in ('table', 'format', 'erase')])
+ 
++    def test_opd2409_checks_the_environment_before_the_first_write(self):
++        for fault in ('network', 'mismatch', 'incomplete', 'battery', None):
++            with self.subTest(fault=fault):
++                t = self.tablet(opd2409_stock(), name=f'pad-{fault}')
++                t.assembly.expected_model = 'opd2409'
++                for name in ('proc/cmdline', 'run/erhai/abl-cmdline'):
++                    (t.root / name).write_text(ABL.replace('prjname=24926', 'prjname=24924') + '\n')
++                app = self.installer(t, 'install', 'android-macos', sizes=dict(android=64))
++                before = t.table
++                download = t.assembly.download
++                calls = []
++
++                def fetch(url, destination, progress, check):
++                    calls.append(url)
++                    if fault == 'mismatch':
++                        with tempfile.NamedTemporaryFile(dir=destination.parent) as other:
++                            other.write(b'other build')
++                            other.flush()
++                            check(other.name)
++                    result = download(url, destination, progress, check)
++                    if fault == 'battery':
++                        t.power(10, False)
++                    if fault == 'incomplete':
++                        next(app.work.rglob('initramfs.img')).unlink()
++                    return result
++
++                t.assembly.download = fetch
++                t.assembly.network = fault != 'network'
++                if fault:
++                    reason = dict(network='keeps failing', mismatch='differs from the running environment',
++                                  incomplete='incomplete', battery='Battery at 10%')
++                    with self.assertRaisesRegex((OSError, RuntimeError, ValueError), reason[fault]), \
++                            contextlib.redirect_stdout(self.log):
++                        app.run()
++                    self.assertEqual(t.table, before)
++                    self.assertEqual(self.boot_a(t), self.android_boot)
++                    self.assertFalse(self.tablet_writes(t))
++                    self.assertFalse(any('--setrw' in cmd for cmd in app.channel.commands))
++                else:
++                    self.run_installer(app)
++                    self.assertEqual(app.model['name'], 'opd2409')
++                    self.assertEqual(t.events[0], ('download', 'installer.img'))
++                    self.check_installed(t, 'android-macos', android=64, macos=153)
++                    files = self.esp_files(t)
++                    self.assertEqual({k: files[f'{OWN_DIR}/{k}'] for k in tablet.ENV}, OWN_ENV)
++                self.assertEqual(calls, ['https://release.example/installer.img'])
++                self.assertFalse(list((t.root / 'run/erhai').glob('installer.img*')))
++                self.assertFalse(list(app.work.rglob('initramfs.img')))
++
++    def test_environment_retry_keeps_partial_bytes_in_this_session(self):
++        t = self.tablet()
++        original = t.assembly.download
++        paths = []
++
++        def interrupted(url, destination, progress, check):
++            partial = destination.with_name('installer.img.part')
++            paths.append(partial)
++            if len(paths) == 1:
++                partial.write_bytes(b'inst')
++                raise OSError('connection lost')
++            self.assertEqual(partial.read_bytes(), b'inst')
++            partial.unlink()
++            return original(url, destination, progress, check)
++
++        t.assembly.download = interrupted
++        with self.assertRaisesRegex(OSError, 'connection lost'), contextlib.redirect_stdout(self.log):
++            self.installer(t, 'install', 'android-macos').run()
++        self.assertFalse(t.events)
++        self.assertEqual(paths[0].read_bytes(), b'inst')
++        self.run_installer(self.installer(t, 'install', 'android-macos', run=1))
++        self.assertEqual(paths, [t.root / 'run/erhai/installer.img.part'] * 2)
++        self.assertFalse(list((t.root / 'run/erhai').glob('installer.img*')))
++        self.check_installed(t, 'android-macos')
++
++    def test_environment_preflight_preserves_interrupted_esp_and_log(self):
++        t = self.tablet()
++        self.stop_after(self.installer(t, 'install', 'android-macos'), 'erase:userdata')
++        t.assembly.network = False
++        t.events.clear()
++        before = t.esp()
++        for android in (CFG['android_gib'], 64):
++            with self.subTest(android=android):
++                shell, sent = FakeShell(t), []
++                options = dict(shell=shell, fastboot=RecordingFastboot(shell, CFG['disk']), assembly=t.assembly,
++                               work=self.dir / f'retry-{android}', board_toml=self.fx.board_toml, gop_toml=self.fx.gop_toml)
++                server = setup.Server(lambda line: sent.append(json.loads(line)), net='true', release={},
++                                      installer_options=options, mark=lambda: None)
++                server.online = lambda: True
++                server.start()
++                for action in [dict(action='mode', value='install'),
++                               dict(action='layout', id='android-macos', sizes=dict(android=android), region='en_GB'),
++                               dict(action='default_account'), dict(action='confirm')]:
++                    server.handle(action)
++                server.worker.join(10)
++                self.assertEqual((sent[-1]['screen'], sent[-1]['step'], sent[-1]['log']), ('error', 'check', None))
++                self.assertIn('keeps failing', sent[-1]['detail'])
++                self.assertFalse(any('--setrw' in cmd for cmd in shell.commands))
++                self.assertEqual(t.events, [])
++                self.assertEqual(t.esp(), before)
++
++    def test_resume_reuses_the_checked_environment_without_rewriting_it(self):
++        t = self.tablet()
++        self.stop_after(self.installer(t, 'install', 'android-macos'), 'environment:macos_esp')
++        t.assembly.network = False
++        app = self.installer(t, 'install', 'android-macos', run=1)
++        with mock.patch.object(app, 'start_env', wraps=app.start_env) as start:
++            self.run_installer(app)
++        start.assert_called_once_with(mock.ANY, OWN_DIR)
++        self.check_installed(t, 'android-macos')
++
+     def test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste(self):
+         t = self.tablet()
+         t.assembly.network = False
+@@ -1474,10 +1593,7 @@ class Protocol(unittest.TestCase):
+     def size_server(self, mode='install'):
+         # A 256 GB OPD2409 with an interrupted Android + macOS installation.
+         import layout
+-        stock = host.model_stock_table(host.MODEL_SUPER_LAST['opd2409'])
+-        sectors = layout.DISK_PRESETS[256]
+-        stock = replace(stock, sectors=sectors, last=sectors - 6,
+-                        parts=stock.parts[:-1] + [replace(stock.parts[-1], last=sectors - 6)])
++        stock = opd2409_stock()
+         server = setup.Server(lambda line: None, installer=mock.Mock(), mark=lambda: None)
+         server.probe = mock.Mock()
+         server.probe.table = layout.plan(stock, 'android-macos', 0, android_gib=64)
+@@ -1755,6 +1871,17 @@ class ProgressRate(unittest.TestCase):
+         message = self.progress.message()
+         return next(s for s in message['steps'] if s['id'] == 'download')['rate_bps'], message['eta_s']
+ 
++    def test_environment_transfer_is_shown_during_check(self):
++        progress = setup.Progress(setup.STEPS['install'], {})
++        progress.activate('check')
++        self.assertNotIn('done_bytes', progress.message()['steps'][0])
++        self.now += setup.RATE_MIN_SPAN
++        progress.update('check', 1 << 20, 2 << 20)
++        step = progress.message()['steps'][0]
++        self.assertEqual(step, dict(id='check', state='active', done_bytes=1 << 20, total_bytes=2 << 20,
++                                    rate_bps=int((1 << 20) / setup.RATE_MIN_SPAN)))
++        self.assertEqual((progress.state['partition'], progress.state['download']), ('pending', 'pending'))
++
+     def test_a_fast_window_after_a_slow_start_shows_the_fast_rate(self):
+         self.receive(600, 25e3)
+         self.receive(setup.RATE_WINDOW, 40e6)
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 761b91e5..4122c974 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -130,7 +130,7 @@ class Progress:
+         now = time.monotonic()
+         began, at_start = self.started[name]
+         elapsed = now - began
+-        if name != 'download':
++        if name not in ('download', 'check'):
+             return (self.done[name] - at_start) / elapsed if elapsed > 0 and self.done[name] > at_start else nominal_rate(name)
+         if elapsed < RATE_MIN_SPAN:
+             return None
+@@ -151,7 +151,7 @@ class Progress:
+                 # The running step at its measured rate, those not started at their nominal ones.
+                 rate = self.rate(name) if state == 'active' else nominal_rate(name)
+                 eta = eta + (self.total[name] - self.done[name]) / rate if eta is not None and rate else None
+-            if name == 'download' and state == 'active':
++            if state == 'active' and (name == 'download' or (name == 'check' and self.done[name])):
+                 step.update(done_bytes=self.done[name], total_bytes=self.total[name],
+                             rate_bps=None if rate is None else int(rate))
+             steps.append(step)
+@@ -461,6 +461,9 @@ class Server(tablet.Events):
+         if installer is None or not installer.has_esp():
+             return
+         state = getattr(installer, 'state', None) or {}
++        # The ESP of a previous installation must remain untouched during fresh-install checks.
++        if installer.mode == 'install' and not state.get('esp'):
++            return
+         if not (state.get('esp') or self.esp_ready):
+             return
+         try:
+@@ -468,6 +471,7 @@ class Server(tablet.Events):
+                 if (root / tablet.DIR).is_dir():
+                     installer.put_bytes(root, tablet.LOG, self.log.text().encode())
+                     self.esp_ready = True
++                    return tablet.LOG
+         except Exception as error:
+             self.report(f'Log not copied to the ESP: {error}')
+ 
+@@ -511,9 +515,9 @@ class Server(tablet.Events):
+ 
+     def fail(self, step, error):
+         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+-        self.flush_log()
++        log = self.flush_log()
+         detail = ' '.join(str(error).split())[:300] or type(error).__name__
+-        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
++        self.send(dict(screen='error', step=step, detail=detail, log=log))
+ 
+     # Actions from the interface.
+ 
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index dd6d3dd5..fc698497 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -381,36 +381,72 @@ class TabletInstaller(main.Installer):
+                 shutil.copyfile(target / 'android' / (name + '.img'), current)
+         return target, record
+ 
+-    def fetch_env(self, table):
+-        """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
+-        nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
++    def own_env(self):
+         own = json.loads(self.path('/etc/erhai-installer.json').read_text())
+-        directory = env_directory(own['version'], self.path('/proc/cmdline').read_text())
++        return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
++
++    def holds_env(self, path):
++        return self.channel.run(f'if erhai-self-image {quote(path)}; then echo present; fi') == 'present'
++
++    def prepare_install_env(self, work):
++        """Before partitioning, verify the running environment in RAM or reuse it on an unchanged, resumed ESP."""
++        own, directory = self.own_env()
++        if self.resumed:
++            with self.esp() as root:
++                if self.holds_env(root / directory):
++                    return directory, None
++        staged = work / 'env'
++        # /run is tmpfs. Keep the downloader's .part across retries, never on the old ESP.
++        self.stage_env(self.path('/run/erhai/installer.img'), staged, own['url'])
++        need(self.holds_env(staged), 'The staged installer environment is incomplete or differs from this build')
++        return directory, staged
++
++    def fetch_env(self, table, prepared=None):
++        """Install the checked files, or fetch this environment for an update or reinstall."""
+         with self.esp(write=True, table=table) as root:
+-            if self.channel.run(f'if erhai-self-image {quote(root / directory)}; then echo present; fi') == 'present':
++            if prepared:
++                directory, staged = prepared
++                if staged is not None:
++                    self.start_env(root, directory, staged)
++                    shutil.rmtree(staged)
++                    return
++                need(self.holds_env(root / directory), 'The saved installer environment changed during resume')
++                self.start_env(root, directory)
++                return
++            own, directory = self.own_env()
++            if self.holds_env(root / directory):
+                 self.start_env(root, directory)
+             else:
+                 self.download_env(root, own['version'], own['url'])
+ 
+     def download_env(self, root, version, url, sha256=None):
+         """VERSION's installer.img from URL, put on the ESP for the boot menu: this release's, or, with its SHA256, another's."""
+-        module, staged, image = self.assembly(), self.work / 'installer-env', root / DIR / 'installer.img'
++        staged, image = self.work / 'installer-env', root / DIR / 'installer.img'
+         image.parent.mkdir(parents=True, exist_ok=True)
++        self.stage_env(image, staged, url, root=root, sha256=sha256)
++        self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
++
++    def stage_env(self, image, staged, url, *, root=None, sha256=None):
++        module = self.assembly()
++        size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
++        step = 'check' if root is None else 'download'
++        if root is not None:
++            part = image.with_name(image.name + '.part')
++            self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
+ 
+         def arrived(name, done, total):
+-            self.env_bytes = done
+-            self.events.transferred(name, done, None)   # its total comes with the assembly's
++            if name == 'check':
++                self.events.transferred(name, done, total)
++            else:
++                self.env_bytes = done
++                self.events.transferred(name, done, None)   # its total comes with the assembly's
+ 
+         def check(part):
+             if sha256:
+                 need(main.digest(part) == sha256, f'{url}: SHA-256 {main.digest(part)}, expected {sha256}')
+             self.channel.run(f'erhai-self-image {quote(staged)} --from {quote(part)}' + (' --any' if sha256 else ''))
+-        size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
+-        part = image.with_name(image.name + '.part')
+-        self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
+-        module['download'](url, image, module['Progress'](arrived, 'download', size), check)
++        module['download'](url, image, module['Progress'](arrived, step, size), check)
+         image.unlink()
+-        self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
+ 
+     def start_env(self, root, directory, staged=None):
+         """Have the boot menu start the installer environment in DIRECTORY, written there first when it comes from STAGED. The
+@@ -530,9 +566,9 @@ class TabletInstaller(main.Installer):
+         self.check_memory()
+         self.assembly()['preflight']()
+         esp = self.read_esp()
+-        self.state = self.start(esp)
+-        resumed = self.resumed = self.state is not None
+-        if keep and not resumed:
++        state = self.start(esp)
++        self.resumed = state is not None
++        if keep and not self.resumed:
+             need(self.installed_layout() is not None and esp.get('identity'),
+                  'macOS is not installed here; choose install')
+             self.args.layout = self.args.layout or self.installed_layout()
+@@ -540,7 +576,16 @@ class TabletInstaller(main.Installer):
+         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
+         need(self.region in REGIONS, 'Choose a region')
+         self.manifest['layout'] = self.args.layout
+-        if resumed:
++        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
++            prepared = None
++            if not keep:
++                prepared = self.prepare_install_env(Path(tmp))
++                self.check_power()
++            self.state = state
++            self.apply_install(esp, keep, prepared)
++
++    def apply_install(self, esp, keep, prepared):
++        if self.resumed:
+             # The assembled ESP files lived only in RAM: re-run assemble before files:macos_esp (like main.py verify-boot).
+             if f'assemble:{MACOS_NAME}' in self.state['completed'] and 'files:macos_esp' not in self.state['completed']:
+                 self.state['completed'] = [k for k in self.state['completed'] if k != f'assemble:{MACOS_NAME}']
+@@ -588,7 +633,7 @@ class TabletInstaller(main.Installer):
+             format=lambda name: self.format_esp(new, keep),
+             erase=lambda name: self.fb.run('erase', name),
+             flash=lambda name: self.flash_nvram(new),
+-            environment=lambda name: self.fetch_env(new),
++            environment=lambda name: self.fetch_env(new, prepared),
+             assemble=lambda name: self.assemble(new),
+             files=lambda name: self.write_esp_files(new, keep),
+             boot=lambda name: self.write_boot(keep),
