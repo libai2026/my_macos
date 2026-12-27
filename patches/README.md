@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前二十八份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，0033 的 XNU 补丁及测试沿用 [APSL-2.0](APSL-2.0.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v0.17.0。当前二十九份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，0033 的 XNU 补丁及测试沿用 [APSL-2.0](APSL-2.0.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -32,6 +32,7 @@
 | 0031 | 本仓独立实现 · [电脑续装进度](../docs/installer-comparison.md#电脑端续装检查) | 按实际操作顺序核对记录，检查试启动所需的驻留安装器、已完成的引导写入和保留的启动分区。 |
 | 0032 | 本仓独立实现 · [电脑续装身份](../docs/installer-comparison.md#电脑端续装检查) | 保留布局重装时，写回设备文件前核对两份身份文件。缺失或不一致时拒绝生成替代身份。 |
 | 0033 | yzddmr6 · [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) · [6fe42da5](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6fe42da5a2debddc0f6ef08d3976d4a0146632f7) | USB-C 空口切换角色时不触发供电唤醒。原样回移 XNU 补丁和主机测试。当前安装环境构建不会更新已安装的内核。 |
+| 0034 | percyHu1997 · [#783](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/783) · [15bc7275](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/15bc727557cbf4e3904882d988b83456ee9bffec) | 静止画面以整行计算 30 Hz 周期。内屏切换模式时同步更新两路时序。主机模拟初始化和各档互切。 |
 
 本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
 
@@ -56,8 +57,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0034-installer-ui.patch
-git add patches/0034-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0035-installer-ui.patch
+git add patches/0035-installer-ui.patch
 git diff --cached --stat
 ```
 
