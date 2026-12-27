@@ -152,6 +152,13 @@ jobs:
             Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents \
             Acceptance.test_resume_rejects_changed_table_and_bundle \
             Acceptance.test_next_boot_install_resume_preview_and_validation \
+            Acceptance.test_resume_requires_the_mode_saved_with_the_table \
+            Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+            Acceptance.test_resume_needs_the_parked_installer_before_trial \
+            Acceptance.test_resume_rechecks_parked_boot_if_another_trial_is_needed \
+            Acceptance.test_parked_installer_carries_the_boot_version_abl_reads \
+            Acceptance.test_reset_and_resume_at_each_post_gpt_operation \
+            Acceptance.test_resume_reruns_trial_boot_when_boot_target_changes \
             Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
   preview:
