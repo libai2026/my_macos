@@ -1,4 +1,4 @@
-From fbd768c685a02f35b0590fdffa6162c396617981 Mon Sep 17 00:00:00 2001
+From b89288a283dcff153062a8c455c30f135001ed8e Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 10:12:18 +0800
 Subject: [PATCH] installer: check release ranges and preserve resumable
@@ -8,21 +8,22 @@ Check each response before committing its bytes. Pass bad metadata and early ref
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_network.py | 111 +++++++++++++++++++++++++++++++-
- tools/build-support/tablet.py   |  69 +++++++++++++++-----
- 2 files changed, 162 insertions(+), 18 deletions(-)
+ tests/installer/test_network.py | 129 +++++++++++++++++++++++++++++++-
+ tools/build-support/tablet.py   |  69 +++++++++++++----
+ 2 files changed, 180 insertions(+), 18 deletions(-)
 
 diff --git a/tests/installer/test_network.py b/tests/installer/test_network.py
-index 6eddb1a5..dfb1f9e2 100755
+index 6eddb1a5..3d48ab87 100755
 --- a/tests/installer/test_network.py
 +++ b/tests/installer/test_network.py
-@@ -152,16 +152,32 @@ class Asset(http.server.BaseHTTPRequestHandler):
+@@ -152,16 +152,33 @@ class Asset(http.server.BaseHTTPRequestHandler):
          if len(server.asked) > server.answers:
              self.send_error(503)
              return
 +        if server.refuse == 416:
 +            self.send_response(416)
-+            self.send_header('Content-Range', f'bytes */{len(server.content)}')
++            for header in getattr(server, 'refused_ranges', [f'bytes */{len(server.content)}']):
++                self.send_header('Content-Range', header)
 +            self.end_headers()
 +            return
          if server.refuse or at >= len(server.content):
@@ -52,7 +53,7 @@ index 6eddb1a5..dfb1f9e2 100755
          self.end_headers()
          self.wfile.write(server.content[at:min(end, at + server.each)])
  
-@@ -198,6 +214,95 @@ class ReleaseAssets(unittest.TestCase):
+@@ -198,6 +215,112 @@ class ReleaseAssets(unittest.TestCase):
          self.assertEqual(self.progress.done, len(self.server.content))
          self.assertEqual([p.name for p in self.dir.iterdir()], ['asset'])
  
@@ -77,6 +78,23 @@ index 6eddb1a5..dfb1f9e2 100755
 +                self.assertEqual(self.server.asked, [3])
 +                del self.server.range_header
 +                self.fetched([3, 3])
++
++    def test_range_fields_allow_outer_whitespace_but_not_conflicting_totals(self):
++        self.server.content = b'abcdefgh'
++        self.server.range_header = 'bytes 0-7/8 \t'
++        self.fetched([0])
++        part = self.dir / 'asset.part'
++        (self.dir / 'asset').rename(part)
++        self.server.refuse = 416
++        self.server.refused_ranges = ['bytes */8 \t']
++        self.fetched([0, 8])
++        part.write_bytes(self.server.content)
++        self.server.refused_ranges = ['bytes */8', 'bytes */9']
++        check = mock.Mock()
++        with self.assertRaisesRegex(OSError, 'Content-Range'):
++            ASSEMBLY['download'](self.url, self.dir / 'asset', ASSEMBLY['Progress'](None, 'check', 8), check)
++        check.assert_not_called()
++        self.assertEqual(part.read_bytes(), self.server.content)
 +
 +    def test_a_refused_resume_before_eof_preserves_the_part(self):
 +        self.server.content = b'abcdefgh'
@@ -149,7 +167,7 @@ index 6eddb1a5..dfb1f9e2 100755
          self.server.each = 300 << 10
          self.fetched([0, 300 << 10, 600 << 10, 900 << 10])
 diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
-index 72f7d27d..c9f82752 100644
+index 72f7d27d..c7ad7dad 100644
 --- a/tools/build-support/tablet.py
 +++ b/tools/build-support/tablet.py
 @@ -186,44 +186,83 @@ def _check(url, path, sha256):
@@ -181,8 +199,8 @@ index 72f7d27d..c9f82752 100644
 +            if error.code != 416 or self.size is not None or self.data or not self.first:
                  raise
 -            self.end = self.size = at   # nothing after what is here
-+            if 'Content-Range' in error.headers:
-+                total = re.fullmatch(r'bytes [*]/([0-9]+)', error.headers['Content-Range'], re.I)
++            if headers := error.headers.get_all('Content-Range'):
++                total = len(headers) == 1 and re.fullmatch(r'bytes [*]/([0-9]+)', headers[0].strip(' \t'), re.I)
 +                if not total or at < int(total[1]):
 +                    raise ValueError('Content-Range contradicts HTTP 416')
 +            self.end = self.size = at
@@ -193,7 +211,7 @@ index 72f7d27d..c9f82752 100644
 -                self.end = min(self.size, self.first + PIECE)
 +                # RFC 9110 §14.4: the last byte is inclusive. Parallel pieces need a known, consistent total.
 +                headers = stream.headers.get_all('Content-Range', [])
-+                match = len(headers) == 1 and re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', headers[0], re.I)
++                match = len(headers) == 1 and re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', headers[0].strip(' \t'), re.I)
 +                if not match:
 +                    raise ValueError('Missing or invalid Content-Range')
 +                start, last, size = map(int, match.groups())
