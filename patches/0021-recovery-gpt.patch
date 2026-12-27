@@ -1,4 +1,4 @@
-From 4531cf3e282ca0cd254859a3c0bfd25df0245878 Mon Sep 17 00:00:00 2001
+From d8c76112189f6271d616e42ae7bf9ffe7700dab4 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 12:15:30 +0800
 Subject: [PATCH] installer: reject contradictory GPT diagnostics before
@@ -17,10 +17,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  3 files changed, 34 insertions(+), 4 deletions(-)
 
 diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
-index 8cccf086..5acf1ae2 100644
+index f7f8ccdb..87083590 100644
 --- a/tests/installer/test_install.py
 +++ b/tests/installer/test_install.py
-@@ -2847,6 +2847,28 @@ class Acceptance(unittest.TestCase):
+@@ -2888,6 +2888,28 @@ class Acceptance(unittest.TestCase):
          with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
              inventory(root)
  
@@ -50,10 +50,10 @@ index 8cccf086..5acf1ae2 100644
          app = self.app(apply=True)
          self.run_app(app)
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index d49e9081..f9966179 100644
+index c873b5f1..c8e11931 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -609,14 +609,19 @@ class Installer:
+@@ -611,14 +611,19 @@ class Installer:
               'partitions. Restore stock Android first (e.g. tools/install restore-android or erhai-switch) before '
               f'installing --layout {self.args.layout}')
  
@@ -75,7 +75,7 @@ index d49e9081..f9966179 100644
          actual = parse(self.channel.run('installer-device inspect'))
          need(actual == new, 'Written GPT differs from plan')
  
-@@ -681,8 +686,7 @@ class Installer:
+@@ -683,8 +688,7 @@ class Installer:
          new = Table(saved['sectors'], saved['last'], saved['guid'],
                      [Partition(**p) for p in saved['parts']])
          need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
@@ -85,7 +85,7 @@ index d49e9081..f9966179 100644
          show(new)
          if self.args.next_boot:
              self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-@@ -1381,12 +1385,15 @@ class Installer:
+@@ -1395,12 +1399,15 @@ class Installer:
          need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
          saved = parse((backup / 'table.txt').read_text())
          kind = validate(saved)
@@ -102,10 +102,10 @@ index d49e9081..f9966179 100644
  
      def restore_android(self):
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 4d6bea5a..cc94352f 100644
+index fac4c35b..2d59bb35 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -921,6 +921,7 @@ class TabletInstaller(main.Installer):
+@@ -971,6 +971,7 @@ class TabletInstaller(main.Installer):
          and the erase of userdata and metadata, as the host does."""
          self.events.step('check')
          self.check_power()

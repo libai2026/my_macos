@@ -1,4 +1,4 @@
-From 9d4b20f34e7f25840d143ba60c8b81934d1dc05d Mon Sep 17 00:00:00 2001
+From 264f6e8309580349f4c2a98abce1b48061341f5d Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 17:31:25 +0800
 Subject: [PATCH] installer: validate ESP access and saved steps before tablet
@@ -13,25 +13,27 @@ Check mount flags before writes and after sync. Reject unreadable nonempty ESPs 
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_tablet.py |  59 ++++++++++++-
- tools/installer/tablet.py      | 147 ++++++++++++++++++++++++++-------
- 2 files changed, 174 insertions(+), 32 deletions(-)
+ tests/installer/test_tablet.py |  63 ++++++++++++++-
+ tools/installer/tablet.py      | 141 +++++++++++++++++++++++++--------
+ 2 files changed, 169 insertions(+), 35 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index f9dbc7aa..88656bfe 100644
+index bc94cb7f..dc5f5d90 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -132,6 +132,9 @@ class Tablet:
+@@ -136,7 +136,10 @@ class Tablet:
              (node / 'start').write_text(f'{p.first * CFG["sector_bytes"] // 512}\n')
              (node / 'size').write_text(f'{p.size // 512}\n')
              device = self.root / f'dev/sda{p.number}'
+-            if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
 +            if p.name == 'macos_esp':
 +                with device.open('ab') as stream:
 +                    stream.truncate(p.size)
-             if p.name in ('macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
++            if p.name in ('macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
                  with device.open('ab') as stream:
                      stream.truncate(min(p.size, 64 << 20))
-@@ -239,6 +242,8 @@ class FakeShell(LocalSerial):
+         for name in main.TRIPLET:
+@@ -253,6 +256,8 @@ class FakeShell(LocalSerial):
                  point.unlink()
              return ''
          if words[0] == 'mkfs.fat':
@@ -40,7 +42,7 @@ index f9dbc7aa..88656bfe 100644
              store = self.esp_store(words[-1])
              shutil.rmtree(store, ignore_errors=True)
              store.mkdir()
-@@ -683,6 +688,47 @@ class TabletFlows(unittest.TestCase):
+@@ -689,6 +694,48 @@ class TabletFlows(unittest.TestCase):
          with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
              app.run()
  
@@ -76,19 +78,54 @@ index f9dbc7aa..88656bfe 100644
 +                stats = [types.SimpleNamespace(f_flag=flag) for flag in flags]
 +                entered = False
 +                with self.subTest(flags=flags), mock.patch.object(tablet.os, 'statvfs', side_effect=stats):
-+                    with self.assertRaisesRegex(ValueError, 'read-only'), app.esp(write=True):
++                    with self.assertRaisesRegex(RuntimeError, 'read-only'), app.esp(write=True):
 +                        entered = True
 +                    self.assertEqual(entered, not flags[0])
-+                    self.assertIn('mount -t vfat -w ', app.channel.commands[1])
++                    self.assertTrue(any('mount -t vfat -w ' in c for c in app.channel.commands))
 +                    if entered:
-+                        self.assertEqual(app.channel.commands[-2], 'sync')
++                        self.assertEqual(app.channel.commands[-3], 'sync')
++                        self.assertTrue(app.channel.commands[-2].startswith('dmesg '))
 +                    self.assertEqual(app.channel.commands[-1], 'umount ' + tablet.ESP_MOUNT)
 +                    self.assertFalse(app.path(tablet.ESP_MOUNT).is_symlink())
 +
      def test_a_stop_after_every_write_resumes(self):
          layout = 'android-linux-macos'
          reference, _ = self.install(layout, self.tablet(name='reference'))
-@@ -1814,6 +1860,8 @@ class Protocol(unittest.TestCase):
+@@ -1154,6 +1201,7 @@ class TabletFlows(unittest.TestCase):
+         backup_before = self.backup(t)
+         store = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+         (store / 'EFI/DARWIN/stale').write_bytes(b'old')
++        (store / 'fsck0001.rec').write_bytes(b'recovered')
+         (store / main.MENU).write_text((store / main.MENU).read_text() + '# the user\'s\n')
+         table_before = t.table
+         t.events.clear()
+@@ -1166,6 +1214,7 @@ class TabletFlows(unittest.TestCase):
+         self.assertEqual(files[main.identity.FILE], identity_before)
+         self.assertIn('# the user\'s', files[main.MENU].decode())
+         self.assertNotIn('EFI/DARWIN/stale', files)
++        self.assertEqual((store / 'fsck0001.rec').read_bytes(), b'recovered')
+         self.assertEqual(self.backup(t), backup_before)
+         # Android data and Linux are not written, the ESP is not formatted (only the installer's directory is written
+         # before the assembly); this release does not change boot_a.
+@@ -1243,7 +1292,7 @@ class TabletFlows(unittest.TestCase):
+     def test_the_fat_is_repaired_once_before_the_first_write(self):
+         t, _ = self.install('android-macos')
+         lost = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}' / 'FSCK0000.REC'
+-        lost.write_bytes(b'')
++        lost.write_bytes(b'recovered')
+         t.checked.clear()
+         app = self.installer(t, 'update')
+         self.run_installer(app)
+@@ -1252,7 +1301,7 @@ class TabletFlows(unittest.TestCase):
+         check = next(i for i, c in enumerate(commands) if c.startswith('fsck.fat -a '))
+         self.assertFalse([c for c in commands[:check] if 'mount -t vfat -w' in c])
+         self.assertTrue([c for c in commands[check:] if 'mount -t vfat -w' in c])
+-        self.assertFalse(lost.exists())
++        self.assertEqual(lost.read_bytes(), b'recovered')
+ 
+     def test_an_esp_that_turns_read_only_says_why(self):
+         t, _ = self.install('android-macos')
+@@ -1885,6 +1934,8 @@ class Protocol(unittest.TestCase):
          probe = server.probe
          old = layout.plan(probe.table, 'android-linux-macos', 0, android_gib=16, linux_gib=101)
          new = layout.plan(probe.table, 'android-macos', 0, android_gib=117)
@@ -97,10 +134,10 @@ index f9dbc7aa..88656bfe 100644
          def span(table):
              esp = table.part('macos_esp')
              return esp.first, esp.last
-@@ -1823,12 +1871,16 @@ class Protocol(unittest.TestCase):
-             root = Path(directory)
+@@ -1895,12 +1946,16 @@ class Protocol(unittest.TestCase):
              state = root / tablet.STATE
              state.parent.mkdir(parents=True)
+             probe.own_env.return_value = ({}, OWN_DIR)
 -            state.write_text(json.dumps(dict(layout='android-linux-macos', table=asdict(old))))
 +            probe.args.serial = 'FIXTURE'
 +            state.write_text(json.dumps(dict(layout='android-linux-macos', table=asdict(old), mode='install',
@@ -115,24 +152,11 @@ index f9dbc7aa..88656bfe 100644
              server.stopped = server.esp.get('state') or {}
              server.dispatch(dict(action='mode', value='install'))
              self.assertNotEqual(server.current()['selected'], 'android-linux-macos')
-@@ -2257,9 +2309,10 @@ class SelfUpdate(unittest.TestCase):
-         for enough in (0, 1):   # for nothing, and for the download but not for what is in it
-             t = self.tablet()
-             before = t.esp()
--            free = iter([1 << 20] * enough + [1])
-+            stats = [types.SimpleNamespace(f_flag=0)]   # the writable mount
-+            stats.extend(types.SimpleNamespace(f_frsize=4096, f_bavail=n) for n in [1 << 20] * enough + [1])
-             with self.subTest(enough=enough), self.assertRaisesRegex(ValueError, 'which has 0 MiB free; the one there stays'), \
--                    mock.patch.object(tablet.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=next(free))):
-+                    mock.patch.object(tablet.os, 'statvfs', side_effect=stats):
-                 self.update(t, release)
-             self.assertEqual(t.esp(), before)
-             self.assertEqual(t.events, [])
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 0cff4df2..b6abd6e3 100644
+index 5fde8d21..1efcc3ea 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -148,6 +148,57 @@ class Events:
+@@ -149,6 +149,57 @@ class Events:
          pass
  
  
@@ -190,39 +214,33 @@ index 0cff4df2..b6abd6e3 100644
  class TabletInstaller(main.Installer):
      def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
                   assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
-@@ -235,18 +286,28 @@ class TabletInstaller(main.Installer):
-         """The ESP mounted at ESP_MOUNT for the duration."""
-         if write:
-             self.channel.run('blockdev --setrw ' + CFG['disk'])
--        self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat -o {"rw" if write else "ro"} '
-+        # BusyBox can silently fall back to read-only with -o rw. FAT can also become read-only on a later I/O error.
-+        self.channel.run(f'mkdir -p {ESP_MOUNT}; mount -t vfat {"-w" if write else "-o ro"} '
-                          f'{self.esp_device(table)} {ESP_MOUNT}')
-+        root = self.path(ESP_MOUNT)
+@@ -265,15 +316,14 @@ class TabletInstaller(main.Installer):
          try:
--            yield self.path(ESP_MOUNT)
-+            if write:
-+                need(not os.statvfs(root).f_flag & os.ST_RDONLY, 'macos_esp mounted read-only')
-+            try:
-+                yield root
-+            finally:
+             if write:
+                 self.need_writable(root)
+-                for lost in root.glob('FSCK*.REC'):   # what fsck.fat found of files without a name
+-                    lost.unlink()
+             try:
+                 yield root
+             finally:
 +                self.channel.run('sync')
-+            if write:
-+                need(not os.statvfs(root).f_flag & os.ST_RDONLY, 'macos_esp became read-only')
+                 if write:
+                     self.need_writable(root)   # says why, where the write that failed only says that it did
          finally:
 -            self.channel.run(f'sync; umount {ESP_MOUNT}')
 +            self.channel.run(f'umount {ESP_MOUNT}')
  
-     def read_esp(self):
-         """The installer's state and backup record, the installed VERSION and identity, and whether the boot menu turns
-         the USB debug channel on, from the ESP: {} without an ESP or one that does not mount."""
+     def mounted_esp(self, esp, write=False):
+         if write:
+@@ -285,6 +335,7 @@ class TabletInstaller(main.Installer):
+         debug channel on, and whether this environment is there, from the ESP: {} without an ESP or one that does not mount."""
          if not self.has_esp():
              return {}
 +        found = None
          try:
              with self.esp() as root:
                  found = {}
-@@ -254,12 +315,16 @@ class TabletInstaller(main.Installer):
+@@ -292,12 +343,16 @@ class TabletInstaller(main.Installer):
                      if (root / rel).is_file():
                          try:
                              found[key] = json.loads((root / rel).read_text())
@@ -242,9 +260,9 @@ index 0cff4df2..b6abd6e3 100644
 +                    except (KeyError, TypeError, ValueError):
 +                        found['state'] = None
                  found['identity'] = (root / main.identity.FILE).is_file()
+                 found['environment'] = all((root / self.own_env()[1] / name).is_file() for name in ENV)
                  try:
-                     menu = (root / main.MENU).read_text()
-@@ -278,6 +343,8 @@ class TabletInstaller(main.Installer):
+@@ -318,6 +373,8 @@ class TabletInstaller(main.Installer):
                      found['any_android'] = any(path.exists() for path in images)
                  return found
          except RuntimeError:
@@ -252,8 +270,8 @@ index 0cff4df2..b6abd6e3 100644
 +                raise   # a failed unmount is not a missing filesystem
              return {}
  
-     @staticmethod
-@@ -584,16 +651,52 @@ class TabletInstaller(main.Installer):
+     def boot_choices(self, esp, systems):
+@@ -655,16 +712,52 @@ class TabletInstaller(main.Installer):
              self.state['completed'].append(key)
              self.save_state()
  
@@ -308,7 +326,7 @@ index 0cff4df2..b6abd6e3 100644
          self.args.layout = state['layout']
          return state
  
-@@ -606,6 +709,9 @@ class TabletInstaller(main.Installer):
+@@ -677,6 +770,9 @@ class TabletInstaller(main.Installer):
          module = self.assembly()
          module['preflight']()
          esp = self.read_esp()
@@ -318,7 +336,7 @@ index 0cff4df2..b6abd6e3 100644
          state = self.start(esp)
          self.resumed = state is not None
          if keep and not self.resumed:
-@@ -664,16 +770,7 @@ class TabletInstaller(main.Installer):
+@@ -735,16 +831,7 @@ class TabletInstaller(main.Installer):
              self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                                account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
                                debug_channel=bool(esp.get('debug')))
@@ -336,7 +354,19 @@ index 0cff4df2..b6abd6e3 100644
          original = self.table
          handlers = dict(
              table=lambda name: self.write_table(original, new, cmd),
-@@ -971,15 +1068,7 @@ class TabletInstaller(main.Installer):
+@@ -799,9 +886,9 @@ class TabletInstaller(main.Installer):
+         with self.esp(write=True, table=table) as root:
+             self.saved_work(root)
+             if keep:
+-                # The ESP the installed macOS used, but for the installer's own directory.
++                # Keep the installer directory and files recovered by fsck.fat, including those from earlier repairs.
+                 for entry in sorted(root.iterdir()):
+-                    if entry.name != 'EFI':
++                    if entry.name != 'EFI' and not (entry.is_file() and re.fullmatch(r'FSCK.*[.]REC', entry.name, re.I)):
+                         shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+                 for entry in sorted((root / 'EFI').iterdir()):
+                     if entry.name != 'erhai-installer':
+@@ -1021,15 +1108,7 @@ class TabletInstaller(main.Installer):
          devices = []
          for name in ('userdata', 'metadata'):
              part = original.part(name)

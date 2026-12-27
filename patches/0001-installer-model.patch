@@ -1,4 +1,4 @@
-From 61f2c33e9109b5ad46add19360ae3dc14e7c9317 Mon Sep 17 00:00:00 2001
+From 5fe657bea8dd708958fbc94dd608485d494beee3 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:12:27 +0800
 Subject: [PATCH] installer: show the detected model on the welcome screen
@@ -11,19 +11,19 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  1 file changed, 4 insertions(+), 5 deletions(-)
 
 diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
-index 1f35cbe6..676c8469 100644
+index 935f5654..437abc0d 100644
 --- a/boot/installer/ui/ui.c
 +++ b/boot/installer/ui/ui.c
 @@ -32,7 +32,7 @@
  
  enum {
      S_HEADER, S_FOOTER, S_HERO, S_PROJECT_VERSION, S_START, S_OTHER_LANG, S_THIS_TABLET, S_MODEL,
--    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
-+    S_MEMORY, S_SYSTEMS, S_NONE, S_BATTERY, S_CHARGING, S_UNFINISHED,
+-    S_PRODUCT, S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
++    S_MEMORY, S_SYSTEMS, S_DEFAULT_SYSTEM, S_AUTO_SAVE, S_SAVED, S_RESTART_NOW, S_NONE,
+     S_BATTERY, S_PLUGGED, S_UNFINISHED,
      S_MAINTAIN, S_INSTALLED, S_THIS_RELEASE, S_LAYOUT_TITLE, S_RESIZE,
      S_RESIZE_TITLE, S_RESIZE_NOTE, S_RANGE, S_REST, S_REGION, S_CONTINUE, S_BACK, S_WIFI_TITLE,
-     S_ACCOUNT, S_USER, S_REPEAT, S_DEFAULT, S_PUBLIC, S_RESERVED, S_BAD_USER, S_BAD_PASSWORD,
-@@ -46,7 +46,7 @@ enum {
+@@ -48,7 +48,7 @@ enum {
  };
  
  static const char *const STR[S_COUNT][2] = {
@@ -32,15 +32,15 @@ index 1f35cbe6..676c8469 100644
      [S_FOOTER] = { "© yzddmr6 · " REPO_URL, "© yzddmr6 · " REPO_URL },
      [S_HERO] = { "在这台平板上安装 macOS", "Install macOS on this tablet" },
      [S_PROJECT_VERSION] = { "项目版本 %s", "Project version %s" },
-@@ -54,7 +54,6 @@ static const char *const STR[S_COUNT][2] = {
+@@ -56,7 +56,6 @@ static const char *const STR[S_COUNT][2] = {
      [S_OTHER_LANG] = { "English", "中文" },
      [S_THIS_TABLET] = { "这台平板", "This tablet" },
      [S_MODEL] = { "型号", "Model" },
 -    [S_PRODUCT] = { "一加平板 2 Pro", "OnePlus Pad 2 Pro" },
      [S_MEMORY] = { "内存与存储", "Memory and storage" },
      [S_SYSTEMS] = { "现有系统", "Installed systems" },
-     [S_NONE] = { "无", "None" },
-@@ -505,8 +504,8 @@ static void build_welcome(const cJSON *m)
+     [S_DEFAULT_SYSTEM] = { "默认系统", "Default system" },
+@@ -533,8 +532,8 @@ static void build_welcome(const cJSON *m)
      lv_obj_align(card, LV_ALIGN_RIGHT_MID, -M, 0);
      lv_obj_t *t = text(card, T(S_THIS_TABLET), F44, C_MUTED, 0);
      lv_obj_set_style_pad_bottom(t, 24, 0);

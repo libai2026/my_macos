@@ -1,11 +1,11 @@
 # 本地源码补丁
 
-按编号应用到上游 v0.17.0。当前三十二份差异逐文件沿用原许可。0017、0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，0033 的 XNU 补丁及测试沿用 [APSL-2.0](APSL-2.0.txt)，0036 的 GPU 驱动和测试沿用 [NativeAdreno MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。编号保留历史顺序，来源列也列出已经进入上游的相关改动。
+按编号应用到上游 v1.0.0。当前二十六份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
 | 0001 | 本仓库的安装界面修正 | 显示探测到的型号，保留新版维护页。 |
-| 0004 | 本仓库 · [上游 Issue #720](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/720) | 电脑操作标记存在时显示只读提示，阻止排队的重启、关机和更新检查。 |
+| 0004 | 本仓库 · [上游 Issue #720](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/720) | 复用上游 host_busy 页面。工作线程开始前再次检查 USB 电脑标记，保留原有日志。 |
 | 0007 | cyq1017 · [59df5e77](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/59df5e7763b0059c1e4a2c92668b194673f27c1a) · 下游适配 | 保留上游预检，诊断不再建议修改主机全局配置。 |
 | 0009 | cyq1017、yzddmr6 · [#695](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/695) · `3495f905`、`b541988e` | 仅补充整盘和分阶段写入、缓存键的断言。 |
 | 0010 | yzddmr6 · [8cbc2027](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8cbc202725c5405303e51d6f6a4baa6a322665d9) | 组装前按板级配置拒绝不足 64 GiB 的分区，检查工作区和下载区边界。 |
@@ -14,10 +14,8 @@
 | 0013 | 本仓库 · [#696 后续](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/696) | 启动写入失败后，即使恢复 ESP 报错也尝试一次启动备份，验证两种恢复结果及异常链。 |
 | 0014 | 本仓独立实现 · [Mini v0.5.3 审查](../docs/pad-mini-0.5.3.md) | 触屏全新安装先在 RAM 验证安装环境，复查电量后写盘。模拟断网、错版、缺文件、低电量和续装场景。 |
 | 0015 | 本仓独立实现 · [发布归档预检](../docs/pad-mini-0.5.3.md#0015-在清除数据前核验发布归档) | 验证四个归档，复用内存缓存。模拟清单缺失、摘要错误、断电续装和容量变更。 |
-| 0016 | 本仓独立实现 · [分段响应与续传验证](../docs/pad-mini-0.5.3.md#0016-校验分段响应并保留断点) | 覆盖响应头缺失、区间错位、总长变化、中途拒绝、短区间、整文件与分段之间切换。 |
-| 0017 | percyHu1997 · [上游 #812](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/812) · [21ef5166](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/21ef51662b8a49d90c0c0b8176a08e3457e8d02b) | 仅取电脑端连接检查和测试，未取八份指南。先识别 fastbootd，再检查槽位和解锁状态。 |
+| 0016 | 本仓独立实现 · [分段响应与续传验证](../docs/pad-mini-0.5.3.md#0016-校验分段响应并保留断点) | 覆盖响应头缺失、区间错位、总长变化、中途拒绝、短区间、整文件与分段之间切换、短响应后取消。 |
 | 0018 | 本仓独立实现 · [跨版本更新警告](../docs/installer-comparison.md) | 组装后复用一份只读源文件，完成或异常退出时显式关闭。验证延迟读页、构造失败与写入中断。 |
-| 0019 | cyq1017 · [上游 #867](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/867) · [528b35c5](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/528b35c58254892655c4f0bfa5584aeb2a092fa9) | 电脑端更新读取稀疏系统镜像时拒绝不完整的 RAW 数据块。测试完整页、少一个字节及少一整页。 |
 | 0020 | 本仓独立实现 · [恢复日志](../docs/installer-comparison.md#恢复中断与离线备份) | 触屏恢复期间只保留内存日志，验证拒绝、再次确认、完成及关机均不向 ESP 写日志。 |
 | 0021 | 本仓独立实现 · [分区表校验](../docs/installer-comparison.md#恢复中断与离线备份) | 拒绝同时报告损坏和成功的 GPT，校验备份表的磁盘标识和容量。覆盖恢复、电脑端安装续跑及缺失 ESP。 |
 | 0022 | 本仓独立实现 · [内核分区映射](../docs/installer-comparison.md#恢复中断与离线备份) | 擦除前同时验证两个内置目标，模拟旧映射和同名外接分区，核对实际命令路径。 |
@@ -27,23 +25,19 @@
 | 0026 | 本仓独立实现 · [启动备份预检](../docs/installer-comparison.md#启动备份预检) | 电脑端和触屏端恢复逐一核对三份启动分区长度、备份来源与原厂记录。外部采集也检查已知非原件标记。 |
 | 0027 | 本仓独立实现 · [首份备份复用](../docs/installer-comparison.md#启动备份预检) | 触屏安装、续装和断写更新先验证留存原件及启动输入。更新预检失败时保留 ESP 日志。 |
 | 0028 | 本仓独立实现 · [启动输入检查](../docs/installer-comparison.md#esp-与续装检查) | 触屏安装前对照板级容量，复用引导组装工具的内核和跳转距离检查。续装与断写更新复核辅助启动分区。 |
-| 0029 | 挂载检查参考 yzddmr6 的 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551)（BSD-2-Clause-Patent），续装检查为本仓实现 | 检查挂载和同步后的只读状态，保护无法读取的 ESP，核对续装记录和已写入的引导。未引入自动修复或删除找回文件。 |
+| 0029 | 挂载检查参考 yzddmr6 的 [115107f3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/115107f3dfc2955ae722358e45f2e022dca08551)（BSD-2-Clause-Patent），续装检查为本仓实现 | 保留上游第一次写入前的 FAT 检查和修复。同步后检查只读状态，核对续装步骤和引导。更新和保留布局重装时保留根目录的找回文件。 |
 | 0030 | 本仓独立实现 · [电脑续装输入](../docs/installer-comparison.md#电脑端续装检查) | 预览和执行前复核原厂启动备份、布局、模式和分区容量。保留 Android 时比对两个辅助启动分区。 |
 | 0031 | 本仓独立实现 · [电脑续装进度](../docs/installer-comparison.md#电脑端续装检查) | 按实际操作顺序核对记录，检查试启动所需的驻留安装器、已完成的引导写入和保留的启动分区。 |
 | 0032 | 本仓独立实现 · [电脑续装身份](../docs/installer-comparison.md#电脑端续装检查) | 保留布局重装时，写回设备文件前核对两份身份文件。缺失或不一致时拒绝生成替代身份。 |
-| 0033 | yzddmr6 · [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) · [6fe42da5](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6fe42da5a2debddc0f6ef08d3976d4a0146632f7) | USB-C 空口切换角色时不触发供电唤醒。原样回移 XNU 补丁和主机测试。当前安装环境构建不会更新已安装的内核。 |
-| 0034 | percyHu1997 · [#783](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/783) · [15bc7275](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/15bc727557cbf4e3904882d988b83456ee9bffec) | 静止画面以整行计算 30 Hz 周期。内屏切换模式时同步更新两路时序。主机模拟初始化和各档互切。 |
-| 0035 | stmtc233 · [#791](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/791) · [317c6d55](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/317c6d554c478d07803a980b4ee8ff64e76302e0) · 下游适配 | 依据帧周期等待垂直同步，保留总时限。外接屏直接由总像素和时钟求周期。检查小数刷新率、总时限边沿和真实中断丢失。 |
-| 0036 | cyq1017 · [5ad7e1b4](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5ad7e1b41a0d78fcc410b42c42944013ffe27a87) | GPU 访问失败退出时，最后一名读者通知等待访问结束的线程。主机模型覆盖电源状态变化时的退出。 |
-| 0037 | cyq1017 · [3e114314](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/3e114314a864e4baf0b167de4a319af2ff461887) | 手写笔升压初始化未收到答复时进入休眠，也向同一就绪电源域请求释放。模拟请求串行发送和休眠确认。 |
+| 0035 | stmtc233 · [#791](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/791) · [317c6d55](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/317c6d554c478d07803a980b4ee8ff64e76302e0) · 下游适配 | 上游已包含内屏修复。保留外接屏的总像素和时钟计算，覆盖小数刷新率与超长帧。 |
 
-本次移除 0002、0003、0005、0006、0008。上游已提供等效改动和测试，原作者与提交见[升级记录](../docs/upstream-0.17.0.md)。后续升级时逐项复核，只有等效行为和测试都保留时才移除对应补丁。
+本次移除 0017、0019、0033、0034、0036、0037。上游已包含对应代码和回归，见[本次迁移记录](../docs/upstream-1.0.0.md)和[上次升级记录](../docs/upstream-0.17.0.md)。
 
 0012 仅允许全新安装调节容量。中断后修改容量会重新开始安装。自更新检查使用上游渠道，确认切换到新版安装环境可能丢失下游定制。0013 不增加写入目标，系统已替换时仍不回写旧 ESP。持续写入错误可能导致恢复失败。
 
 0004 的判断依据是 `/run/installer-host`。触屏端开始事务时，如果发现电脑在本次启动期间通过 USB 执行过命令，就提示在电脑上查看进度，停用本页重试、关机等操作。标记会保留到本次启动结束，无法说明电脑端当前进度。该补丁不监控事务开始后新接入的电脑。升级时需复核上游的会话判定、错误恢复和界面协议。
 
-目录测试使用模拟下载，完整构建另用运行器本机 HTTP 服务核对真实编译产物和配套归档。[构建脚本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/tools/installer-build)默认指向上游发布的安装镜像。[镜像校验](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/boot/installer/erhai-self-image)要求内核、初始内存盘和设备树与运行环境匹配。定制补丁会改变初始内存盘，端到端验证需要匹配的安装镜像。以上测试无法判断 [OPD2409 升级后卡开机的报告 #726](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/726) 的原因。
+目录测试使用模拟下载，完整构建另用运行器本机 HTTP 服务核对真实编译产物和配套归档。[构建脚本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/tools/installer-build)默认指向上游发布的安装镜像。[镜像校验](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/boot/installer/erhai-self-image)要求内核、初始内存盘和设备树与运行环境匹配。定制补丁会改变初始内存盘，端到端验证需要匹配的安装镜像。以上测试无法判断 [OPD2409 升级后卡开机的报告 #726](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/726) 的原因。
 
 ## 修改现有源码
 

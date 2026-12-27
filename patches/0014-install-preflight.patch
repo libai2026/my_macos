@@ -1,4 +1,4 @@
-From ee8728be7103b48366867da84e2fdf0a34e68cf5 Mon Sep 17 00:00:00 2001
+From 79b85dc98f6e7394218f66afca627f7e1f111614 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 08:51:39 +0800
 Subject: [PATCH] installer: verify the running environment before fresh
@@ -8,16 +8,16 @@ Stage the matching environment under the RAM work directory during checks. Prese
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_tablet.py  | 137 ++++++++++++++++++++++++++++++--
- tools/installer/setup_server.py |  12 ++-
- tools/installer/tablet.py       |  81 ++++++++++++++-----
- 3 files changed, 203 insertions(+), 27 deletions(-)
+ tests/installer/test_tablet.py  | 143 ++++++++++++++++++++++++++++++--
+ tools/installer/setup_server.py |   9 +-
+ tools/installer/tablet.py       |  76 +++++++++++++----
+ 3 files changed, 203 insertions(+), 25 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 6f98992f..aea1ea82 100644
+index a8034770..b003063d 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -369,6 +369,7 @@ class FakeAssembly:
+@@ -375,6 +375,7 @@ class FakeAssembly:
          self.tablet = tablet_
          self.recipes = []
          self.network = True
@@ -25,7 +25,7 @@ index 6f98992f..aea1ea82 100644
  
      def outputs(self, layout, version='test-new', macos=MACOS, system=SYSTEM, records=RECORDS):
          out = self.root / 'outputs'
-@@ -400,7 +401,7 @@ class FakeAssembly:
+@@ -406,7 +407,7 @@ class FakeAssembly:
          return destination
  
      def assemble(self, device, layout, recipe, downloads, progress, model, prebuilt_source=None):
@@ -34,7 +34,7 @@ index 6f98992f..aea1ea82 100644
          assert recipe.stat().st_mode & 0o777 == 0o600
          self.recipes.append(Path(recipe).read_text())
          progress('download', 1 << 20, 2 << 20)
-@@ -463,6 +464,14 @@ class ShownSteps(setup.Server):
+@@ -469,6 +470,14 @@ class ShownSteps(setup.Server):
              case.assertEqual(list(shown), sorted(shown), self.mode)
  
  
@@ -49,7 +49,7 @@ index 6f98992f..aea1ea82 100644
  class TabletFlows(unittest.TestCase):
      @classmethod
      def setUpClass(cls):
-@@ -731,6 +740,116 @@ class TabletFlows(unittest.TestCase):
+@@ -737,6 +746,116 @@ class TabletFlows(unittest.TestCase):
                  self.assertEqual(t.table, table)
                  self.assertFalse([e for e in t.events if e[0] in ('table', 'format', 'erase')])
  
@@ -166,7 +166,7 @@ index 6f98992f..aea1ea82 100644
      def test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste(self):
          t = self.tablet()
          t.assembly.network = False
-@@ -1474,10 +1593,7 @@ class Protocol(unittest.TestCase):
+@@ -1545,10 +1664,7 @@ class Protocol(unittest.TestCase):
      def size_server(self, mode='install'):
          # A 256 GB OPD2409 with an interrupted Android + macOS installation.
          import layout
@@ -178,7 +178,7 @@ index 6f98992f..aea1ea82 100644
          server = setup.Server(lambda line: None, installer=mock.Mock(), mark=lambda: None)
          server.probe = mock.Mock()
          server.probe.table = layout.plan(stock, 'android-macos', 0, android_gib=64)
-@@ -1755,6 +1871,17 @@ class ProgressRate(unittest.TestCase):
+@@ -1898,6 +2014,17 @@ class ProgressRate(unittest.TestCase):
          message = self.progress.message()
          return next(s for s in message['steps'] if s['id'] == 'download')['rate_bps'], message['eta_s']
  
@@ -196,11 +196,33 @@ index 6f98992f..aea1ea82 100644
      def test_a_fast_window_after_a_slow_start_shows_the_fast_rate(self):
          self.receive(600, 25e3)
          self.receive(setup.RATE_WINDOW, 40e6)
+@@ -2260,6 +2387,12 @@ class SelfUpdate(unittest.TestCase):
+     def test_an_old_log_does_not_describe_a_new_failure(self):
+         server = self.server(lambda: None)
+         server.installer = server.probe
++        # The probe has not committed its ESP yet. A preflight error must leave the old log intact.
++        with mock.patch.object(server.installer, 'put_bytes') as put:
++            server.fail('check', RuntimeError('preflight'))
++            put.assert_not_called()
++            self.assertIsNone(self.sent[-1]['log'])
++        server.installer.state = {'esp': True}
+         for failure, log in ((None, tablet.LOG), (OSError('No space left on device'), None)):
+             with mock.patch.object(server.installer, 'put_bytes', side_effect=failure):
+                 server.fail('download', RuntimeError('HTTP 404'))
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 761b91e5..4122c974 100644
+index bcc99d3f..fff8baca 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -130,7 +130,7 @@ class Progress:
+@@ -19,7 +19,7 @@ import traceback
+ import urllib.request
+ 
+ import tablet
+-from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, plan, shares
++from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, need, plan, shares
+ import seed_settings  # in image/, which main puts on the path
+ 
+ RELEASE = Path('/opt/erhai/release.json')
+@@ -129,7 +129,7 @@ class Progress:
          now = time.monotonic()
          began, at_start = self.started[name]
          elapsed = now - began
@@ -209,7 +231,7 @@ index 761b91e5..4122c974 100644
              return (self.done[name] - at_start) / elapsed if elapsed > 0 and self.done[name] > at_start else nominal_rate(name)
          if elapsed < RATE_MIN_SPAN:
              return None
-@@ -151,7 +151,7 @@ class Progress:
+@@ -150,7 +150,7 @@ class Progress:
                  # The running step at its measured rate, those not started at their nominal ones.
                  rate = self.rate(name) if state == 'active' else nominal_rate(name)
                  eta = eta + (self.total[name] - self.done[name]) / rate if eta is not None and rate else None
@@ -218,58 +240,33 @@ index 761b91e5..4122c974 100644
                  step.update(done_bytes=self.done[name], total_bytes=self.total[name],
                              rate_bps=None if rate is None else int(rate))
              steps.append(step)
-@@ -461,6 +461,9 @@ class Server(tablet.Events):
+@@ -487,6 +487,9 @@ class Server(tablet.Events):
          if installer is None or not installer.has_esp():
-             return
+             return None
          state = getattr(installer, 'state', None) or {}
 +        # The ESP of a previous installation must remain untouched during fresh-install checks.
 +        if installer.mode == 'install' and not state.get('esp'):
 +            return
          if not (state.get('esp') or self.esp_ready):
-             return
+             return None
          try:
-@@ -468,6 +471,7 @@ class Server(tablet.Events):
-                 if (root / tablet.DIR).is_dir():
-                     installer.put_bytes(root, tablet.LOG, self.log.text().encode())
-                     self.esp_ready = True
-+                    return tablet.LOG
-         except Exception as error:
-             self.report(f'Log not copied to the ESP: {error}')
- 
-@@ -511,9 +515,9 @@ class Server(tablet.Events):
- 
-     def fail(self, step, error):
-         self.report('ERROR ' + ''.join(traceback.format_exception(error)))
--        self.flush_log()
-+        log = self.flush_log()
-         detail = ' '.join(str(error).split())[:300] or type(error).__name__
--        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
-+        self.send(dict(screen='error', step=step, detail=detail, log=log))
- 
-     # Actions from the interface.
- 
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index dd6d3dd5..fc698497 100644
+index ec189637..e09be7a0 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -381,36 +381,72 @@ class TabletInstaller(main.Installer):
-                 shutil.copyfile(target / 'android' / (name + '.img'), current)
-         return target, record
+@@ -456,35 +456,68 @@ class TabletInstaller(main.Installer):
+         own = json.loads(self.path('/etc/erhai-installer.json').read_text())
+         return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
  
 -    def fetch_env(self, table):
 -        """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
 -        nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
-+    def own_env(self):
-         own = json.loads(self.path('/etc/erhai-installer.json').read_text())
--        directory = env_directory(own['version'], self.path('/proc/cmdline').read_text())
-+        return own, env_directory(own['version'], self.path('/proc/cmdline').read_text())
-+
 +    def holds_env(self, path):
 +        return self.channel.run(f'if erhai-self-image {quote(path)}; then echo present; fi') == 'present'
 +
 +    def prepare_install_env(self, work):
 +        """Before partitioning, verify the running environment in RAM or reuse it on an unchanged, resumed ESP."""
-+        own, directory = self.own_env()
+         own, directory = self.own_env()
 +        if self.resumed:
 +            with self.esp() as root:
 +                if self.holds_env(root / directory):
@@ -317,12 +314,12 @@ index dd6d3dd5..fc698497 100644
  
          def arrived(name, done, total):
 -            self.env_bytes = done
--            self.events.transferred(name, done, None)   # its total comes with the assembly's
+-            return self.events.transferred(name, done, None)   # its total comes with the assembly's
 +            if name == 'check':
-+                self.events.transferred(name, done, total)
++                return self.events.transferred(name, done, total)
 +            else:
 +                self.env_bytes = done
-+                self.events.transferred(name, done, None)   # its total comes with the assembly's
++                return self.events.transferred(name, done, None)   # its total comes with the assembly's
  
          def check(part):
              if sha256:
@@ -338,7 +335,7 @@ index dd6d3dd5..fc698497 100644
  
      def start_env(self, root, directory, staged=None):
          """Have the boot menu start the installer environment in DIRECTORY, written there first when it comes from STAGED. The
-@@ -530,9 +566,9 @@ class TabletInstaller(main.Installer):
+@@ -604,9 +637,9 @@ class TabletInstaller(main.Installer):
          self.check_memory()
          self.assembly()['preflight']()
          esp = self.read_esp()
@@ -351,7 +348,7 @@ index dd6d3dd5..fc698497 100644
              need(self.installed_layout() is not None and esp.get('identity'),
                   'macOS is not installed here; choose install')
              self.args.layout = self.args.layout or self.installed_layout()
-@@ -540,7 +576,16 @@ class TabletInstaller(main.Installer):
+@@ -614,7 +647,16 @@ class TabletInstaller(main.Installer):
          need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
          need(self.region in REGIONS, 'Choose a region')
          self.manifest['layout'] = self.args.layout
@@ -369,7 +366,7 @@ index dd6d3dd5..fc698497 100644
              # The assembled ESP files lived only in RAM: re-run assemble before files:macos_esp (like main.py verify-boot).
              if f'assemble:{MACOS_NAME}' in self.state['completed'] and 'files:macos_esp' not in self.state['completed']:
                  self.state['completed'] = [k for k in self.state['completed'] if k != f'assemble:{MACOS_NAME}']
-@@ -588,7 +633,7 @@ class TabletInstaller(main.Installer):
+@@ -662,7 +704,7 @@ class TabletInstaller(main.Installer):
              format=lambda name: self.format_esp(new, keep),
              erase=lambda name: self.fb.run('erase', name),
              flash=lambda name: self.flash_nvram(new),

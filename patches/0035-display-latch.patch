@@ -1,50 +1,23 @@
-From ef666ba2b6745e4ac396f2988cf5ceeef9de8029 Mon Sep 17 00:00:00 2001
-From: stmtc233 <stmtc233@163.com>
-Date: Sun, 27 Dec 2026 02:09:44 +0800
-Subject: [PATCH] display: a latch wait outlasts a frame at every refresh rate
+From 18e9b7ba3b38e751c3359590af6f9d328007b038 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 01:12:15 +0800
+Subject: [PATCH] display: retain fractional external frame periods
 
-waitLatch() sleeps in slices and takes a slice that ends with a pending vsync
-for a lost interrupt. The slice was 10 ms, shorter than a frame at 90 Hz
-(11.1 ms), on a 60 Hz external display and of a still picture (30 Hz). One that
-ends just as a frame starts finds the status set before the handler has cleared
-it and counts a vsync that is not lost. Three such misses in a row declare the
-interrupt dead, and if that happens in a still picture's long frame, the 30 Hz
-rate stays off until the next boot.
+v1.0.0 includes stmtc233's 317c6d55 for the panel and external outputs.
+Keep the downstream period calculation before rounding to milliseconds,
+and cover fractional and sub-Hz timing without changing mode acceptance.
 
-A slice is now one frame at the rate the output has, rounded up to ms, plus the
-1 ms step waitVsync() sleeps in, so a vsync that is delivered always ends it.
-The 84 ms limit of the whole wait and the three misses are as they were, and
-interrupts that are really lost are still found.
-
-On an earlier, larger version of this change a tablet at 90 Hz logged no false
-report in 35 minutes, after 360 in 287 minutes without it. This form has run in
-the host tests only. (#791)
-
-Origin: yzddmr6/onepluspad-2pro-macos@317c6d554c478d07803a980b4ee8ff64e76302e0
-Downstream: on external outputs derive the period from the raster and
-pixel clock before rounding. Integer Hz loses fractional rates and can
-truncate to zero. Test a fractional frame and a pending edge at the
-overall deadline, without importing unrelated 5K mode changes.
-
-Refs: #773
-Co-Authored-By: Gemini 4 Neon <noreply@google.com>
-Co-Authored-By: Gemini Helium <noreply@google.com>
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- drivers/soc/display/Sm8750Dpu/DpuFlip.h       | 18 ++++++++++++-----
- drivers/soc/display/Sm8750Dpu/DpuHw.h         |  1 +
- drivers/soc/display/Sm8750Dpu/DpuTiming.h     |  2 +-
- .../display/Sm8750Dpu/tests/dpu_flip_host.cpp | 20 +++++++++++++++++++
- .../display/Sm8750Dpu/tests/external_host.cpp | 20 +++++++++++++++++++
- .../soc/display/Sm8750Dpu/tests/flip_rig.h    |  4 ++--
- 6 files changed, 57 insertions(+), 8 deletions(-)
+ drivers/soc/display/Sm8750Dpu/DpuFlip.h       | 21 ++++++++++---------
+ .../display/Sm8750Dpu/tests/external_host.cpp | 17 +++++++++++++++
+ 2 files changed, 28 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/soc/display/Sm8750Dpu/DpuFlip.h b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-index b2e95e38..2b0b4881 100644
+index 97d5f80d..561a1fb6 100644
 --- a/drivers/soc/display/Sm8750Dpu/DpuFlip.h
 +++ b/drivers/soc/display/Sm8750Dpu/DpuFlip.h
-@@ -569,10 +569,17 @@ class Flipper {
+@@ -569,16 +569,17 @@ class Flipper {
      }
      return bits;
    }
@@ -54,6 +27,12 @@ index b2e95e38..2b0b4881 100644
    {
 -    if constexpr (Out::kPanel) return kModes[mode].hz;
 -    else return uint32_t(uint64_t(layout.timing.pixelKhz) * 1000 / layout.timing.htotal() / layout.timing.vtotal());
+-  }
+-  // One frame rounded up to ms, plus 1 ms for waitVsync()'s step: a vsync always falls into it.
+-  uint32_t latchSliceUs() const
+-  {
+-    const uint32_t hz = __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) ? kStillHz : refresh();
+-    return ((1000 + hz - 1) / hz + 1) * 1000;
 +    if constexpr (Out::kPanel) {
 +      const uint32_t hz = __atomic_load_n(&stretched, __ATOMIC_ACQUIRE) ? kStillHz : kModes[mode].hz;
 +      return ((1000 + hz - 1) / hz + 1) * 1000;
@@ -65,89 +44,23 @@ index b2e95e38..2b0b4881 100644
    }
    uint32_t fsr() { return shared.smmuOn ? hw.smmuRd(shared.plan.cb + smmu::kFsr) : 0; }
    uint32_t frames()
-@@ -685,12 +692,13 @@ class Flipper {
+@@ -691,7 +692,7 @@ class Flipper {
        if (dt >= limit) return l;
        const bool live = hw.irqLive();
        const uint64_t before = hw.nowUs();
+-      const uint32_t slice = latchSliceUs();
 +      const uint64_t slice = latchSliceUs();
        ++l.slices;
--      const bool woke = hw.waitVsync(uint32_t(limit - dt < 10000 ? limit - dt : 10000));
-+      const bool woke = hw.waitVsync(uint32_t(limit - dt < slice ? limit - dt : slice));
+       const bool woke = hw.waitVsync(uint32_t(limit - dt < slice ? limit - dt : slice));
        if (woke) {
-         ++l.irqs;
-         hw.irqDelivered();
--      } else if (live && hw.nowUs() - before >= 10000 && (irqStatus() & intrEn & Out::kVsync)) {
-+      } else if (live && hw.nowUs() - before >= slice && (irqStatus() & intrEn & Out::kVsync)) {
-         hw.irqMiss();   // the vsync is pending with its enable on and the handler never cleared it: the interrupt was lost
-         if (stretched && !hw.irqLive()) hw.withIntrLock([&] { stretches = false, stretch(false); });
-       }
-diff --git a/drivers/soc/display/Sm8750Dpu/DpuHw.h b/drivers/soc/display/Sm8750Dpu/DpuHw.h
-index f507469d..5de36519 100644
---- a/drivers/soc/display/Sm8750Dpu/DpuHw.h
-+++ b/drivers/soc/display/Sm8750Dpu/DpuHw.h
-@@ -167,6 +167,7 @@ constexpr uint32_t kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
- constexpr uint32_t kDsiTimingWords[3] = {kDsiTimingFlush, kDsiTimingDb, 0x1ec};   // what the survey reads
- 
- // ------------------------------------------------------------------------------------------------------- the panel's modes
-+constexpr unsigned kStillHz = 30;   // the slowest rate of the stock device tree's dfps list
- constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }
- constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + m.vsync + m.vbp; }
- // What the scanout reads of the DRAM, kB/s over all its channels, as Linux votes it: dpu_plane.c _dpu_plane_calc_bw for a frame of
-diff --git a/drivers/soc/display/Sm8750Dpu/DpuTiming.h b/drivers/soc/display/Sm8750Dpu/DpuTiming.h
-index 9b039a24..f31cd51e 100644
---- a/drivers/soc/display/Sm8750Dpu/DpuTiming.h
-+++ b/drivers/soc/display/Sm8750Dpu/DpuTiming.h
-@@ -14,7 +14,7 @@ namespace timing {
- 
- using namespace slices;
- 
--constexpr unsigned kStillHz = 30;      // the slowest rate of the stock device tree's dfps list
-+using sm8750dpu::kStillHz;
- constexpr uint32_t kLatchUs = 84000;   // msm dpu_encoder_phys.h KICKOFF_TIMEOUT_MS
- // INTF_CONFIG2 (sde_hw_intf_setup_timing_engine for DPU 12): the peripherals latch with the flush, and at INTF_PROG_DR_START's line.
- constexpr uint32_t kDynamicRefresh = 1u << 24 | 1u << 28;
-diff --git a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-index 627ddaa3..59a6f934 100644
---- a/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-+++ b/drivers/soc/display/Sm8750Dpu/tests/dpu_flip_host.cpp
-@@ -826,6 +826,26 @@ static void testIrq()
-   t.hw.nextFrame = t.hw.now + 60000;
-   q = req(&a);
-   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
-+  // Right after a frame start, in every mode and in a still picture's long frame: one wait lasts to the next one.
-+  for (const Mode &m : kModes)
-+    for (const bool still : {false, true}) {
-+      Rig w;
-+      CHECK(w.ready());
-+      w.f.mode = unsigned(&m - kModes);
-+      w.f.stretches = w.f.stretched = still;
-+      w.hw.frameUs = 1000000 / (still ? kStillHz : m.hz) + 1;
-+      w.hw.nextFrame = w.hw.now + w.hw.frameUs;
-+      const Latch l = w.f.flushTo(Target{});
-+      CHECK(l.ok && l.slices == 1 && l.irqs == 1 && w.hw.misses == 0);
-+    }
-+  // Interrupts lost in a still picture's long frames are still found, and the frames get the mode's length back.
-+  Rig lost;
-+  CHECK(lost.ready());
-+  lost.hw.deliver = false;
-+  lost.hw.frameUs = 33334;
-+  lost.f.stretches = lost.f.stretched = true;
-+  for (unsigned i = 0; i < 3; ++i) CHECK(lost.f.flushTo(Target{}).ok);
-+  CHECK(!lost.hw.irqLive() && !lost.f.stretches && !lost.f.stretched);
- }
- 
- // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
 diff --git a/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp b/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
-index c9bfce08..476a7e39 100644
+index 46b3b5b3..e643fd35 100644
 --- a/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
 +++ b/drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
-@@ -434,6 +434,26 @@ static void testVsync()
-   CHECK(p.out.stop());
-   activity();   // one that came late
-   CHECK(p.out.start(k1440p60, kExternalMixer) && vsyncs() >= 20);
-+  p.ext.next = p.hw.now + p.ext.period;   // a frame has just started: one wait lasts to the next one
-+  const Latch l = p.out.flushTo(Target{});
-+  CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
+@@ -479,6 +479,23 @@ static void testVsync()
+   p.ext.next = p.hw.now + p.ext.period;   // a frame has just started: one wait lasts to the next one
+   const Latch l = p.out.flushTo(Target{});
+   CHECK(l.ok && l.slices == 1 && l.irqs == 1 && p.ext.misses == 0);
 +
 +  // A 2750 x 1125 raster at 74170 kHz takes 41.71 ms. Rounding the rate down to 23 Hz would give a 45 ms slice.
 +  constexpr Sm8750DpuTiming film{1920, 638, 44, 148, 1080, 4, 5, 36, 74170, false, false};
@@ -168,25 +81,3 @@ index c9bfce08..476a7e39 100644
  }
  
  // The panel takes the same stores in the same order whether the output is on, off or on its way.
-diff --git a/drivers/soc/display/Sm8750Dpu/tests/flip_rig.h b/drivers/soc/display/Sm8750Dpu/tests/flip_rig.h
-index 388a2449..356e048a 100644
---- a/drivers/soc/display/Sm8750Dpu/tests/flip_rig.h
-+++ b/drivers/soc/display/Sm8750Dpu/tests/flip_rig.h
-@@ -214,7 +214,7 @@ struct HostHw {
-   DpuModel &dpu;
-   SmmuModel &smmu;
-   Ram &ram;
--  uint64_t now = 0, nextFrame = 8333;
-+  uint64_t now = 0, nextFrame = 8333, frameUs = 8333;
-   bool irq = true, deliver = true, irqDead = false;
-   unsigned misses = 0, handled = 0, strays = 0;
-   uint32_t gen = 0, armed = 0, sticky = 0;
-@@ -259,7 +259,7 @@ struct HostHw {
-   void tick()   // one frame start: the DPU, then the interrupt when live
-   {
-     now = nextFrame;
--    nextFrame += 8333;
-+    nextFrame += frameUs;
-     dpu.frame();
-     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
-       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { wr(pa, v); });

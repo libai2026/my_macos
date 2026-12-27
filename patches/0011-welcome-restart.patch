@@ -1,4 +1,4 @@
-From ab53dbeeb3d454fc4bfc213fd78dc797e4f22881 Mon Sep 17 00:00:00 2001
+From 0ad1cf7a8d7face5656e911480bea09911e69665 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:12:28 +0800
 Subject: [PATCH] installer: guard welcome restart against stale and USB
@@ -9,37 +9,37 @@ Exercise both upstream restart buttons. Only restart from welcome or done and re
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
  boot/installer/ui/test-protocol |  2 ++
- tests/installer/test_tablet.py  | 21 +++++++++++++++++++++
- tools/installer/setup_server.py |  5 +++++
- 3 files changed, 28 insertions(+)
+ tests/installer/test_tablet.py  | 22 ++++++++++++++++++++++
+ tools/installer/setup_server.py |  2 ++
+ 3 files changed, 26 insertions(+)
 
 diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
-index d60f72ee..0642ac55 100755
+index 087cd096..8a6e7493 100755
 --- a/boot/installer/ui/test-protocol
 +++ b/boot/installer/ui/test-protocol
-@@ -54,6 +54,7 @@ def main():
+@@ -56,6 +56,7 @@ def main():
                                           [['确认恢复 Android'], ['正在恢复 Android'], ['已恢复 Android', '重启进入 Android']])
                 for step in (m, *({'tap': label} for label in labels))]
      feed = [
 +        first['welcome'], {'tap': '重启'}, welcome_installed, {'tap': '重启'},
          first['welcome'], {'tap': 'English'}, {'tap': '中文'}, {'tap': '开始'},
-         welcome_installed, {'tap': '检查新版本'},
-         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
-@@ -105,6 +106,7 @@ def main():
-                          input='\n'.join(lines) + '\n', text=True, capture_output=True)
+         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=boot)),
+         {'tap': '默认系统'}, {'tap': '点选即保存'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
+@@ -115,6 +116,7 @@ def main():
+     run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
      got = [json.loads(line) for line in run.stdout.splitlines()]
      want = [
 +        {'action': 'reboot'}, {'action': 'reboot'},
          {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
+         {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'}, {'action': 'reboot'},
          {'action': 'check_update'},
-         {'action': 'mode', 'value': 'reinstall-macos'},
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 774eb12a..d15ce2ca 100644
+index eb937675..3f18b751 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -1439,6 +1439,27 @@ class Protocol(unittest.TestCase):
-         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
-         self.assertIn('erhai-net', error['detail'])
+@@ -1510,6 +1510,28 @@ class Protocol(unittest.TestCase):
+             self.assertEqual({json.loads(line)['screen'] for line in sent[shown:]}, {'host_busy'})
+             self.assertEqual(reboots, [])
  
 +    def test_welcome_reboot_requires_an_idle_tablet(self):
 +        for state in ('idle', 'usb', 'busy', 'stale'):
@@ -47,36 +47,34 @@ index 774eb12a..d15ce2ca 100644
 +                sent, power = [], []
 +                make = mock.Mock()
 +                server = setup.Server(sent.append, installer=make, reboot=power.append, mark=lambda: None)
-+                server.probe = mock.Mock()
-+                server.probe.path.return_value.exists.return_value = state == 'usb'
 +                server.send(dict(screen='welcome'))
 +                if state == 'busy':
 +                    server.worker = mock.Mock()
 +                    server.worker.is_alive.return_value = True
 +                if state == 'stale':
 +                    server.send(dict(screen='layouts'))
-+                server.handle(dict(action='reboot'))
-+                server.handle(dict(action='reboot'))
++                with tempfile.TemporaryDirectory() as folder, mock.patch.object(setup, 'HOST', Path(folder) / 'host'):
++                    if state == 'usb':
++                        setup.HOST.touch()
++                    server.handle(dict(action='reboot'))
++                    server.handle(dict(action='reboot'))
 +                self.assertEqual(power, ['reboot'] if state == 'idle' else [])
 +                self.assertEqual(json.loads(sent[-1])['screen'],
-+                                 {'usb': 'host', 'stale': 'layouts'}.get(state, 'welcome'))
++                                 {'usb': 'host_busy', 'stale': 'layouts'}.get(state, 'welcome'))
 +                make.assert_not_called()
 +
      def test_usb_session_blocks_touch_update(self):
-         sent, power = [], []
-         make = mock.Mock()
+         # The USB mark can appear after dispatch launches the worker but before the transaction starts.
+         sent, make = [], mock.Mock()
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 0f336c01..ab06b513 100644
+index aca76d79..b6e19504 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -590,6 +590,11 @@ class Server(tablet.Events):
+@@ -637,6 +637,8 @@ class Server(tablet.Events):
          elif kind in ('back', 'retry'):
              self.back()
          elif kind in ('reboot', 'poweroff') and not self.stopping:
 +            if kind == 'reboot' and screen not in ('welcome', 'done'):
-+                return
-+            if screen == 'welcome' and self.probe.path(HOST).exists():
-+                self.send(dict(screen='host'))
 +                return
              # The countdown and the button may both send it: the first one counts.
              self.stopping = True

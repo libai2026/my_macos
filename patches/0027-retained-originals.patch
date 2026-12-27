@@ -1,4 +1,4 @@
-From 78f658d4e4aadac2ff91575d6fdaa43b4ad61bf7 Mon Sep 17 00:00:00 2001
+From 4cd37a534e9ad4cc94ffda47637a99d114acecc0 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 16:25:27 +0800
 Subject: [PATCH] installer: validate retained originals before tablet writes
@@ -18,10 +18,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  3 files changed, 108 insertions(+), 30 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 399ee5ff..f9dbc7aa 100644
+index 2cfcb25a..bc94cb7f 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -195,6 +195,8 @@ class FakeShell(LocalSerial):
+@@ -199,6 +199,8 @@ class FakeShell(LocalSerial):
              return '\n'.join(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
                               for n in main.TRIPLET)
          if command == 'installer-device android-archive':
@@ -30,7 +30,7 @@ index 399ee5ff..f9dbc7aa 100644
              raise RuntimeError(f'mount: mounting {CFG["disk"]}16 on /run/linux failed: Invalid argument')
          if command == 'installer-device sensors':
              (self.root / 'run/sensors').mkdir(parents=True, exist_ok=True)
-@@ -430,7 +432,7 @@ class FakeAssembly:
+@@ -436,7 +438,7 @@ class FakeAssembly:
                      layout=json.loads((esp / main.SCAN / 'disk.json').read_text()))
  
      def update(self, esp, layout, downloads, progress, model, prebuilt_source=None):
@@ -39,7 +39,7 @@ index 399ee5ff..f9dbc7aa 100644
          progress('download', 1 << 20, 1 << 20)
          inventory = json.loads((esp / main.SCAN / 'root-inventory.json').read_text())['records']
          out, tree = self.outputs(layout, 'test-update', MACOS if inventory == RECORDS else NEXT)
-@@ -1092,6 +1094,46 @@ class TabletFlows(unittest.TestCase):
+@@ -1098,6 +1100,46 @@ class TabletFlows(unittest.TestCase):
                  self.run_installer(self.installer(t, 'install', 'macos', run=1))
                  self.assertEqual(self.backup(t), self.backup(first))
  
@@ -87,10 +87,10 @@ index 399ee5ff..f9dbc7aa 100644
          t, _ = self.install('android-linux-macos')
          self.assertFalse(main.menu_config.debug_channel(self.esp_files(t)[main.MENU].decode()))
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 568cb741..bcc280f7 100644
+index 5568248e..95493bb4 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -465,6 +465,8 @@ class Server(tablet.Events):
+@@ -491,6 +491,8 @@ class Server(tablet.Events):
          # The ESP of a previous installation must remain untouched during installation checks.
          if installer.mode in ('install', 'reinstall-macos') and not state.get('esp'):
              return
@@ -100,11 +100,11 @@ index 568cb741..bcc280f7 100644
              return
          try:
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 44b6018d..eeabf33c 100644
+index 5cfca9ff..52a87cd4 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -267,9 +267,15 @@ class TabletInstaller(main.Installer):
-                     found['systems'] = main.menu_config.parse_unixnu_toml(menu)['systems']
+@@ -307,9 +307,15 @@ class TabletInstaller(main.Installer):
+                     found['systems'], found['default'] = parsed['systems'], parsed['default']
                  except (OSError, ValueError):
                      pass   # none, or one edited into something the boot menu does not read either
 +                backup = root / BACKUP
@@ -121,7 +121,7 @@ index 44b6018d..eeabf33c 100644
                  return found
          except RuntimeError:
              return {}
-@@ -283,13 +289,17 @@ class TabletInstaller(main.Installer):
+@@ -353,13 +359,17 @@ class TabletInstaller(main.Installer):
          except (ValueError, struct.error, zlib.error):
              return False, None
  
@@ -142,7 +142,7 @@ index 44b6018d..eeabf33c 100644
          whole, hooked = self.inspect_boot(boot)
          android = hooked['have_android'] if hooked else False
          if not whole:
-@@ -512,13 +522,44 @@ class TabletInstaller(main.Installer):
+@@ -583,13 +593,44 @@ class TabletInstaller(main.Installer):
          print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
          return None
  
@@ -194,7 +194,7 @@ index 44b6018d..eeabf33c 100644
              raw = self.work / 'unhooked/boot_a.img'
              raw.parent.mkdir(exist_ok=True)
              for name in main.TRIPLET:
-@@ -526,7 +567,7 @@ class TabletInstaller(main.Installer):
+@@ -597,7 +638,7 @@ class TabletInstaller(main.Installer):
              if self.inspect_boot(raw) == (True, None):
                  self.check_original_boot(raw.read_bytes())
                  self.args.android_backup = raw.parent
@@ -203,7 +203,7 @@ index 44b6018d..eeabf33c 100644
  
      # The transactions.
  
-@@ -572,6 +613,7 @@ class TabletInstaller(main.Installer):
+@@ -643,6 +684,7 @@ class TabletInstaller(main.Installer):
          need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
          need(self.region in REGIONS, 'Choose a region')
          self.manifest['layout'] = self.args.layout
@@ -211,7 +211,7 @@ index 44b6018d..eeabf33c 100644
          with tempfile.TemporaryDirectory(dir=self.work) as tmp:
              prepared = None
              source = assets()
-@@ -616,10 +658,6 @@ class TabletInstaller(main.Installer):
+@@ -687,10 +729,6 @@ class TabletInstaller(main.Installer):
                  self.keep_installed_files(self.work / 'kept')
              self.sensor_pack()
              self.identity_file()
@@ -222,7 +222,7 @@ index 44b6018d..eeabf33c 100644
              self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
                                account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
                                debug_channel=bool(esp.get('debug')))
-@@ -723,21 +761,14 @@ class TabletInstaller(main.Installer):
+@@ -794,21 +832,14 @@ class TabletInstaller(main.Installer):
          if keep and whole and self.keeps_boot(live):
              print('this release does not change boot_a; not written', flush=True)
              return
@@ -248,7 +248,7 @@ index 44b6018d..eeabf33c 100644
              stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'), output_path=target,
              board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL)
          sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
-@@ -804,6 +835,9 @@ class TabletInstaller(main.Installer):
+@@ -872,6 +903,9 @@ class TabletInstaller(main.Installer):
          layout = self.installed_layout()
          need(layout is not None, 'macOS is not installed here')
          self.args.layout = layout
@@ -258,12 +258,12 @@ index 44b6018d..eeabf33c 100644
          self.name_staged(self.installed_system(), self.esp_device())
          self.events.step('download')
          self.fetch_env(self.table)
-@@ -815,7 +849,7 @@ class TabletInstaller(main.Installer):
+@@ -883,7 +917,7 @@ class TabletInstaller(main.Installer):
              self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
              if not change:
                  self.events.step('boot')
 -            if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
 +            if interrupted:
                  self.write_boot(False)
-             assembly = self.assembly()
-             volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
+             super().update()
+         finally:

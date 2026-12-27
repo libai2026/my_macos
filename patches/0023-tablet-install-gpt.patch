@@ -1,4 +1,4 @@
-From fe81da646d03528319f6c07a637f13760309791d Mon Sep 17 00:00:00 2001
+From 2e1ee132175423d25bbc79e1a88d41128e0352cc Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 14:50:35 +0800
 Subject: [PATCH] installer: check the live GPT before tablet installation
@@ -11,16 +11,16 @@ Content-Transfer-Encoding: 8bit
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tools/installer/setup_server.py | 8 ++++----
- tools/installer/tablet.py       | 1 +
- 2 files changed, 5 insertions(+), 4 deletions(-)
+ tools/installer/setup_server.py | 10 +++++-----
+ tools/installer/tablet.py       |  1 +
+ 2 files changed, 6 insertions(+), 5 deletions(-)
 
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index 5434ed0f..568cb741 100644
+index cf303e7c..5568248e 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -459,13 +459,13 @@ class Server(tablet.Events):
-         """Copy the log to the ESP once it holds the installer's directory."""
+@@ -485,14 +485,14 @@ class Server(tablet.Events):
+         """Copy the log to the ESP once it holds the installer's directory. Returns its path there, None when it was not copied."""
          installer = getattr(self, 'installer', None)
          # Restore reads the backup before any writes and then removes the ESP. Keep its log in RAM.
 -        if installer is None or installer.mode == 'restore-android' or not installer.has_esp():
@@ -31,17 +31,19 @@ index 5434ed0f..568cb741 100644
 -        if installer.mode == 'install' and not state.get('esp'):
 +        # The ESP of a previous installation must remain untouched during installation checks.
 +        if installer.mode in ('install', 'reinstall-macos') and not state.get('esp'):
-             return
--        if not (state.get('esp') or self.esp_ready):
++            return
 +        if not (state.get('esp') or self.esp_ready) or not installer.has_esp():
              return
+-        if not (state.get('esp') or self.esp_ready):
+-            return None
          try:
              with installer.esp(write=True) as root:
+                 if (root / tablet.DIR).is_dir():
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 0f30d5fe..755c9aa7 100644
+index 45db780f..1fb14855 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -558,6 +558,7 @@ class TabletInstaller(main.Installer):
+@@ -629,6 +629,7 @@ class TabletInstaller(main.Installer):
          self.events.step('check')
          self.check_power()
          self.check_memory()

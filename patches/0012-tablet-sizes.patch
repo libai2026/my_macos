@@ -1,4 +1,4 @@
-From c609efd20b3d14a4fc2e4a7f3cc3bdd5f5655266 Mon Sep 17 00:00:00 2001
+From 5cf10423bf08b8fa56acf84c8039d01c3ba27a83 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:13:21 +0800
 Subject: [PATCH] installer: isolate layout choices from maintenance and
@@ -8,13 +8,13 @@ Validate the displayed integer sizes before starting a transaction. Ignore saved
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_tablet.py  | 128 +++++++++++++++++++++++++++++---
+ tests/installer/test_tablet.py  | 129 +++++++++++++++++++++++++++++---
  tools/installer/setup_server.py |  21 ++++--
  tools/installer/tablet.py       |  13 ++--
- 3 files changed, 141 insertions(+), 21 deletions(-)
+ 3 files changed, 142 insertions(+), 21 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index d15ce2ca..a7a293ba 100644
+index 3f18b751..a5a65f82 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
 @@ -3,7 +3,7 @@
@@ -26,7 +26,7 @@ index d15ce2ca..a7a293ba 100644
  import io
  import json
  import os
-@@ -1265,7 +1265,7 @@ class Protocol(unittest.TestCase):
+@@ -1308,7 +1308,7 @@ class Protocol(unittest.TestCase):
                 check={'checking', 'up_to_date', 'error'},
                 mode={'update', 'reinstall-macos', 'install', 'restore-android', 'update-installer'})
  
@@ -35,7 +35,7 @@ index d15ce2ca..a7a293ba 100644
          self.assertNotIn('\n', line)
          message = json.loads(line)
          screen = message['screen']
-@@ -1286,10 +1286,18 @@ class Protocol(unittest.TestCase):
+@@ -1329,10 +1329,18 @@ class Protocol(unittest.TestCase):
                  self.assertEqual(set(message['update_check']), {'state', 'version', 'detail'})
                  self.assertIn(message['update_check']['state'], self.IDS['check'])
          elif screen == 'layouts':
@@ -56,7 +56,7 @@ index d15ce2ca..a7a293ba 100644
              self.assertEqual(message['regions'], ['zh_CN', 'zh_TW', 'en_US', 'en_GB', 'ja_JP', 'ko_KR'])
          elif screen == 'wifi':
              self.assertIn(message['error'], self.IDS['error'])
-@@ -1405,13 +1413,11 @@ class Protocol(unittest.TestCase):
+@@ -1448,13 +1456,11 @@ class Protocol(unittest.TestCase):
              Path(RECORDING).write_text('\n'.join(sent) + '\n')
  
      def test_account_only_when_seeding_data(self):
@@ -74,9 +74,9 @@ index d15ce2ca..a7a293ba 100644
          self.assertEqual(server.current()['screen'], 'account')
          for name in ('root', 'www', 'calendar'):
              server.handle(dict(action='account', user=name, password='a', confirm='a'))
-@@ -1439,6 +1445,89 @@ class Protocol(unittest.TestCase):
-         self.assertEqual((error['screen'], error['step']), ('error', 'check'))
-         self.assertIn('erhai-net', error['detail'])
+@@ -1510,6 +1516,90 @@ class Protocol(unittest.TestCase):
+             self.assertEqual({json.loads(line)['screen'] for line in sent[shown:]}, {'host_busy'})
+             self.assertEqual(reboots, [])
  
 +    def size_server(self, mode='install'):
 +        # A 256 GB OPD2409 with an interrupted Android + macOS installation.
@@ -128,6 +128,7 @@ index d15ce2ca..a7a293ba 100644
 +            root = Path(directory)
 +            state = root / tablet.STATE
 +            state.parent.mkdir(parents=True)
++            probe.own_env.return_value = ({}, OWN_DIR)
 +            state.write_text(json.dumps(dict(layout='android-linux-macos', table=asdict(old))))
 +            probe.esp.side_effect = lambda: contextlib.nullcontext(root)
 +            probe.table = old
@@ -164,9 +165,9 @@ index d15ce2ca..a7a293ba 100644
      def test_welcome_reboot_requires_an_idle_tablet(self):
          for state in ('idle', 'usb', 'busy', 'stale'):
              with self.subTest(state=state):
-@@ -1879,6 +1968,25 @@ class SelfUpdate(unittest.TestCase):
-                 server.checking.join(10)
-         return self.sent[-1]
+@@ -2097,6 +2187,25 @@ class SelfUpdate(unittest.TestCase):
+         self.assertEqual(boot['default'], 'android')
+         self.assertNotIn('saved', boot)
  
 +    def test_check_after_leaving_install_drops_the_install_options(self):
 +        release = Release('0.17.0')
@@ -191,18 +192,23 @@ index d15ce2ca..a7a293ba 100644
          found = Release('0.16.0').target
          server = self.server(lambda: found)
 diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
-index ab06b513..761b91e5 100644
+index b6e19504..bcc99d3f 100644
 --- a/tools/installer/setup_server.py
 +++ b/tools/installer/setup_server.py
-@@ -543,18 +543,18 @@ class Server(tablet.Events):
-             self.lang = action.get('value', self.lang)
+@@ -578,6 +578,10 @@ class Server(tablet.Events):
+         if self.yield_to_host():
              return
          self.checking = None   # any other action leaves the welcome screen, or asks anew
 +        if kind in ('mode', 'check_update'):
 +            self.change = self.target_release = None
 +            self.account = {}
 +            self.layout, self.sizes = None, {}
-         if kind == 'check_update':
+         if kind == 'default_system' and screen == 'welcome':
+             boot = (self.current()['installed'] or {}).get('boot')
+             target = action.get('value')
+@@ -591,16 +595,12 @@ class Server(tablet.Events):
+                 self.send(self.welcome(saved=True))
+         elif kind == 'check_update':
              self.mode = 'check-update'
 -            self.change = self.target_release = None
              if self.online():
@@ -217,7 +223,7 @@ index ab06b513..761b91e5 100644
              if self.mode in ('install', 'reinstall-macos'):
                  self.send(self.layouts())
              elif self.mode == 'update':
-@@ -564,7 +564,18 @@ class Server(tablet.Events):
+@@ -610,7 +610,18 @@ class Server(tablet.Events):
              else:
                  self.send(self.confirm())
          elif kind == 'layout' and screen == 'layouts':
@@ -238,10 +244,10 @@ index ab06b513..761b91e5 100644
              self.history[-1] = self.layouts()   # what Back shows
              self.send(dict(screen='account', error=None))
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 13ce1a88..464e7c57 100644
+index 209c6fd6..6ab7cadc 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -33,7 +33,7 @@ import zlib
+@@ -34,7 +34,7 @@ import isc_volumes
  import main
  import macos_release
  import system_disk
@@ -250,7 +256,7 @@ index 13ce1a88..464e7c57 100644
  from sparse import zero_image
  from transport import ABL_CMDLINE, LocalFastboot, LocalSerial, cmdline_words, quote
  
-@@ -153,6 +153,7 @@ class TabletInstaller(main.Installer):
+@@ -154,6 +154,7 @@ class TabletInstaller(main.Installer):
                   assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
                   target_release=None, sizes=None):
          """SIZES: the GiB of Android and Linux an installation makes, where they are not the default."""
@@ -258,7 +264,7 @@ index 13ce1a88..464e7c57 100644
          need(mode in MODES, f'Unknown mode {mode}')
          shell = shell or LocalSerial()
          fastboot = fastboot or LocalFastboot(shell, CFG['disk'])
-@@ -255,6 +256,10 @@ class TabletInstaller(main.Installer):
+@@ -293,6 +294,10 @@ class TabletInstaller(main.Installer):
                              found[key] = json.loads((root / rel).read_text())
                          except json.JSONDecodeError:
                              found[key] = None
@@ -267,9 +273,9 @@ index 13ce1a88..464e7c57 100644
 +                if found.get('state') and found['state'].get('table') != asdict(self.table):
 +                    del found['state']
                  found['identity'] = (root / main.identity.FILE).is_file()
+                 found['environment'] = all((root / self.own_env()[1] / name).is_file() for name in ENV)
                  try:
-                     menu = (root / main.MENU).read_text()
-@@ -511,11 +516,7 @@ class TabletInstaller(main.Installer):
+@@ -585,11 +590,7 @@ class TabletInstaller(main.Installer):
          if not state or state.get('mode') != self.mode or state.get('serial') != self.args.serial or \
                  self.args.layout not in (None, state['layout']):
              return None

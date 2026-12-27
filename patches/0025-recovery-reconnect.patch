@@ -1,4 +1,4 @@
-From 1525b85246b6e9f8d4ecf770108d41da570c33e1 Mon Sep 17 00:00:00 2001
+From 4dea6e628413de22cb8be7e491c31dc264eb68ba Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 14:53:55 +0800
 Subject: [PATCH] installer: retain the planned GPT across host recovery
@@ -15,10 +15,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  1 file changed, 5 insertions(+), 2 deletions(-)
 
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index 5e946774..badfbb09 100644
+index 8c9ae5aa..58fb9a48 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -618,6 +618,7 @@ class Installer:
+@@ -620,6 +620,7 @@ class Installer:
  
      def write_table(self, original, new, cmd):
          """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
@@ -26,7 +26,7 @@ index 5e946774..badfbb09 100644
          need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
          if cmd:
              self.channel.run('blockdev --setrw ' + CFG['disk'])
-@@ -1400,7 +1401,9 @@ class Installer:
+@@ -1414,7 +1415,9 @@ class Installer:
      def restore_android(self):
          backup = self.args.backup.resolve()
          original = self.original_table(backup, json.loads((backup / 'backup.json').read_text()))
@@ -37,7 +37,7 @@ index 5e946774..badfbb09 100644
          show(original)
          self.preview('sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
                       'sha256sum /dev/disk/by-partlabel/boot_a')
-@@ -1415,7 +1418,7 @@ class Installer:
+@@ -1429,7 +1432,7 @@ class Installer:
          self.channel.reboot_bootloader()
          need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
          self.park_boot()

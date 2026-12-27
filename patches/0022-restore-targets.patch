@@ -1,4 +1,4 @@
-From fdb88f1ccfda88a4ebf906275f5d200d49e39953 Mon Sep 17 00:00:00 2001
+From aac78505f87d417eaa142fa5da3b3db63b1f83e1 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 12:18:26 +0800
 Subject: [PATCH] installer: bind Android restore discards to the verified
@@ -17,22 +17,22 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  3 files changed, 18 insertions(+), 4 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index d8f4b1e5..399ee5ff 100644
+index 57635b4d..2cfcb25a 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -129,6 +129,7 @@ class Tablet:
+@@ -133,6 +133,7 @@ class Tablet:
              node.mkdir(parents=True)
              (node / 'uevent').write_text(f'MAJOR=8\nMINOR={p.number}\nDEVNAME=sda{p.number}\nDEVTYPE=partition\n'
                                           f'PARTN={p.number}\nPARTNAME={p.name}\n')
 +            (node / 'start').write_text(f'{p.first * CFG["sector_bytes"] // 512}\n')
              (node / 'size').write_text(f'{p.size // 512}\n')
              device = self.root / f'dev/sda{p.number}'
-             if p.name in ('macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index cc94352f..0f30d5fe 100644
+index 2d59bb35..45db780f 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -929,8 +929,21 @@ class TabletInstaller(main.Installer):
+@@ -979,8 +979,21 @@ class TabletInstaller(main.Installer):
              self.fb.flash(name, backup / 'android' / (name + '.img'))
          self.events.step('partition')
          self.write_table(self.table, original, commands(self.table, original))

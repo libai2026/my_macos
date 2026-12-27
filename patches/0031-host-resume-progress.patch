@@ -1,4 +1,4 @@
-From 92e36966d30a1871a5fba6ae46312437d840ee09 Mon Sep 17 00:00:00 2001
+From a2982b9fedcff2d79e61a38c14cf3d7c2f74f8ee Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 19:02:57 +0800
 Subject: [PATCH] installer: validate host resume progress against the disk and
@@ -18,10 +18,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 132 insertions(+), 16 deletions(-)
 
 diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
-index 296d1451..8eff807a 100644
+index 9b1cd170..99202091 100644
 --- a/tests/installer/test_install.py
 +++ b/tests/installer/test_install.py
-@@ -1270,6 +1270,13 @@ class Acceptance(unittest.TestCase):
+@@ -1275,6 +1275,13 @@ class Acceptance(unittest.TestCase):
              return run(*args)
  
          app.fb.run = abl
@@ -35,7 +35,7 @@ index 296d1451..8eff807a 100644
          self.run_app(app)
          self.assertEqual(parked, [version])
          self.assertEqual(sha(app.channel.live['boot_a']), main.digest(app.work / 'boot-target.img'))
-@@ -1543,6 +1550,88 @@ class Acceptance(unittest.TestCase):
+@@ -1548,6 +1555,88 @@ class Acceptance(unittest.TestCase):
          self.run_app(resumed)
          self.assertEqual(resumed.fb.trial_boots, 1)
  
@@ -125,10 +125,10 @@ index 296d1451..8eff807a 100644
          app = self.app(apply=True, layout='linux-macos')
          self.run_app(app)
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index 50a0b755..a1ad64a5 100644
+index 34c0102a..5aa669cc 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -674,6 +674,12 @@ class Installer:
+@@ -676,6 +676,12 @@ class Installer:
          finally:
              os.close(fd)
  
@@ -141,7 +141,7 @@ index 50a0b755..a1ad64a5 100644
      def resume(self):
          self.validate_bundle()
          self.state = json.loads((self.work / 'install-state.json').read_text())
-@@ -702,6 +708,24 @@ class Installer:
+@@ -704,6 +710,24 @@ class Installer:
               'Resume boot_a size differs from saved plan')
          if 'android' in systems:
              self.check_aux_boot(info, record)
@@ -166,7 +166,7 @@ index 50a0b755..a1ad64a5 100644
          show(new)
          if self.args.next_boot:
              self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-@@ -712,8 +736,13 @@ class Installer:
+@@ -714,8 +738,13 @@ class Installer:
                            (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
          encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
          zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
@@ -182,7 +182,7 @@ index 50a0b755..a1ad64a5 100644
          if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
              self.sensor_pack()
          self.finish_install(new)
-@@ -1020,20 +1049,9 @@ class Installer:
+@@ -1023,20 +1052,9 @@ class Installer:
          self.channel.reboot_bootloader()
          need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
  
@@ -205,7 +205,7 @@ index 50a0b755..a1ad64a5 100644
          actions = [] if keep else [('erase', name, None) for name in ('userdata', 'metadata')]
          actions += [('flash', name, file) for name, file in [
              ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
-@@ -1045,7 +1063,16 @@ class Installer:
+@@ -1048,7 +1066,16 @@ class Installer:
          if rehook:
              actions.append(('verify-boot', 'boot_a', boot_target))
              actions.append(('flash-boot', 'boot_a', boot_target))

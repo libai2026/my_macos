@@ -1,4 +1,4 @@
-From c2fcf2f4ab25598ced189c24cd2f6ee560e64130 Mon Sep 17 00:00:00 2001
+From 57eba3cee94281f5850120334549bb538c3ed658 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 11:04:22 +0800
 Subject: [PATCH] installer: close the tablet update source after deferred page
@@ -8,15 +8,15 @@ Opening a new PlainDisk at each inspection leaves file descriptors to garbage co
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_tablet.py | 42 ++++++++++++++++++++++++++++++
- tools/installer/tablet.py      | 47 ++++++++++++++++++----------------
- 2 files changed, 67 insertions(+), 22 deletions(-)
+ tests/installer/test_tablet.py | 42 ++++++++++++++++++++++++++++++++++
+ tools/installer/tablet.py      | 39 ++++++++++++++++---------------
+ 2 files changed, 63 insertions(+), 18 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index 0d29d317..d8f4b1e5 100644
+index 70fd61cb..57635b4d 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -1253,6 +1253,48 @@ class TabletFlows(unittest.TestCase):
+@@ -1284,6 +1284,48 @@ class TabletFlows(unittest.TestCase):
          t.cut = None
          return t
  
@@ -66,19 +66,19 @@ index 0d29d317..d8f4b1e5 100644
          t = self.change_macos('changed')
          files = self.esp_files(t)
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 23a8e074..4d6bea5a 100644
+index 58b07818..fac4c35b 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -166,7 +166,7 @@ class TabletInstaller(main.Installer):
-         self.outputs = {}
+@@ -168,7 +168,7 @@ class TabletInstaller(main.Installer):
          self.env_bytes = 0
          self.resumed = False
+         self.esp_checked = False
 -        self.beside = None   # the system disk assembled beside the installed one: its layout and its place on the partition
 +        self.beside = None   # the layout, open source disk and reserved runs of a cross-version update
          work = Path(work or tempfile.mkdtemp(prefix='erhai-installer-', dir='/run'))
          args = argparse.Namespace(
              serial=fastboot.variable('serialno'), fastboot='local', bundle=None, installer_image=None, port=None,
-@@ -806,20 +806,26 @@ class TabletInstaller(main.Installer):
+@@ -874,16 +874,22 @@ class TabletInstaller(main.Installer):
          self.name_staged(self.installed_system(), self.esp_device())
          self.events.step('download')
          self.fetch_env(self.table)
@@ -91,10 +91,6 @@ index 23a8e074..4d6bea5a 100644
 -            self.events.step('boot')
 -        if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
 -            self.write_boot(False)
--        assembly = self.assembly()
--        volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
--        if volumes:
--            self.write_store(volumes, volumes.STEPS)
 -        super().update()
 +        try:
 +            self.outputs.update(self.assemble_beside(change['place']) if change else self.boot_components())
@@ -106,10 +102,6 @@ index 23a8e074..4d6bea5a 100644
 +                self.events.step('boot')
 +            if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
 +                self.write_boot(False)
-+            assembly = self.assembly()
-+            volumes = self.installed_system().complete_isc(assembly['PROGRAMS'] / 'mkapfs', assembly['build_volumes'].UUID)
-+            if volumes:
-+                self.write_store(volumes, volumes.STEPS)
 +            super().update()
 +        finally:
 +            if self.beside:
@@ -119,7 +111,7 @@ index 23a8e074..4d6bea5a 100644
  
      def downloads(self):
          path = self.work / 'downloads'
-@@ -845,7 +851,9 @@ class TabletInstaller(main.Installer):
+@@ -909,7 +915,9 @@ class TabletInstaller(main.Installer):
              device=self.macos_device(), place=place, layout=self.args.layout, recipe=region if region.is_file() else None,
              downloads=self.downloads(), progress=self.transferred, model=self.model['name'], prebuilt_source=assets())
          print('Assembly: ' + json.dumps(result['stats']), flush=True)
@@ -130,7 +122,7 @@ index 23a8e074..4d6bea5a 100644
          return dict(result['files'], **{role: result['esp'] / rel for role, rel, _ in main.ESP_FILES
                                          if (result['esp'] / rel).is_file()})
  
-@@ -863,12 +871,7 @@ class TabletInstaller(main.Installer):
+@@ -926,12 +934,7 @@ class TabletInstaller(main.Installer):
  
      def installed_system(self):
          """The installed system disk, against the one assembled beside it if any."""

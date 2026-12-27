@@ -1,4 +1,4 @@
-From b89288a283dcff153062a8c455c30f135001ed8e Mon Sep 17 00:00:00 2001
+From e570795e84b2d817ad6ed7fe17b0cd297ed9c27c Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 10:12:18 +0800
 Subject: [PATCH] installer: check release ranges and preserve resumable
@@ -8,12 +8,12 @@ Check each response before committing its bytes. Pass bad metadata and early ref
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- tests/installer/test_network.py | 129 +++++++++++++++++++++++++++++++-
- tools/build-support/tablet.py   |  69 +++++++++++++----
- 2 files changed, 180 insertions(+), 18 deletions(-)
+ tests/installer/test_network.py | 144 +++++++++++++++++++++++++++++++-
+ tools/build-support/tablet.py   |  71 ++++++++++++----
+ 2 files changed, 196 insertions(+), 19 deletions(-)
 
 diff --git a/tests/installer/test_network.py b/tests/installer/test_network.py
-index 6eddb1a5..3d48ab87 100755
+index fc0d1234..d76c6989 100755
 --- a/tests/installer/test_network.py
 +++ b/tests/installer/test_network.py
 @@ -152,16 +152,33 @@ class Asset(http.server.BaseHTTPRequestHandler):
@@ -53,9 +53,9 @@ index 6eddb1a5..3d48ab87 100755
          self.end_headers()
          self.wfile.write(server.content[at:min(end, at + server.each)])
  
-@@ -198,6 +215,112 @@ class ReleaseAssets(unittest.TestCase):
-         self.assertEqual(self.progress.done, len(self.server.content))
-         self.assertEqual([p.name for p in self.dir.iterdir()], ['asset'])
+@@ -206,6 +223,127 @@ class ReleaseAssets(unittest.TestCase):
+         self.assertTrue((self.dir / 'asset.part').exists())
+         self.assertEqual(self.get().read_bytes(), self.server.content)
  
 +    def test_bad_ranges_stop_before_check_and_keep_the_prefix(self):
 +        self.server.content = b'abcdefgh'
@@ -106,6 +106,21 @@ index 6eddb1a5..3d48ab87 100755
 +        self.assertEqual(part.read_bytes(), b'abc')
 +        self.server.refuse = None
 +        self.fetched([3, 3])
++
++    def test_stop_between_short_ranges_ends_the_worker(self):
++        self.server.content, self.server.cap = b'abcdefgh', 3
++
++        def stop_after_first(take):
++            if threading.current_thread().stopped:
++                raise ValueError('retried after cancellation')
++            take()
++            threading.current_thread().stopped = True
++
++        piece = ASSEMBLY['Piece'](self.url, 0, stop_after_first)
++        piece.join(10)
++        self.assertFalse(piece.is_alive())
++        self.assertIsNone(piece.error)
++        self.assertEqual((piece.data, self.server.asked), (b'abc', [0]))
 +
 +    def test_shorter_valid_ranges_need_no_backoff(self):
 +        self.server.content = b'abcdefgh'
@@ -167,10 +182,10 @@ index 6eddb1a5..3d48ab87 100755
          self.server.each = 300 << 10
          self.fetched([0, 300 << 10, 600 << 10, 900 << 10])
 diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
-index 72f7d27d..c7ad7dad 100644
+index a012e596..7cd845c6 100644
 --- a/tools/build-support/tablet.py
 +++ b/tools/build-support/tablet.py
-@@ -186,44 +186,83 @@ def _check(url, path, sha256):
+@@ -186,49 +186,88 @@ def _check(url, path, sha256):
  class Piece(threading.Thread):
      """URL's bytes from START, over a connection of its own. What a lost connection brought is kept."""
  
@@ -178,12 +193,15 @@ index 72f7d27d..c7ad7dad 100644
 +    def __init__(self, url, start, persistent, size=None):
          super().__init__(daemon=True)
          self.url, self.first, self.persistent = str(url), start, persistent
+         self.stopped = False
          self.data, self.error = bytearray(), None
 -        self.end = self.size = None   # of this piece and of the file, once the server has answered
 +        self.end, self.size = None, size   # the boundary published to download(), and the file's size
          self.start()
  
      def take(self):
+         if self.stopped:
+             return
          at = self.first + len(self.data)
 -        request = urllib.request.Request(self.url, headers={'Range': f'bytes={at}-{self.first + PIECE - 1}'})
 +        if at == self.end:
@@ -237,6 +255,8 @@ index 72f7d27d..c7ad7dad 100644
 +            else:
 +                raise ValueError(f'Unexpected download response: HTTP {stream.status}')
              while block := stream.read1(min(skip, READ) or READ):
+                 if self.stopped:
+                     return
                  if skip:
                      skip -= len(block)
 -                else:
@@ -254,7 +274,8 @@ index 72f7d27d..c7ad7dad 100644
              raise ConnectionError(f'the connection closed after {self.first + len(self.data)} of {self.size} bytes')
  
      def run(self):
-         while True:
+-        while True:
++        while not self.stopped:
              before = len(self.data)
              try:
 -                return self.persistent(self.take)
@@ -268,8 +289,8 @@ index 72f7d27d..c7ad7dad 100644
              except OSError as error:
                  if isinstance(error, urllib.error.HTTPError) or len(self.data) <= before:
                      self.error = error
-@@ -255,7 +294,7 @@ def download(url, destination, progress, check):
-             progress.add(arrived - told)   # also without news: the session ends after a while without a sign
+@@ -266,7 +305,7 @@ def download(url, destination, progress, check):
+                 raise
              told = arrived
              while (last := pieces[-1]).end is not None and last.end < last.size and len(pieces) < CONNECTIONS:
 -                pieces.append(Piece(url, last.end, persistent))

@@ -1,4 +1,4 @@
-From 17cdec5b4c835a522b1d2174c93e69f365b34d97 Mon Sep 17 00:00:00 2001
+From a91eb573f0d4b359d1a1394f04ac2c944d64270a Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 17:21:42 +0800
 Subject: [PATCH] installer: check boot inputs before tablet installation and
@@ -48,10 +48,10 @@ index 9f7749a4..75fb7fcf 100755
      total_img_size = align(end, PAGE)
      window_limit = board['initrd_top'] - board['dtb_window'] - align(ramdisk_len, PAGE)
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index eeabf33c..0cff4df2 100644
+index 52a87cd4..5fde8d21 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -524,37 +524,40 @@ class TabletInstaller(main.Installer):
+@@ -595,37 +595,40 @@ class TabletInstaller(main.Installer):
  
      def check_boot_source(self, esp):
          """Check the first backup before reusing it or changing the ESP. A resume needs the record saved with its state."""

@@ -1,4 +1,4 @@
-From abd92ba2f4990fe01df85852420639528073add0 Mon Sep 17 00:00:00 2001
+From de70a92241c1475c3183ed9078ab7ee213ae167c Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:12:28 +0800
 Subject: [PATCH] build: keep the namespace diagnostic read-only
@@ -46,10 +46,10 @@ index 4266c1ff..4c2b151b 100644
  
      def test_check_reports_unshare_probe_failure_on_linux(self):
 diff --git a/tools/build-support/preflight.py b/tools/build-support/preflight.py
-index dd8bce01..c23562a1 100644
+index 44e7507d..f8b70c43 100644
 --- a/tools/build-support/preflight.py
 +++ b/tools/build-support/preflight.py
-@@ -96,7 +96,7 @@ def unshare_problems(userns_sysctl=Path('/proc/sys/kernel/apparmor_restrict_unpr
+@@ -92,7 +92,7 @@ def unshare_problems(userns_sysctl=Path('/proc/sys/kernel/apparmor_restrict_unpr
      hint = ''
      try:
          if userns_sysctl.read_text().strip() == '1':

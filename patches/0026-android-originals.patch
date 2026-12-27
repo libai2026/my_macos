@@ -1,4 +1,4 @@
-From 26f114e4751ecd50c880000f981299ddc132110b Mon Sep 17 00:00:00 2001
+From 159b1cfe0cb178c1b9aa4af9ccb76bdf5f5ceb4d Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 16:19:25 +0800
 Subject: [PATCH] installer: check Android originals against live partition
@@ -18,10 +18,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 20 insertions(+), 12 deletions(-)
 
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index badfbb09..f052d884 100644
+index 58fb9a48..956988bf 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -305,6 +305,8 @@ class Installer:
+@@ -307,6 +307,8 @@ class Installer:
              source = 'erhai-switch-android-archive'
          else:
              source = self.no_android_backup(current, android)
@@ -30,7 +30,7 @@ index badfbb09..f052d884 100644
          for name in TRIPLET if source else ():
              path = android / (name + '.img')
              android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
-@@ -323,12 +325,10 @@ class Installer:
+@@ -325,12 +327,10 @@ class Installer:
          """A stock GPT alone does not prove a stock boot. Refuse installer, Linux and Stage 0 markers."""
          head = raw_boot[:4096]
          need(INSTALLER_MARK not in head,
@@ -47,7 +47,7 @@ index badfbb09..f052d884 100644
  
      @staticmethod
      def copy_current(current, android):
-@@ -1380,7 +1380,7 @@ class Installer:
+@@ -1394,7 +1394,7 @@ class Installer:
      def owns_backup(self, record):
          return record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid
  
@@ -56,7 +56,7 @@ index badfbb09..f052d884 100644
          """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
          already on the disk as it was saved, the stock one."""
          need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
-@@ -1390,17 +1390,25 @@ class Installer:
+@@ -1404,17 +1404,25 @@ class Installer:
          need((saved.guid, saved.sectors, saved.last) == (self.table.guid, self.table.sectors, self.table.last),
               'Backup disk identity or geometry differs')
          need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
@@ -87,10 +87,10 @@ index badfbb09..f052d884 100644
          planned_from = self.table
          cmd = commands(planned_from, original)
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 755c9aa7..44b6018d 100644
+index 1fb14855..5cfca9ff 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -924,7 +924,7 @@ class TabletInstaller(main.Installer):
+@@ -974,7 +974,7 @@ class TabletInstaller(main.Installer):
          self.check_power()
          need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
          backup, record = self.load_backup()

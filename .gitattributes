@@ -1,3 +1,1 @@
 patches/*.patch whitespace=-blank-at-eol
-# Diff context prefixes precede the tabs of the original XNU and C source.
-patches/0033-usb-sleep.patch whitespace=-blank-at-eol,-space-before-tab

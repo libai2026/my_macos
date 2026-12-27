@@ -1,4 +1,4 @@
-From a2e7f8b76cd0456face967523e620cbb8c12e3bb Mon Sep 17 00:00:00 2001
+From 3e25d4b18414cfef28efa7a684fc6b951ac2beae Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 18:59:57 +0800
 Subject: [PATCH] installer: recheck Android recovery files and live inputs on
@@ -18,10 +18,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 93 insertions(+), 3 deletions(-)
 
 diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
-index e72c3f00..296d1451 100644
+index aa36902f..9b1cd170 100644
 --- a/tests/installer/test_install.py
 +++ b/tests/installer/test_install.py
-@@ -1470,6 +1470,79 @@ class Acceptance(unittest.TestCase):
+@@ -1475,6 +1475,79 @@ class Acceptance(unittest.TestCase):
                                       (app.work / 'identity/IDENTITY.BIN').read_bytes())
                      shutil.rmtree(app.work, ignore_errors=True)
  
@@ -102,10 +102,10 @@ index e72c3f00..296d1451 100644
          app = self.app(apply=True, layout='linux-macos')
          self.run_app(app)
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index f052d884..50a0b755 100644
+index 956988bf..34c0102a 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -680,15 +680,28 @@ class Installer:
+@@ -682,15 +682,28 @@ class Installer:
          need(self.state['serial'] == self.args.serial and
               self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
               'Resume requires the original tablet and bundle')
@@ -136,7 +136,7 @@ index f052d884..50a0b755 100644
          show(new)
          if self.args.next_boot:
              self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-@@ -1383,6 +1396,10 @@ class Installer:
+@@ -1397,6 +1410,10 @@ class Installer:
      def original_table(self, backup, record, info):
          """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
          already on the disk as it was saved, the stock one."""
@@ -147,7 +147,7 @@ index f052d884..50a0b755 100644
          need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
          need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
          saved = parse((backup / 'table.txt').read_text())
-@@ -1403,7 +1420,7 @@ class Installer:
+@@ -1417,7 +1434,7 @@ class Installer:
                   'Original Android triplet backup differs')
          self.check_original_boot((backup / 'android/boot_a.img').read_bytes())
          self.verify_gpt()

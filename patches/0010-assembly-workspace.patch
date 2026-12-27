@@ -1,4 +1,4 @@
-From ac612668133eb1f9b7e3ddf6e8b70a1e50f9a2a7 Mon Sep 17 00:00:00 2001
+From 9ea648384ccfed22ba6743b5dddefee92c3c9592 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:12:28 +0800
 Subject: [PATCH] assembly: reject undersized partitions before opening for
@@ -13,10 +13,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 20 insertions(+), 2 deletions(-)
 
 diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
-index b10b6dea..999c5617 100644
+index 5023ec1f..ae026e00 100644
 --- a/tests/image/test_tablet_assembly.py
 +++ b/tests/image/test_tablet_assembly.py
-@@ -51,13 +51,28 @@ class Workspace(unittest.TestCase):
+@@ -53,13 +53,28 @@ class Workspace(unittest.TestCase):
      def test_the_least_partition_holds_the_disk_and_the_downloads(self):
          least = runpy.run_path(str(REPO / 'tools/installer/layout.py'))['LEAST_GIB']['macos']
          for gib in (least, 221):
@@ -44,14 +44,14 @@ index b10b6dea..999c5617 100644
 +            opened.assert_not_called()
  
  
- class PartitionTableEnd(unittest.TestCase):
-     def test_whole_pages_of_the_backup(self):
-         logical = 64 << 30
+ class DiskCopy(unittest.TestCase):
+     def test_sparse_copy_without_copy_file_range(self):
+         with tempfile.TemporaryDirectory() as folder:
 diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
-index f8822519..82ad6841 100644
+index 7e08b087..43423721 100644
 --- a/tools/build-support/tablet.py
 +++ b/tools/build-support/tablet.py
-@@ -617,10 +617,13 @@ def macos_build():
+@@ -637,10 +637,13 @@ def macos_build():
      return _build()['PIN']['desktop_collection']['build']
  
  

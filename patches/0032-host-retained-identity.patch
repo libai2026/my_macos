@@ -1,4 +1,4 @@
-From 5cc25d0c78798ef273d8f93bc67dbc45473ed744 Mon Sep 17 00:00:00 2001
+From d76e18ec7bba864a5450be648651bd6ac5f638da Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 19:03:45 +0800
 Subject: [PATCH] installer: retain the original identity across a host
@@ -18,10 +18,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 55 insertions(+), 1 deletion(-)
 
 diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
-index 8eff807a..18451d0e 100644
+index 99202091..f63bfc24 100644
 --- a/tests/installer/test_install.py
 +++ b/tests/installer/test_install.py
-@@ -1632,6 +1632,51 @@ class Acceptance(unittest.TestCase):
+@@ -1637,6 +1637,51 @@ class Acceptance(unittest.TestCase):
          self.assertEqual(same.fb.trial_boots, 0)
          self.assertEqual(same.state['completed'][-1], 'flash-boot:boot_a')
  
@@ -74,10 +74,10 @@ index 8eff807a..18451d0e 100644
          app = self.app(apply=True, layout='linux-macos')
          self.run_app(app)
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index a1ad64a5..d3b1f95b 100644
+index 5aa669cc..a43ecdbc 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
-@@ -726,6 +726,8 @@ class Installer:
+@@ -728,6 +728,8 @@ class Installer:
              need(live == verified, 'Completed boot_a write differs from the verified image')
          elif verified is None:
              self.check_parked_boot(live)
@@ -86,7 +86,7 @@ index a1ad64a5..d3b1f95b 100644
          show(new)
          if self.args.next_boot:
              self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-@@ -782,7 +784,14 @@ class Installer:
+@@ -784,7 +786,14 @@ class Installer:
      def identity_file(self):
          """The identity this installation writes to the ESP (tools/installer/identity.py), kept in --work/identity."""
          path = self.work / 'identity/IDENTITY.BIN'
