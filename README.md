@@ -8,9 +8,9 @@
 
 **解锁前先确认恢复条件。** 解锁 Bootloader 本身会清空用户数据。若系统更新正在等待重启，先弄清更新状态和目标版本。安装与恢复都需要引导程序的 fastboot。若只能进入 fastbootd，或 fastboot 界面一闪就退回 Android，请停止安装。电脑返回 `OKAY` 也不能证明已进入正确模式。不要在 fastbootd 里把安装镜像写入任何分区。参见[上游安装指南](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/21ef51662b8a49d90c0c0b8176a08e3457e8d02b/docs/INSTALL.md#进入-fastboot)。
 
-**启动与唤醒仍需实测。** v0.17.0 推迟了开机早期的 CPU 休眠，并改进蓝牙唤醒后的恢复。内存解压失败的根因仍未查明，电池供电时息屏掉电也没有排除。详见[逐项审查记录](docs/upstream-0.17.0.md)。
+**启动与唤醒仍需实测。** 上游 v1.0.0 已列出 OPD2409，包含 USB 空口唤醒、静止降刷、GPU 等待和手写笔供电修复。上游公布的待机和亮屏功耗数据来自一加平板 2 Pro 16 GB 版。详见[迁移和回归记录](docs/upstream-1.0.0.md)。
 
-本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v0.17.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4)，保留完整来源和许可。
+本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/4c19514fc7847b5dd0d81e6828c0347e28923fb3)，保留完整来源和许可。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
@@ -28,7 +28,7 @@ This independent community project has no affiliation with or endorsement from A
 
 ## 不刷机时怎么验证
 
-在 [Actions → OPD2409](https://github.com/libai2026/my_macos/actions/workflows/opd2409.yml) 选择 **Run workflow** 和 `main`，再按需要选模式。所有模式都在 GitHub 上运行，无需连接平板。
+在 [Actions → OPD2409](https://github.com/libai2026/my_macos/actions/workflows/opd2409.yml) 选择 **Run workflow** 和要验证的分支（本轮为 `dev/opd2409-asset-check`），再按需要选模式。所有模式都在 GitHub 上运行，无需连接平板。
 
 | 模式 | 验证内容 | 结果 |
 | --- | --- | --- |
@@ -36,11 +36,11 @@ This independent community project has no affiliation with or endorsement from A
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、调整大小页和 USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，8 张模拟截图保留 7 天 |
 | `installer` | 在主分支或手动选择的 `dev/` 分支同时执行预览和 ARM64 编译，回读同次构建的镜像及四个配套归档 | 摘要记录大小和 SHA-256，不上传镜像 |
 
-开发分支在 **Run workflow** 里选择 `dev/` 开头的分支和 `installer` 模式才会编译。主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
+开发分支在 **Run workflow** 里选择 `dev/` 开头的分支和 `installer` 模式才会编译。主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 
 跨版本更新测试使用上游的 OPD2413 模拟分区。OPD2409 12 GB + 256 GB 的模拟覆盖全新安装、重装、续装、同版本更新和[原厂启动备份与恢复](tests/installer/test_opd2409_restore.py)。[启动备份预检](docs/installer-comparison.md#启动备份预检)会拒绝长度不符的原件。触屏端还会检查启动分区容量和 Android 内核。
 
-**中断后不要直接重装。** 如果引导分区（ESP）无法挂载，或续装记录与现场不符，请保留现有备份和错误信息。安装器会[检查 ESP 和续装记录](docs/installer-comparison.md#esp-与续装检查)，不会自动修复文件系统。这些检查无法确认某个 ColorOS 版本能否启动。
+**中断后不要直接重装。** 如果引导分区（ESP）无法挂载，或续装记录与现场不符，请保留现有备份和错误信息。安装器会[检查 ESP 和续装记录](docs/installer-comparison.md#esp-与续装检查)。触屏端首次可写挂载前会尝试修复 FAT，可能修改磁盘。更新或保留布局重装时会保留根目录的找回文件。这些检查无法确认某个 ColorOS 版本能否启动。
 
 电脑端安装中断后，请先完整保留原工作目录和安装包。[电脑端续装检查](docs/installer-comparison.md#电脑端续装检查)会核对备份、安装模式、步骤顺序、引导状态和需要写回的设备身份。
 
@@ -68,11 +68,11 @@ This independent community project has no affiliation with or endorsement from A
 
 ## 已安装 macOS 后核对版本
 
-把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v0.17.0。
+把 [pad-status](scripts/pad-status) 复制到平板。在平板的 macOS 终端中进入脚本所在目录，执行以下命令。示例提交号对应上游 v1.0.0。
 
 ```sh
 sh pad-status
-sh pad-status --expect 8ba1bacd308c
+sh pad-status --expect 4c19514fc784
 ```
 
 脚本不需要管理员权限，不联网，不写分区。它只输出系统与固件版本、上游提交号、CPU 核数、系统报告的内存字节数和电量。可在更新前后分别保存输出，用 `diff -u before.txt after.txt` 对比。不要公开未经检查的设备报告。
@@ -92,4 +92,4 @@ python3.12 tests/test_opd2409.py -v
 
 仅在需要本地复查分区计算时运行最后一行。上游的 256 GB 预设使用 60,817,408 个 4096 字节扇区，实际设备可能不同。首次安装需要解锁引导程序并清空数据，先核对型号、ColorOS 完整版本、启动条件与备份恢复方案。请勿上传设备序列号、账户、分区转储或完整日志。
 
-本仓库自行编写的文件按 [GPL-2.0-only](LICENSE) 发布。子模块保留上游各文件的许可证，详见 [NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/NOTICE)。
+本仓库自行编写的文件按 [GPL-2.0-only](LICENSE) 发布。子模块保留上游各文件的许可证，详见 [NOTICE](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/NOTICE)。

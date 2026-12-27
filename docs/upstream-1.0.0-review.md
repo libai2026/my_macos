@@ -2,7 +2,9 @@
 
 2026-12-28。[上游正式版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v1.0.0)列出 OPD2409。其[测试机与功耗数据](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/docs/CAPABILITIES.md#L6-L44)来自一加平板 2 Pro 16 GB 版。上游报告睡眠一晚约消耗 2% 电量、亮屏空闲约 2 W，未据此给 OPD2409 12+256 设定验收值。
 
-## 本轮决定
+## 迁移前的阶段性决定
+
+后续已经[完成源码迁移](upstream-1.0.0.md)。以下为迁移前保留的审查记录。
 
 保留 v0.17.0 的源码和预构建输入。仅回移下面两项能在原有基线上独立复现的修复。当前安装环境构建不会重编这两个 macOS 驱动。验证方法与数据限制见[待机排查](thermal.md)。
 
