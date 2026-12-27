@@ -4,7 +4,9 @@ import contextlib
 from dataclasses import asdict, replace
 import hashlib
 import json
+import runpy
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -184,13 +186,240 @@ class StockRecovery(unittest.TestCase):
                 self.pad.events.clear()
         self.check_restored()
 
+    def backup_cli(self, folder, *options, success=True):
+        result = subprocess.run([sys.executable, ROOT / 'scripts/save-android-backup.py', folder, *options],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+        for private in ('FIXTURE', self.stock.guid, str(self.backup)):
+            self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_offline_copy_is_independent_and_usable_by_host_preview(self):
+        dest = self.flow.dir / 'private-copy'
+        (self.backup / 'unrelated.txt').write_text('excluded')
+        self.backup_cli(self.backup, '--save-to', dest)
+        expected = {'backup.json', 'table.txt', 'gpt.bin'} | {f'android/{n}.img' for n in ORDER}
+        self.assertEqual({str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file()}, expected)
+        for path in [dest, *dest.rglob('*')]:
+            self.assertFalse(path.stat().st_mode & 0o077)
+        self.backup_cli(self.backup, '--save-to', dest, success=False)
+        self.backup.rename(self.backup.with_name('removed'))
+        self.backup_cli(dest)
+        # A host can still preview the stock layout after the on-tablet ESP has disappeared.
+        args = self.restore().args
+        args.backup, args.erase_android, args.execute = dest, False, False
+        channel = sim.host.FakeSerial(self.stock, self.original['boot_a'])
+        channel.project_id = '24924'
+        host = sim.main.Installer(args, sim.host.FakeFastboot(channel), channel)
+        with contextlib.redirect_stdout(self.flow.log):
+            host.read_tablet(channel.inspect())
+            host.restore_android()
+        self.assertIn('Read-only recovery plan', self.flow.log.getvalue())
+        self.assertFalse(host.fb.commands)
+        self.assertFalse(any('--setrw' in c for c in channel.commands))
+        self.assertEqual(self.pad.events, [])
+
+    def test_offline_copy_rejects_damage_and_links(self):
+        dest = self.flow.dir / 'failed-copy'
+
+        def refused():
+            self.backup_cli(self.backup, '--save-to', dest, success=False)
+            self.assertFalse(dest.exists())
+
+        for rel in ('gpt.bin', 'table.txt', 'android/boot_a.img', 'backup.json'):
+            path = self.backup / rel
+            data = path.read_bytes()
+            path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            refused()
+            path.write_bytes(data)
+            saved = path.rename(path.with_suffix('.saved'))
+            refused()
+            path.symlink_to(saved)
+            refused()
+            path.unlink()
+            saved.rename(path)
+        source = (self.backup / 'android').rename(self.backup / 'hidden')
+        (self.backup / 'android').symlink_to(source)
+        refused()
+
+    def test_offline_copy_stops_on_io_failure_or_other_model(self):
+        dest = self.flow.dir / 'incomplete'
+        tool = runpy.run_path(str(ROOT / 'scripts/save-android-backup.py'))
+        with patch.object(tool['shutil'], 'copyfileobj', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                tool['save'](self.backup, dest)
+        self.assertFalse(dest.exists())
+        self.backup_cli(self.backup)
+        other = sim.host.stock_table()
+        data = sim.host.captured(other).encode()
+        (self.backup / 'table.txt').write_bytes(data)
+        record = dict(json.loads(self.record.read_bytes()), disk_guid=other.guid, table_sha256=digest(data))
+        self.record.write_text(json.dumps(record))
+        self.backup_cli(self.backup, '--save-to', dest, success=False)
+        self.assertFalse(dest.exists())
+
+    def start_ui(self, fault=None):
+        self.sent, self.power = [], []
+
+        def make(mode, **kw):
+            self.attempt += 1
+            app = self.flow.installer(self.pad, mode, run=self.attempt, **kw)
+            if mode == 'restore-android' and fault:
+                fault(app)
+            return app
+
+        self.server = sim.setup.Server(lambda line: self.sent.append(json.loads(line)), installer=make,
+                                       mark=lambda: None, reboot=self.power.append, release=sim.MACOS)
+        self.server.start()
+        self.assertIn('restore-android', self.sent[-1]['modes'])
+        self.server.handle(dict(action='mode', value='restore-android'))
+        self.assertEqual(self.sent[-1]['erase'], ['all'])
+
+    def confirm_ui(self, screen):
+        self.server.handle(dict(action='confirm'))
+        self.server.worker.join(30)
+        self.assertFalse(self.server.worker.is_alive())
+        self.assertEqual(self.sent[-1]['screen'], screen, self.sent[-1])
+        if screen == 'error':
+            self.assertIsNone(self.sent[-1]['log'])
+            self.assertIn('ERROR ', self.server.log.text())
+        return self.server.installer.channel.commands
+
+    def check_mounts(self, commands):
+        mounts = [cmd for cmd in commands if 'mount ' in cmd and 'umount ' not in cmd]
+        self.assertTrue(all('-o ro ' in cmd and '-w ' not in cmd and '-o rw' not in cmd for cmd in mounts), mounts)
+
+    def test_ui_rejects_without_writing_logs_then_restores(self):
+        self.start_ui()
+        before = self.pad.esp(), self.triplet(), asdict(self.pad.table)
+        a, b = (sim.BOOT_PARTN[name] for name in ('boot_a', 'boot_b'))
+
+        def refused(reason):
+            commands = self.confirm_ui('error')
+            self.assertIn(reason, self.sent[-1]['detail'])
+            self.assertFalse(any('--setrw' in cmd for cmd in commands))
+            self.check_mounts(commands)
+            self.assertEqual(self.pad.events, [])
+            self.server.handle(dict(action='back'))
+            self.assertEqual(self.sent[-1]['screen'], 'confirm')
+
+        self.pad.power(1, False)
+        refused('Battery')
+        self.pad.power(80, False)
+        with patch.dict(sim.BOOT_FLAGS, {a: sim.BOOT_FLAGS[b], b: sim.BOOT_FLAGS[a]}):
+            refused('Only active slot A')
+        table = self.backup / 'table.txt'
+        saved = table.read_bytes()
+        table.write_bytes(saved + b' ')
+        refused('GPT backup differs')
+        table.write_bytes(saved)
+        self.assertEqual((self.pad.esp(), self.triplet(), asdict(self.pad.table)), before)
+        commands = self.confirm_ui('done')
+        self.server.handle(dict(action='reboot'))
+        self.assertEqual(self.power, ['reboot'])
+        self.check_mounts(commands)
+        self.assertEqual(commands[-1], 'blockdev --setro ' + sim.CFG['disk'])
+        self.assertEqual(self.triplet(), self.original)
+        self.assertEqual(self.pad.table, self.stock)
+
+    def test_ui_after_gpt_error_never_remounts_old_esp(self):
+        def fault(app):
+            run = app.channel.run
+
+            def reject(command, *args, **kw):
+                if command.startswith('sgdisk --verify ') and self.pad.table == self.stock:
+                    return 'GPT verification error'
+                return run(command, *args, **kw)
+
+            app.channel.run = reject
+
+        self.start_ui(fault)
+        commands = self.confirm_ui('error')
+        self.assertIn('GPT verification failed', self.sent[-1]['detail'])
+        self.assertEqual(self.pad.events, [('flash', name) for name in ORDER] + [('table', 'gpt')])
+        self.server.handle(dict(action='poweroff'))
+        self.assertEqual(self.power, ['poweroff'])
+        self.check_mounts(commands)
+        self.assertEqual(commands[-1], 'blockdev --setro ' + sim.CFG['disk'])
+        write = next(i for i, cmd in enumerate(commands) if cmd.startswith('sgdisk --set-alignment'))
+        self.assertFalse(any('mount ' in cmd for cmd in commands[write:]))
+
+    def test_stale_kernel_mapping_blocks_both_discards(self):
+        installed = self.pad.table
+        for name in ('userdata', 'metadata'):
+            part = self.stock.part(name)
+            node = self.pad.root / f'sys/class/block/sda{part.number}'
+            for field in ('start', 'size', 'PARTNAME', 'PARTN', 'DEVNAME'):
+                with self.subTest(target=name, field=field):
+                    self.pad.table = installed
+                    self.pad.sysfs()
+                    self.pad.events.clear()
+                    app = self.restore()
+                    write = app.write_table
+
+                    def stale(*args):
+                        write(*args)
+                        if field in ('start', 'size'):
+                            (node / field).write_text('1\n')
+                        else:
+                            uevent = node / 'uevent'
+                            uevent.write_text(uevent.read_text().replace(field + '=', field + '=other'))
+
+                    app.write_table = stale
+                    with self.assertRaisesRegex(ValueError, name), contextlib.redirect_stdout(self.flow.log):
+                        app.run()
+                    self.assertEqual(self.pad.events, [('flash', n) for n in ORDER] + [('table', 'gpt')])
+                    self.assertEqual(app.channel.commands[-1], 'blockdev --setro ' + sim.CFG['disk'])
+
+    def test_erase_uses_verified_internal_nodes_with_duplicate_labels(self):
+        app = self.restore()
+        write = app.write_table
+
+        def duplicate(*args):
+            write(*args)
+            for name in ('userdata', 'metadata'):
+                node = self.pad.root / 'sys/class/block' / ('external-' + name)
+                node.mkdir()
+                (node / 'uevent').write_text(f'DEVNAME=sdb1\nPARTNAME={name}\n')
+
+        app.write_table = duplicate
+        self.flow.run_installer(app)
+        self.assertEqual([c for c in app.channel.commands if c.startswith('blkdiscard ')],
+                         ['blkdiscard /dev/sda' + str(self.stock.part(n).number) for n in ('userdata', 'metadata')])
+        self.assertEqual(self.pad.events[-3:], [('erase', 'userdata'), ('erase', 'metadata'), ('reboot',)])
+
+    def test_rejects_inconsistent_saved_disk_before_boot(self):
+        record = json.loads(self.record.read_bytes())
+        for saved in (replace(self.stock, guid='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'),
+                      replace(self.stock, sectors=self.stock.sectors + 1, last=self.stock.last + 1)):
+            with self.subTest(guid=saved.guid, sectors=saved.sectors):
+                data = sim.host.captured(saved).encode()
+                (self.backup / 'table.txt').write_bytes(data)
+                self.record.write_text(json.dumps(dict(record, table_sha256=digest(data))))
+                self.assert_refused(ValueError, 'disk identity or geometry')
+
+    def test_mixed_gpt_diagnostics_before_boot(self):
+        run = sim.FakeShell.run
+
+        def verify(shell, command, *args, **kw):
+            if command.startswith('sgdisk --verify '):
+                return diagnostic + '\nNo problems found. 1230 free sectors available.'
+            return run(shell, command, *args, **kw)
+
+        with patch.object(sim.FakeShell, 'run', verify):
+            for diagnostic in ('Main header: ERROR', 'Warning! One or more CRCs do not match.',
+                               'Caution: Found protective or hybrid MBR and corrupt GPT.'):
+                with self.subTest(diagnostic=diagnostic):
+                    self.assert_refused(ValueError, 'GPT verification failed')
+            diagnostic = "Caution: Partition 1 doesn't begin on a 2048-sector boundary."
+            self.check_restored()
+
     def test_bad_gpt_verification_stops_before_erase(self):
         app = self.restore()
         run = app.channel.run
 
         def reject_verify(command, *args, **kwargs):
-            if command.startswith('sgdisk --verify '):
-                return 'GPT verification error'
+            if command.startswith('sgdisk --verify ') and self.pad.table == self.stock:
+                return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
             return run(command, *args, **kwargs)
 
         app.channel.run = reject_verify
@@ -202,6 +431,13 @@ class StockRecovery(unittest.TestCase):
         self.assertEqual(self.pad.table, self.stock)
         self.assertFalse(app.has_esp(self.pad.table))
         self.assertIn('blockdev --setro ' + sim.CFG['disk'], app.channel.commands)
+
+        self.pad.events.clear()
+        retry = self.restore()
+        with self.assertRaisesRegex(ValueError, 'no longer present'), contextlib.redirect_stdout(self.flow.log):
+            retry.run()
+        self.assertEqual(self.pad.events, [])
+        self.assertFalse(any('--setrw' in c or 'mount ' in c for c in retry.channel.commands))
 
 
 if __name__ == '__main__':

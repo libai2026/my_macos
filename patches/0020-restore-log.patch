@@ -1,0 +1,29 @@
+From 98d21b0afcd671f0cb3d72d8f9dc48935192ed82 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:07:12 +0800
+Subject: [PATCH] installer: keep Android restore logs off the ESP
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+恢复时仅保留内存日志，避免预检和切换分区表后写旧 ESP。 Keep the log in RAM through checks, GPT replacement and shutdown.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tools/installer/setup_server.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 4122c974..5434ed0f 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -458,7 +458,8 @@ class Server(tablet.Events):
+     def flush_log(self):
+         """Copy the log to the ESP once it holds the installer's directory."""
+         installer = getattr(self, 'installer', None)
+-        if installer is None or not installer.has_esp():
++        # Restore reads the backup before any writes and then removes the ESP. Keep its log in RAM.
++        if installer is None or installer.mode == 'restore-android' or not installer.has_esp():
+             return
+         state = getattr(installer, 'state', None) or {}
+         # The ESP of a previous installation must remain untouched during fresh-install checks.

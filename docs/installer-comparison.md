@@ -22,3 +22,30 @@
 - **两种分区表操作**　[启动标志测试](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/tests/installer/test_boot_slot.py#L205-L241)模拟更新启动成功标志时主、副表读回错误和断电。恢复 Android 还会重建数据盘分区表，使用不同的写入路径。模拟重建完成后令校验失败，后端会停止擦除和重启，此时新布局已没有 `macos_esp` 分区名。不能保证可以从平板上的备份再次恢复。
 
 **仍不建议据此解锁或安装。** 解锁、全新安装及恢复 Android 都会清空用户数据。上述模拟不涵盖实际 UFS 掉电、整盘 GPT 改写中途断电、真机重新进入引导程序或原厂系统启动。未部署平板可访问的定制镜像源。
+
+## 恢复中断与离线备份
+
+**恢复 Android 会清除用户数据。** 下列工具只适用于已经留存的安装器备份。没有备份时，不要为运行它去解锁、刷入或挂载平板。
+
+| 恢复阶段 | 本分支的处理 | 仍需注意 |
+| --- | --- | --- |
+| 触屏确认后 | 0020 只在内存里记录恢复日志。校验备份只读挂载 ESP，错误页不再显示 ESP 日志路径。 | 关机后内存日志会丢失。没有自动修复文件系统。 |
+| 写入前 | 0021 核对备份表和当前盘的标识、容量与末个可用扇区，并检查实际 GPT。 | 摘要只能核对保存的内容。无法认证备份来源或覆盖所有工具输出。 |
+| 改表后 | 再次验证 GPT。0022 在第一次擦除前核对内核中两个内置分区的设备名、分区号、标签、起始位置和长度。 | 任一检查失败都会停止。此时启动分区和 GPT 可能已经改变。不要自行反复重启、改表或擦除。 |
+| 原 ESP 已消失 | 再次请求平板恢复时明确停止。电脑端可以使用事先独立保存的备份进行恢复方案预览。 | 没有跨重启自动续跑。仍需能进入引导程序和安装环境，且 GPT 可读取并通过校验。 |
+
+在临时文件中创建两分区 GPT，仅损坏主表头签名。sgdisk 1.0.5 执行 `--verify` 时退出码为 0，输出中既有 `Main header: ERROR` 又有 `No problems found.`。它可以在内存中用另一份表重建，再对重建结果报告成功。0021 要求存在成功行，同时拒绝含 ERROR、CRC、CRCs 或 corrupt 的诊断。电脑端安装续跑复用此检查。正常对齐提示可以通过。
+
+### 离线另存
+
+适用于带 Python 3.11 或更新版本的 Linux 电脑，仓库已检出固定的 `upstream` 子模块。源目录是已经复制到本地的 `EFI/erhai-installer/backup` 或电脑安装器工作目录下的 `backup`。请用自己的私有路径替换示例。目标父目录须已存在，建议在另一块加密磁盘上。不要把备份放入公开仓库或上传到 GitHub Actions。
+
+```sh
+python3 scripts/save-android-backup.py /private/source/backup
+python3 scripts/save-android-backup.py /private/source/backup --save-to /private/second-disk/android-copy
+python3 scripts/save-android-backup.py /private/second-disk/android-copy
+```
+
+脚本不调用 ADB、fastboot、挂载或写盘工具。它只另存 `backup.json`、`table.txt`、`gpt.bin` 和 `android/` 下的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img`。只接受 OPD2409 布局，拒绝已有目标、链接形式的备份目录或文件。回读并核对副本后才将记录命名为 `backup.json`。脚本不打印序列号或磁盘标识，备份本身含有这些信息。
+
+恢复使用 `table.txt` 和三份启动镜像，`gpt.bin` 仅按记录校验摘要并归档。此副本不含用户文件、完整固件或安装续跑状态。模拟验证了原目录移走后，电脑端只读恢复流程仍能读取副本。未在真机验证写入、启动或救援。
