@@ -38,7 +38,7 @@ This independent community project has no affiliation with or endorsement from A
 
 开发分支在 **Run workflow** 里选择 `dev/` 开头的分支和 `installer` 模式才会编译。主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 
-更新事务测试使用上游的 OPD2413 模拟分区。新增 OPD2409 12 GB + 256 GB 模拟全新安装，保留独立的容量测试和界面预览。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
+更新事务测试使用上游的 OPD2413 模拟分区。OPD2409 12 GB + 256 GB 的模拟覆盖全新安装和[原厂启动备份与恢复](tests/installer/test_opd2409_restore.py)。恢复会擦除 Android 用户数据，启动分区备份无法找回个人文件。上述流程不生成完整 macOS 系统盘或自定义驱动更新包。具体范围见[开发进度](features.md)。
 
 **定制安装器的在线更新尚未验证。** 维护页的「检查新版本」查询上游发布。确认更新安装环境后，下一次启动可能使用上游原版，失去本仓库的定制改动。安装器需要补齐本地环境时，默认从上游下载 `installer.img`。如果下载镜像与运行中的定制环境不匹配，安装器会拒绝使用。详见[补丁来源与验证范围](patches/README.md)。
 
