@@ -18,7 +18,7 @@ MACOS = runpy.run_path(str(ROOT / 'image/macos_release.py'))['release']()['macos
 def preview(build, output):
     output.mkdir(parents=True, exist_ok=True)
     samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
-    host = next(s for s in samples if s['screen'] == 'host')
+    host = next(s for s in samples if s['screen'] == 'host_busy')
     layouts = next(s for s in samples if s['screen'] == 'layouts')
     dual = dict(layouts, disk_gb=256, selected='android-macos',
                 options=[dict(id='android-macos', parts=[['android', 16, 16], ['macos', 201, 64]])])
@@ -46,7 +46,7 @@ def preview(build, output):
                        {'tap': [2140, 1477]}, {'tap': [1260, 1477]}, {'tap': '64 GB'}, {'tap': '153 GB'},
                        {'wait': 300}, {'shot': str(build / f'sizes-{lang}.ppm')},
                        {'tap': '继续' if lang == 'zh' else 'Continue'}])
-        title = '请在电脑上查看进度' if lang == 'zh' else 'Check progress on the computer'
+        title = '电脑正在操作这台平板' if lang == 'zh' else 'A computer is working on this tablet'
         events.extend([host, {'wait': 300}, {'tap': title}, {'shot': str(build / f'host-{lang}.ppm')}])
         command = [build / 'host/erhai-installer-ui', '--headless', '--lang', lang,
                    '--font', build / 'inputs/NotoSansCJKsc-Regular.otf']

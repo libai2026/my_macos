@@ -22,7 +22,8 @@ concurrency:
 
 jobs:
   thermal-snapshot:
-    runs-on: macos-15
+    # The shell fixtures use system plutil and awk. They do not compile tablet binaries.
+    runs-on: macos-15-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -65,7 +66,7 @@ jobs:
         working-directory: upstream
         run: |
           python3 tests/image/test_system_update.py -v
-          python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse
+          python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse MemberDownload
           python3 tests/build/test_build_cache.py -v \
             ScopedKeysAndInputVerificationTest.test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity
       - name: Test power source events with ASan and UBSan
@@ -79,11 +80,22 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
+      - name: Fetch the pinned TurnipMetal host fixtures for GPU and display tests
+        working-directory: upstream
+        run: |
+          pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/turnipmetal.lock.toml","rb"))["source"]["commit"])')
+          [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          src="$RUNNER_TEMP/TurnipMetal"
+          git init -q "$src"
+          git -C "$src" fetch --no-tags --depth=1 https://github.com/yzddmr6/TurnipMetal.git "$pin"
+          git -C "$src" checkout -q --detach "$pin"
+          test "$(git -C "$src" rev-parse HEAD)" = "$pin"
+          echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
       - name: Test Adreno 830 power transitions with ASan and UBSan
         working-directory: upstream
         run: |
           python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
-            --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
+            --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
       - name: Check display, Bluetooth, USB, sleep, pen charging and thermal policies with host fixtures
         working-directory: upstream
         shell: python
@@ -129,6 +141,8 @@ jobs:
             TabletFlows.test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste \
             TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
             TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+            TabletFlows.test_the_fat_is_repaired_once_before_the_first_write \
+            TabletFlows.test_an_esp_that_turns_read_only_says_why \
             TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
             TabletFlows.test_a_full_install_keeps_the_tablets_debug_channel \
             TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
@@ -252,7 +266,9 @@ jobs:
           mkdir "$meta"
           xz -dc "$RUNNER_TEMP/installer/esp/initramfs.img" |
             (cd "$meta" && cpio --quiet -id --no-absolute-filenames \
-              etc/erhai-installer.json opt/erhai/release.json opt/erhai/prebuilt.sha256)
+              etc/erhai-installer.json opt/erhai/release.json opt/erhai/prebuilt.sha256 \
+              opt/erhai/src/tools/installer/isc_volumes.py)
+          cmp upstream/tools/installer/isc_volumes.py "$meta/opt/erhai/src/tools/installer/isc_volumes.py"
           cmp PREBUILT-SHA256SUMS "$meta/opt/erhai/prebuilt.sha256"
           python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$meta/etc/erhai-installer.json" \
             "$MIRROR_PORT" "$meta/opt/erhai"
