@@ -4,9 +4,9 @@
 set -eu
 export LC_ALL=C
 case "$#:${1-}" in
-    0:) ;;
-    1:--help) echo 'Usage: pad-gpu  (two samples, 10 seconds apart)'; exit 0 ;;
-    *) echo 'Usage: pad-gpu' >&2; exit 2 ;;
+    0:|1:--idle) ;;
+    1:--help) echo 'Usage: pad-gpu [--idle]  (two samples 10 seconds apart, --idle waits 5 seconds first)'; exit 0 ;;
+    *) echo 'Usage: pad-gpu [--idle]' >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -18,9 +18,14 @@ unavailable() {
     exit 2
 }
 
+# Sm8750Gpu::adreno830_board_idle defaults to 4 s of quiet before slumber.
+# Leave the terminal untouched during settling and sampling.
+if [ "$#" -eq 1 ]; then
+    sleep 5 || unavailable
+fi
 first=$(sysctl -n machdep.sm8750_gpu_busy 2>/dev/null) || unavailable
 case "$first" in 'busy_us '*) ;; *) unavailable ;; esac
-sleep 10
+sleep 10 || unavailable
 last=$(sysctl -n machdep.sm8750_gpu_busy 2>/dev/null) || unavailable
 
 # Sm8750Gpu.cpp sysctlGpuBusy: level 0 is asleep, up to 16 active GMU levels.

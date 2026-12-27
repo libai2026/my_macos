@@ -18,9 +18,15 @@ class GpuSample(unittest.TestCase):
         self.root = Path(tmp.name)
         self.command('uname', 'echo Darwin')
         self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_gpu_busy" ] || exit 1
+echo read >> calls
 echo PRIVATE >&2
 if [ -e waited ]; then cat last; else cat first; fi''')
-        self.command('sleep', '[ "$*" = 10 ] && [ ! -e waited ] && touch waited')
+        self.command('sleep', '''echo wait "$*" >> calls
+case "$*" in
+    5) [ ! -e waited ] ;;
+    10) [ ! -e waited ] && touch waited ;;
+    *) exit 1 ;;
+esac''')
 
     def command(self, name, body):
         path = self.root / name
@@ -28,6 +34,7 @@ if [ -e waited ]; then cat last; else cat first; fi''')
         path.chmod(0o755)
 
     def sample(self, last=LAST, first=FIRST, code=0, args=()):
+        (self.root / 'calls').unlink(missing_ok=True)
         (self.root / 'waited').unlink(missing_ok=True)
         (self.root / 'first').write_text(first)
         (self.root / 'last').write_text(last)
@@ -44,6 +51,15 @@ if [ -e waited ]; then cat last; else cat first; fi''')
             gpu_accounted_ms='10000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
             gpu_submits='627', gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
             gpu_vote_967_mhz_ms='5000', gpu_vote_1100_mhz_ms='3000'))
+
+    def test_idle_waits_before_both_samples_without_polling(self):
+        standard = self.sample()
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['read', 'wait 10', 'read'])
+        self.assertEqual(self.sample(args=('--idle',)), standard)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['wait 5', 'read', 'wait 10', 'read'])
+        self.command('uname', 'echo Linux')
+        self.sample(args=('--idle',), code=2)
+        self.assertFalse((self.root / 'calls').exists())
 
     def test_all_asleep_has_no_active_average(self):
         got = self.sample(FIRST.replace('0:300 ', '0:10300 '))
