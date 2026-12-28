@@ -79,6 +79,19 @@ jobs:
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/panel-rate/erhai-panel-rate.c -o "$RUNNER_TEMP/panel-rate.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
+      - name: Compile the screen keyboard agent without launching it
+        working-directory: upstream
+        run: |
+          git apply ../patches/0074-osk-state.patch
+          python3 - <<'PY'
+          import os, runpy, subprocess
+          build = runpy.run_path('userland/osk/build.py')
+          subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-macos14.0',
+                          '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
+                          '-Idrivers/common/include', f'-DTOUCH_KEYBOARD_ID="{build["IDENTIFIER"]}"',
+                          f'-DTOUCH_KEYBOARD_PRODUCT="{build["NAME"]}"', f'-DTOUCH_KEYBOARD_APP="/{build["APP"]}"',
+                          '-c', 'userland/osk/erhai-osk.m', '-o', os.environ['RUNNER_TEMP'] + '/osk.o'], check=True)
+          PY
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -232,7 +245,10 @@ jobs:
                        'touch-keyboard-hall', 'touch-wake', 'touch-display-sync',
                        'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
                        'gpu-opp-policy', 'gpu-idle', 'gpu-ceiling', 'video-irq', 'power-pen-link',
-                       'erhai-pen-charger', 'thermald-notify-map', 'display'):
+                       'erhai-pen-charger', 'thermald-notify-map', 'display',
+                       'keyboard-layout', 'keyboard-native-trackpad', 'osk-policy', 'erhai-backlight',
+                       'dp-d0', 'dp-d6-handoff', 'dp-edid-aux-stress', 'video-encode',
+                       'wifi-datapath', 'wifi-awdl-abi', 'wifi-airlink'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
                   subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],
@@ -241,6 +257,7 @@ jobs:
         working-directory: upstream
         run: |
           python3 tests/boot/test_boot_compose.py -v
+          python3 tests/installer/test_erhai_net.py -v
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
@@ -252,6 +269,9 @@ jobs:
             TransportTest.test_fastboot_executable_records_exact_argv
           python3 upstream/tests/installer/test_tablet.py -v \
             Protocol BootRollback SelfUpdate ProgressRate \
+            TabletFlows.test_started_from_menu_without_prjname_falls_back_to_gpt \
+            TabletFlows.test_bad_stock_boot_footer_stops_before_partitioning \
+            TabletFlows.test_restore_android_refuses_a_backup_from_before_an_android_update \
             TabletFlows.test_opd2409_checks_the_environment_before_the_first_write \
             TabletFlows.test_opd2409_archive_failure_keeps_stock_data \
             TabletFlows.test_archive_retry_rechecks_ram_and_hands_verified_files_to_assembly \

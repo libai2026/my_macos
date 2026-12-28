@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,22 @@ import threading
 UPSTREAM = Path(__file__).resolve().parents[1] / 'upstream'
 sys.path.insert(0, str(UPSTREAM / 'tests/installer'))
 from test_network import ASSEMBLY, SELF_IMAGE  # noqa: E402
+
+
+def check_ramoops(dtb):
+    """Read the built reservation independently of the boot image writer."""
+    board = runpy.run_path(str(UPSTREAM / 'tools/board.py'))['CONFIG']
+    expected = board['boot']['firmware']['ramoops_base']
+    nodes = runpy.run_path(str(UPSTREAM / 'tools/erhai-memory.py'))['nodes']
+    props, _ = nodes(dtb)
+    regions = [p.get('reg', b'') for path, p in props.items()
+               if path.startswith('/reserved-memory/ramoops@') and path.count('/') == 2]
+    if len(regions) != 1 or len(regions[0]) != 16:
+        raise ValueError('Expected one ramoops reservation with a 64-bit address and size')
+    reg = regions[0]
+    if int.from_bytes(reg[:8], 'big') != expected or not int.from_bytes(reg[8:], 'big'):
+        raise ValueError(f'Expected a nonempty ramoops reservation at {expected:#x}')
+    print(f'Verified installer ramoops at {expected:#x}.')
 
 
 def check(build, metadata, port, release_dir=None):
@@ -27,6 +44,7 @@ def check(build, metadata, port, release_dir=None):
         release = json.loads((release_dir / 'release.json').read_text())
         if release['version'] != version or release['assets'] != own['url'].rsplit('/', 1)[0]:
             raise ValueError('Archive source differs from the installer release directory')
+        check_ramoops((esp / 'erhai.dtb').read_bytes())
         sums = release_dir / 'prebuilt.sha256'
     os.environ['no_proxy'] = os.environ['NO_PROXY'] = '127.0.0.1'
     with tempfile.TemporaryDirectory() as tmp:
