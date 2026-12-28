@@ -360,7 +360,35 @@ if [ -f seen ]; then cat after; else touch seen; cat before; fi''')
             sleep_attempts='4', sleep_aborted='0', sleep_cancelled='0', sleep_ms='600000',
             power_key_wakes='0', lid_wakes='0', usb_wakes='2', volume_down_wakes='0',
             timer_wakes='1', irq_wakes='1', keyboard_wakes='0',
-            aosd_ms='598002', cxsd_ms='590000', ddr_ms='599002'))
+            aosd_ms='598002', cxsd_ms='590000', ddr_ms='599002',
+            aosd_entries='0', cxsd_entries='0', ddr_entries='1',
+            llcc_reads='unknown', llcc_reserved='unknown', driver_cancel_refused='0'))
+
+    def test_rpmh_reset_invalidates_only_the_affected_pair(self):
+        for old, new in [('5 entries 1.999', '4 entries 2.500'),
+                         ('5 entries 1.999', '6 entries 0.001'),
+                         ('5 entries', '4294967296 entries'),
+                         ('5 entries', '5 entries 1.999 s, aosd 5 entries')]:
+            with self.subTest(new=new):
+                got = self.standby(self.base, self.base.replace(old, new))
+                self.assertEqual((got['aosd_entries'], got['aosd_ms']), ('unknown', 'unknown'))
+                self.assertEqual((got['cxsd_entries'], got['cxsd_ms']), ('0', '0'))
+                self.assertEqual(got['sleep_attempts'], '0')
+
+    def test_live_llcc_reads_and_refusals_are_not_wakes(self):
+        def live(reads, reserved):
+            return self.base.replace('LLCC island reserved',
+                f'LLCC island not reserved (live: {reads} reads, {reserved} reserved, last 0/0xff; boot not reserved) [early]')
+        got = self.standby(live(8, 7), live(11, 8).replace('3 refused', '5 refused'))
+        self.assertEqual((got['llcc_reads'], got['llcc_reserved']), ('3', '1'))
+        self.assertEqual(got['driver_cancel_refused'], '2')
+        self.assertEqual((got['sleep_cancelled'], got['sleep_attempts']), ('0', '0'))
+        for after in (live(7, 7), live(9, 6), live(9, 9), live(9, 10), self.base,
+                      live(9, 7).replace('9 reads', 'PRIVATE reads'), live(9, 7).split('; boot')[0]):
+            got = self.standby(live(8, 7), after)
+            self.assertEqual((got['llcc_reads'], got['llcc_reserved']), ('unknown', 'unknown'))
+        self.assertEqual(self.standby(self.base, self.base.replace('3 refused', '2 refused'))
+                         ['driver_cancel_refused'], 'unknown')
 
     def test_first_suspend_and_large_totals_do_not_round_to_seconds(self):
         base = (self.base.replace('suspends 5', 'suspends 0').replace('aborted 1', 'aborted 0')

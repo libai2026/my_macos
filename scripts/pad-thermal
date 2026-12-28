@@ -42,13 +42,29 @@ sleep_fields() {
                     lists++
                     for (j=2; j<n; j+=2) wakes[w[j]]=w[j+1]
                     if (n!=17) bad=1
+                } else if (w[1]=="driver" && w[2]=="cancels") {
+                    cancels++
+                    if (n==5 && count(w[3]) && w[4] ~ /^\([0-9]+$/ && w[5]=="refused)") {
+                        refused=substr(w[4],2)
+                    }
+                } else if (w[1]=="LLCC" && w[2]=="island") {
+                    # The live report contains a semicolon before "boot".
+                    islands++
+                    if ($i !~ /^ LLCC island (reserved|not reserved|not read yet) \(live: [0-9]+ reads, [0-9]+ reserved, last (0|0x[0-9a-f]+)\/(0|0x[0-9a-f]+)$/ ||
+                        $(i+1) !~ /^ boot (reserved|not reserved|not read)\)( \[early\])?$/) continue
+                    reads=w[n-5]
+                    reserved=w[n-3]
                 } else if (w[1]=="rpmh") {
                     for (j=2; j+4<=n; j+=5) {
                         tag=(w[j]=="ddr." ? "ddr" : w[j])
-                        if (!count(w[j+1]) || w[j+2]!="entries" || w[j+4] !~ /^s,?$/ ||
+                        if (++seen[tag]!=1 || !count(w[j+1]) || w[j+1]+0>4294967295 ||
+                            w[j+2]!="entries" || w[j+4] !~ /^s,?$/ ||
                             w[j+3] !~ /^[0-9]+\.[0-9][0-9][0-9]$/) continue
                         sub(/\./, "", w[j+3])
-                        if (++seen[tag]==1 && count(w[j+3])) ms[tag]=w[j+3]+0
+                        if (count(w[j+3])) {
+                            ms[tag]=w[j+3]+0
+                            entries[tag]=w[j+1]
+                        }
                     }
                 }
             }
@@ -81,9 +97,18 @@ sleep_fields() {
             }
             for (i=1; i<=3; i++) {
                 tag=tags[i]
-                if (seen[tag]==1 && tag in ms) printf "%s_ms %.0f\n", tag, ms[tag]
-                else print tag "_ms unknown"
+                if (seen[tag]==1 && tag in ms) {
+                    printf "%s_ms %.0f\n", tag, ms[tag]
+                    print tag "_entries", entries[tag]
+                } else {
+                    print tag "_ms unknown"
+                    print tag "_entries unknown"
+                }
             }
+            print "driver_cancel_refused", (cancels==1 ? value(refused) : "unknown")
+            live=islands==1 && count(reads) && count(reserved) && reserved+0<=reads+0
+            print "llcc_reads", (live ? reads : "unknown")
+            print "llcc_reserved", (live ? reserved : "unknown")
         }'
 }
 
@@ -100,13 +125,22 @@ if [ "${1-}" = --standby ]; then
         !($1 in first) { first[$1]=$2; order[++n]=$1; next }
         {
             if ($2=="unknown" || first[$1]=="unknown" || $2+0<first[$1]+0) {
-                if ($1 !~ /^(aosd|cxsd|ddr)_ms$/) bad=1
+                if ($1 !~ /^((aosd|cxsd|ddr)_(ms|entries)|llcc_(reads|reserved)|driver_cancel_refused)$/) bad=1
                 delta[$1]="unknown"
             } else delta[$1]=$2-first[$1]
         }
         END {
             if (bad || (delta["sleep_attempts"]==delta["sleep_aborted"]+delta["sleep_cancelled"] &&
                         delta["sleep_ms"]!=0)) exit 2
+            split("aosd cxsd ddr", tags, " ")
+            for (i=1; i<=3; i++) {
+                tag=tags[i]
+                if (delta[tag "_entries"]=="unknown" || delta[tag "_ms"]=="unknown")
+                    delta[tag "_entries"]=delta[tag "_ms"]="unknown"
+            }
+            if (delta["llcc_reads"]=="unknown" || delta["llcc_reserved"]=="unknown" ||
+                delta["llcc_reserved"]>delta["llcc_reads"])
+                delta["llcc_reads"]=delta["llcc_reserved"]="unknown"
             for (i=1; i<=n; i++) {
                 key=order[i]
                 print key "=" (delta[key]=="unknown" ? "unknown" : sprintf("%.0f", delta[key]))
