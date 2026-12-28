@@ -1,0 +1,122 @@
+From 2d98e410fe369590e4e18e589eac8909948f7e45 Mon Sep 17 00:00:00 2001
+From: leo smieth <130813987+owmhbry5@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:32:37 +0800
+Subject: [PATCH] video: include the plane prefix in IOSurfaceAllocSize
+
+Adapt owmhbry5's #1032 (4d935c1c). With plane 0 at offset 4096, the
+reported 852x480 and 1920x1090 surfaces were 256 and 856 bytes short
+of the last RAW page. Request room for one alignment before the frame.
+Keep the VPU allocation and zero-copy admission checks unchanged.
+
+Decode the serialized attribute by key. Replay the five reported layouts,
+feed the requested size to the planner and verify one-byte shortfalls.
+The actual plane offsets and tail padding depend on the allocator.
+
+Co-Authored-By: Gemini 3 Pro <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/tests/direct_host.cpp      | 60 +++++++++++++-------
+ drivers/soc/video/vt/Sm8750VideoVTContract.h |  5 +-
+ 2 files changed, 43 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/soc/video/tests/direct_host.cpp b/drivers/soc/video/tests/direct_host.cpp
+index fee61150..7f86e163 100644
+--- a/drivers/soc/video/tests/direct_host.cpp
++++ b/drivers/soc/video/tests/direct_host.cpp
+@@ -10,6 +10,7 @@
+ #include "../VideoZeroCopy.h"
+ #include "../VideoBringup.h"
+ #include "../vt/Sm8750VideoVTContract.h"
++#include "../vt/Sm8750VideoVTEncoder.h"  // PlistView
+ 
+ using namespace sm8750video;
+ namespace zc = sm8750video::zerocopy;
+@@ -34,17 +35,6 @@ static bool containsBytes(const uint8_t *hay, uint32_t hayLen, const char *needl
+   return false;
+ }
+ 
+-static bool containsBplistInteger(const uint8_t *hay, uint32_t hayLen, uint64_t value)
+-{
+-  uint8_t needle[9] = {0x13};
+-  for (unsigned i = 0; i < 8; ++i)
+-    needle[1 + i] = uint8_t(value >> (56u - 8u * i));
+-  if (hayLen < sizeof needle) return false;
+-  for (uint32_t i = 0; i <= hayLen - sizeof needle; ++i)
+-    if (std::memcmp(hay + i, needle, sizeof needle) == 0) return true;
+-  return false;
+-}
+-
+ static uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
+ 
+ static native::Layout makeLinearLayout(uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH,
+@@ -126,15 +116,45 @@ static void attributeTests()
+   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsBottom"));
+   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsRight"));
+ 
+-  // 854x480 ends half way into its last 4 KiB page.
+-  const native::Layout l480 = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
+-  CHECK(l480.stride * l480.scanlines * 3u / 2u == 645120u && l480.bytes == 647168u);
+-  vtwire::Plist plist480;
+-  const int root480 = vt::pixelBufferAttributes(plist480, 854, 480, 864, 480, vtwire::cc("420v"), 8);
+-  uint8_t plistBuf480[512] = {};
+-  const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
+-  CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
+-  CHECK(containsBplistInteger(plistBuf480, plistLen480, l480.bytes));
++  // #1032, macOS 27.3.1: observed plane offsets and allocation sizes before the prefix reservation.
++  const struct {
++    uint32_t w, h, cw, ch, depth, codec, p1, oldSize;
++    bool partial;
++  } surfaces[] = {
++    {852, 480, 864, 480, 8, vtwire::cc("hvc1"), 434176, 651008, true},
++    {1920, 1090, 1920, 1104, 8, vtwire::cc("vp09"), 2154496, 3230888, true},
++    {1920, 1080, 1920, 1088, 8, vtwire::cc("avc1"), 2093056, 3140768, false},
++    {1280, 720, 1280, 720, 10, vtwire::cc("hvc1"), 1888256, 2831296, false},
++    {640, 360, 640, 368, 8, vtwire::cc("avc1"), 249856, 373088, false},
++  };
++  for (const auto &c : surfaces) {
++    const auto l = makeLinearLayout(c.w, c.h, c.cw, c.ch, c.depth, c.codec);
++    vtwire::Plist attrs;
++    const int top = vt::pixelBufferAttributes(attrs, c.w, c.h, c.cw, c.ch, l.format, c.depth);
++    uint8_t bytes[512] = {};
++    vtenc::PlistView view;
++    CHECK(view.parse(bytes, attrs.write(top, bytes, sizeof bytes)));
++    int64_t requested = -1;
++    CHECK(view.forEachDict(view.topObject, [&](const char *key, uint64_t ref) {
++      if (std::strcmp(key, "IOSurfaceProperties")) return true;
++      return view.forEachDict(ref, [&](const char *name, uint64_t value) {
++        return std::strcmp(name, "IOSurfaceAllocSize") || view.asInt(value, requested);
++      });
++    }));
++    constexpr uint32_t prefix = 4096;
++    CHECK(requested == int64_t(prefix) + l.bytes);
++    auto surface = makeMatchingSurface(l, prefix, c.oldSize);
++    CHECK(surface.plane[1].offset == c.p1);
++    const auto old = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(c.partial ? old.refused && !std::strcmp(old.refused, "partial-last-frame") : old.ok());
++    if (requested <= 0) continue;
++    surface.size = uint64_t(requested);
++    const auto plan = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(plan.ok() && plan.offset == prefix && plan.pages == l.bytes / 4096u);
++    --surface.size;
++    const auto shortPlan = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(shortPlan.refused && !std::strcmp(shortPlan.refused, c.partial ? "partial-last-frame" : "short"));
++  }
+ 
+   vtwire::Plist plistNoExt;
+   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);
+diff --git a/drivers/soc/video/vt/Sm8750VideoVTContract.h b/drivers/soc/video/vt/Sm8750VideoVTContract.h
+index de50d916..2adc8f29 100644
+--- a/drivers/soc/video/vt/Sm8750VideoVTContract.h
++++ b/drivers/soc/video/vt/Sm8750VideoVTContract.h
+@@ -64,8 +64,9 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
+   const zerocopy::DirectAttributes a = zerocopy::directAttributes(width, height, codedWidth, codedHeight, depth);
+   int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
+                  p.string("BytesPerRowAlignment"), p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), 0, 0};
+-  // CoreVideo allocates the larger of this and the size it computes from the planes.
+-  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(a.allocationBytes);
++  // CoreVideo 27.3.1 put plane 0 one alignment into the surface (#1032).
++  // Reserve that prefix in addition to the complete RAW pages. zeroCopyPlan still checks the actual layout.
++  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(int64_t(a.planeAlignment) + a.allocationBytes);
+   const int iosurface = p.dict(&allocKey, &allocSize, 1);
+   int values[8] = {p.integer(width), p.integer(height), p.array(&fmt, 1),
+                    p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), iosurface, 0, 0};
