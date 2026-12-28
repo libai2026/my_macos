@@ -34,6 +34,20 @@ jobs:
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
+      - name: Check decoder allocations with native CoreVideo before and after the prefix reservation
+        working-directory: upstream
+        run: |
+          video=drivers/soc/video
+          python3 "$video/video-pin.py" boards/erhai/board.toml pins/vendor-firmware.lock.toml "$RUNNER_TEMP/ErhaiVideoBoard.h"
+          measure_surface() {
+            xcrun clang++ -std=c++17 -DEXPECT_PREFIX="$1" -I"$RUNNER_TEMP" -I"$video" -I"$video/vt" \
+              -framework CoreFoundation -framework CoreVideo -framework IOSurface \
+              ../tests/video/corevideo.cpp -o "$RUNNER_TEMP/video-surface"
+            "$RUNNER_TEMP/video-surface"
+          }
+          measure_surface 0
+          git apply ../patches/0062-video-plane-prefix.patch
+          measure_surface 1
       - name: Replay cover scan expiry before and after the fix without Bluetooth
         working-directory: upstream
         run: |
@@ -67,7 +81,7 @@ jobs:
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
     steps:
@@ -165,6 +179,7 @@ jobs:
           check_patch 0059-gpu-fenced-write gpu-ring-switch
           check_patch 0060-gpu-fence-range gpu-ring-switch
           check_patch 0061-gpu-irq gpu-irq
+          check_patch 0062-video-plane-prefix video-planes
       - name: Replay runtime IRQ requests and GX access refusals
         run: tests/gpu/run-irq
       - name: Replay Bluetooth worker decisions with queued replies and a parked RX tail

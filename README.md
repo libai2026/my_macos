@@ -8,6 +8,8 @@
 
 **解锁前先确认恢复条件。** 解锁 Bootloader 本身会清空用户数据。若系统更新正在等待重启，先弄清更新状态和目标版本。安装与恢复都需要引导程序的 fastboot。若只能进入 fastbootd，或 fastboot 界面一闪就退回 Android，请停止安装。电脑返回 `OKAY` 也不能证明已进入正确模式。不要在 fastbootd 里把安装镜像写入任何分区。参见[上游安装指南](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/21ef51662b8a49d90c0c0b8176a08e3457e8d02b/docs/INSTALL.md#进入-fastboot)。
 
+[一台 OPD2409 12+256 的记录](https://github.com/cescqh-cloud/pad4pro-macos/issues/3#issuecomment-8152663863)显示，ColorOS 16.0.10.600(CN01) C.35 在 B 槽解锁后能停留在引导程序 fastboot，重装同版完整包并自动切到 A 槽后只能稳定进入 fastbootd。缺少更新后两槽的引导程序对照，无法确定原因，也不能外推到 16.0.2.400(CN01)。版本或槽位变化后需重新核对恢复条件，勿据此尝试切槽。
+
 **启动与唤醒仍需实测。** 上游 v1.0.0 已列出 OPD2409，包含 USB 空口唤醒、静止降刷、GPU 等待和手写笔供电修复。上游公布的待机和亮屏功耗数据来自一加平板 2 Pro 16 GB 版。详见[迁移和回归记录](docs/upstream-1.0.0.md)。
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/4c19514fc7847b5dd0d81e6828c0347e28923fb3)，保留完整来源和许可。
@@ -25,6 +27,8 @@
 This independent community project has no affiliation with or endorsement from Apple, OPPO, OnePlus or Qualcomm. All trademarks belong to their respective owners. This repository provides no macOS system files, proprietary Apple images, keys or device backups. Apple's software license terms apply.
 
 **If Apple or its authorized representative informs us that this project may not remain public, we will immediately stop builds and distribution, remove releases under our control and take this public repository offline upon receipt and verification of the notice.** Rights holders may contact us via [Issues](https://github.com/libai2026/my_macos/issues/new). Please identify the material and provide a verifiable official contact without posting confidential information. We cannot recall third-party copies or independent forks.
+
+已有 macOS 日志时，可[离线统计视频解码的 CPU 拷贝](docs/thermal.md#离线统计解码拷贝)。[解码缓冲区修复](docs/video-planes.md)和 [GPU 调频对照](docs/video-cadence.md#复核四帧后退出慢帧状态的提案)均未在目标平板上验证功耗。
 
 ## 不刷机时怎么验证
 
