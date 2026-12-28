@@ -121,10 +121,15 @@ jobs:
           git -C upstream worktree add --quiet --detach "$tree" HEAD
           cd "$tree"
           export TURNIPMETAL="$TURNIPMETAL_DIR"
+          # The default 20 lines can contain only the ASan legend. Keep the
+          # failure and its stack in the log without changing any test commands.
+          checker="$RUNNER_TEMP/pr-check"
+          grep -Fq 'output.rstrip().splitlines()[-20:]' tools/pr-check
+          sed 's/output\.rstrip()\.splitlines()\[-20:\]/output.rstrip().splitlines()[-200:]/' tools/pr-check > "$checker"
           check_patch() {
             git -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               am "$GITHUB_WORKSPACE/patches/$1.patch"
-            python3 tools/pr-check --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
+            python3 "$checker" --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
           }
           check_patch 0038-gpu-slumber-status gpu-slumber
           check_patch 0039-gpu-vote-snapshots gpu-votes
