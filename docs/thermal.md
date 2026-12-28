@@ -30,6 +30,24 @@ sh pad-thermal
 
 数据按服务先后读取，驱动可能保留上次有效读数。缺失或类型不符显示 `unknown`。退出码 2 表示参数、系统不适用或未读到温控驱动的温度。单次读数无法判断热源或设备安全。
 
+## 带线重启后显示 USB 5 W
+
+[上游 #979](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/979) 报告同为 OPD2409 12+256 的设备在带线重启后不再显示闪充，未附协议或功率数据。仅供已运行项目版 macOS 的设备使用。无需为此刷机、反复重启或插拔。正常使用中若遇到该现象，可将一次正常快充和一次异常状态的输出作对照。尽量使用同一线材、充电器和相近电量、温度、屏幕负载。
+
+```sh
+sh pad-thermal --charge
+```
+
+| 读数 | 如何解读 |
+| --- | --- |
+| adapter_w、input_mv、input_ma、input_w | 第一项是系统报告的适配器瓦数，可能取自额定值、协商上限或默认值。其余为输入侧的毫伏、毫安和驱动估算瓦数，可能使用电荷泵数据。没有有效遥测、未接外电或电压电流非正时，脚本不据此判定输入瓦数。 |
+| path、path_reason、usb_adapter_type | 驱动路径 0 为基础供电，1 为固定 9 V，2 为电荷泵，3 为 PPS，4 为 QC 9 V。后两项是策略原因和固件类型原始编号。路径 0 不能单独证明协商失败。 |
+| contract_known、contract_mv、contract_ma、connector_known | 已知的协议值是协商参数。未知时不沿用旧值。私有闪充可能没有可用的 PD 合约。 |
+| ucsi_age_at_refresh_ms、ucsi_error、ucsi_timeouts、ucsi_quarantined、ucsi_relinks | 状态时间距驱动上次刷新相差多少毫秒、带符号错误码、累计超时、隔离状态和重连次数。时间差不代表距现在的时间，重启会重置计数。 |
+| held、suspended、charging | 分清策略保持、暂停输入和实际充电状态。电池接近充电上限时，低输入可能符合预期。 |
+
+脚本顺次各读一次 ErhaiPower 和 AppleSmartBattery。两组数据可能跨越一次状态切换。缺值显示 unknown，两项服务均缺关键字段时返回 2。诊断不会提高电流、重置协议或改变温控。数据来源见 [ErhaiPower.cpp](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/ErhaiPower.cpp#L382-L448) 和 [PowerSourceMap.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/PowerSourceMap.h#L78-L104)。
+
 ## GPU 空闲时的定时检查
 
 [补丁 0038 的模拟测试](gpu-slumber.md)中，GPU 入睡后发生一次限频变化，五秒内定时调用服务线程的次数从 9 次降到 5 次。启用屏幕休眠规则时仍按原时序检查亮屏。这里统计的是线程调度，不能据此推算平板深睡次数、温度或续航，也没有验证播放视频时的高频问题。

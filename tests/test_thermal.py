@@ -101,6 +101,43 @@ print(str(obj).lower())
         for key in ('skin_c', 'thermal_state', 'lpm_agreement', 'suspends', 'usb_wakes'):
             self.assertEqual(got[key], 'unknown')
 
+    def test_charge_separates_rating_contract_and_input(self):
+        self.service('ErhaiPower', {
+            'PMICChannelUp': True, 'TelemetryValid': True, 'ExternalOnline': 1,
+            'AdapterContractKnown': True, 'ContractMillivolts': 9000, 'ContractMilliamps': 3000,
+            'UCSIStatusUptimeMS': 5600, 'LastRefreshUptimeMS': 5789, 'UCSIError': 2**32 - 110,
+            'ChargeModel': {'Path': 2, 'UCSIQuarantined': False, 'InputSuspended': False}})
+        self.service('AppleSmartBattery', {
+            'AppleRawExternalConnected': True, 'AdapterDetails': {'Watts': 5, 'Name': 'PRIVATE'},
+            'PowerTelemetryData': {'SystemVoltageIn': 8900, 'SystemCurrentIn': 1400,
+                                   'SystemPowerIn': 12460, 'SystemLoad': 99999}})
+        got = self.sample('--charge')
+        self.assertEqual((got['adapter_w'], got['input_w'], got['input_mv'], got['input_ma']),
+                         ('5', '12.460', '8900', '1400'))
+        self.assertEqual((got['contract_mv'], got['contract_ma'], got['path']), ('9000', '3000', '2'))
+        self.assertEqual((got['ucsi_age_at_refresh_ms'], got['ucsi_error'], got['ucsi_quarantined']),
+                         ('189', '-110', '0'))
+
+    def test_charge_rejects_stale_contract_and_unavailable_input(self):
+        self.service('ErhaiPower', {
+            'PMICChannelUp': True, 'TelemetryValid': False, 'AdapterContractKnown': False,
+            'ContractMillivolts': 9000, 'ContractMilliamps': 2000, 'UCSIError': -5,
+            'UCSIStatusUptimeMS': 1001, 'LastRefreshUptimeMS': 1000,
+            'ChargeModel': {'UCSIQuarantined': True, 'Path': 'PRIVATE'}})
+        self.service('AppleSmartBattery', {'AppleRawExternalConnected': True,
+            'PowerTelemetryData': {'SystemVoltageIn': 5000, 'SystemCurrentIn': 1000, 'SystemPowerIn': 5000}})
+        got = self.sample('--charge')
+        for key in ('contract_mv', 'contract_ma', 'ucsi_age_at_refresh_ms', 'path', 'input_w'):
+            self.assertEqual(got[key], 'unknown')
+        self.assertEqual((got['ucsi_error'], got['ucsi_quarantined']), ('-5', '1'))
+
+    def test_charge_missing_or_zero_current(self):
+        self.assertTrue(all(v == 'unknown' for v in self.sample('--charge', code=2).values()))
+        self.service('ErhaiPower', {'PMICChannelUp': True, 'TelemetryValid': True})
+        self.service('AppleSmartBattery', {'AppleRawExternalConnected': True,
+            'PowerTelemetryData': {'SystemVoltageIn': 5000, 'SystemCurrentIn': 0, 'SystemPowerIn': 0}})
+        self.assertEqual(self.sample('--charge')['input_w'], 'unknown')
+
     def standby(self, before, after, *, code=0, key='\n'):
         self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_sleep" ] || exit 1
 echo PRIVATE >&2

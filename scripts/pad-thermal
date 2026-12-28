@@ -4,9 +4,9 @@
 set -eu
 export LC_ALL=C
 case "$#:${1-}" in
-    0:|1:--standby) ;;
-    1:--help) echo 'Usage: pad-thermal [--standby]'; exit 0 ;;
-    *) echo 'Usage: pad-thermal [--standby]' >&2; exit 2 ;;
+    0:|1:--standby|1:--charge) ;;
+    1:--help) echo 'Usage: pad-thermal [--standby | --charge]'; exit 0 ;;
+    *) echo 'Usage: pad-thermal [--standby | --charge]' >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -86,7 +86,7 @@ sleep_fields() {
         }'
 }
 
-if [ "$#" -eq 1 ]; then
+if [ "${1-}" = --standby ]; then
     unavailable() {
         echo 'Sleep counters disabled, missing or inconsistent. No interval reported.' >&2
         exit 2
@@ -118,16 +118,80 @@ snapshot() {
     ioreg -a -r -c "$1" -d 1 2>/dev/null || return 1
 }
 
+field() {
+    value=$(printf '%s' "$data" | plutil -extract "0.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
+    printf '%s %s\n' "$1" "${value:-unknown}"
+}
+
+# Take a single snapshot of each service. The adapter rating, UCSI contract
+# and measured input can come from different paths (PowerSourceMap.h).
+if [ "${1-}" = --charge ]; then
+    power=$(snapshot ErhaiPower) || power=
+    battery=$(snapshot AppleSmartBattery) || battery=
+    {
+        data=$power
+        field channel_up PMICChannelUp bool
+        field telemetry_valid TelemetryValid bool
+        field usb_online ExternalOnline
+        field usb_adapter_type USBAdapterType
+        field path ChargeModel.Path
+        field path_reason ChargeModel.PathReason
+        field suspended ChargeModel.InputSuspended bool
+        field held ChargeModel.Held bool
+        field contract_known AdapterContractKnown bool
+        field contract_mv ContractMillivolts
+        field contract_ma ContractMilliamps
+        field connector_known ConnectorStatusKnown bool
+        field ucsi_stage UCSIStage
+        field ucsi_error UCSIError
+        field ucsi_timeouts UCSITimeouts
+        field ucsi_quarantined ChargeModel.UCSIQuarantined bool
+        field ucsi_relinks ChargeModel.UCSIRelinks
+        field refresh_ms LastRefreshUptimeMS
+        field status_ms UCSIStatusUptimeMS
+        data=$battery
+        field external AppleRawExternalConnected bool
+        field charging IsCharging bool
+        field adapter_w AdapterDetails.Watts
+        field input_mv PowerTelemetryData.SystemVoltageIn
+        field input_ma PowerTelemetryData.SystemCurrentIn
+        field input_w PowerTelemetryData.SystemPowerIn
+    } | awk '
+        {
+            key=$1
+            v=$2
+            if (v=="true") v=1
+            if (v=="false") v=0
+            if (NF!=2 || v !~ /^-?[0-9]+$/ || v+0 > 9007199254740991) v="unknown"
+            else if (key=="ucsi_error") {
+                if (v+0 < -2147483648 || v+0 > 4294967295) v="unknown"
+                else if (v+0 >= 2147483648) v=sprintf("%.0f",v-4294967296)
+            } else if (v+0 < 0) v="unknown"
+            value[key]=v
+            if (key!="refresh_ms" && key!="status_ms") order[++n]=key
+        }
+        END {
+            age="unknown"
+            if (value["status_ms"]+0>0 && value["refresh_ms"]+0>=value["status_ms"]+0)
+                age=sprintf("%.0f",value["refresh_ms"]-value["status_ms"])
+            if (value["contract_known"]!="1")
+                value["contract_mv"]=value["contract_ma"]="unknown"
+            if (value["telemetry_valid"]!="1" || value["external"]!="1" ||
+                value["input_mv"]+0<=0 || value["input_ma"]+0<=0 || value["input_w"]=="unknown")
+                value["input_w"]="unknown"
+            else value["input_w"]=sprintf("%.3f",value["input_w"]/1000)
+            for (i=1; i<=n; i++) print order[i] "=" value[order[i]]
+            print "ucsi_age_at_refresh_ms=" age
+            if (value["channel_up"]=="unknown" && value["external"]=="unknown") exit 2
+        }'
+    exit 0
+fi
+
 # Capture before starting the individual plutil processes. These reads are sequential.
 thermal=$(snapshot Sm8750Thermal) || thermal=
 policy=$(snapshot Sm8750Policy) || policy=
 battery=$(snapshot AppleSmartBattery) || battery=
 sleep_status=$(sleep_fields snapshot)
-
-field() {
-    value=$(printf '%s' "$data" | plutil -extract "0.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
-    printf '%s %s\n' "$1" "${value:-unknown}"
-}
 
 {
     data=$thermal
