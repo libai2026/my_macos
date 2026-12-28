@@ -110,9 +110,35 @@ sh pad-thermal --standby
 | `usb_wakes` 在空口反复增加 | 对照外设与电源变化，参考 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787)。`power_key_wakes`、`lid_wakes`、`volume_down_wakes`、`timer_wakes`、`irq_wakes` 和 `keyboard_wakes` 分别统计电源键、开盖、音量减、定时器、其他中断和键盘。主动唤醒也计入。 |
 | `sleep_ms` 较长，`cxsd_ms` 和 `ddr_ms` 却很短 | 后两项是 RPMh 记录的 CX 电源域和内存低功耗状态累计时长增量，另列 `aosd_ms`。可作为检查深层省电状态的线索。各项可重叠，也涵盖锁屏前和唤醒后的活动，不能相加或直接换算成功耗。 |
 
-休眠未启用、主要计数缺失、倒退或与尝试次数不符时，脚本退出 2，不输出区间结果。可选 RPMh 时长读不到或倒退时单项显示 `unknown`。脚本不测电流，不能定位具体耗电应用。
+休眠未启用、主要计数缺失、倒退或与尝试次数不符时，脚本退出 2，不输出区间结果。每个 RPMh 域同时报告进入次数（`aosd_entries`、`cxsd_entries`、`ddr_entries`）和时长。任一读数缺失、重复或回退，该域的两项都显示 `unknown`，其他域仍可对照。例如进入次数从 5 变成 4 时，累计时长从 1.999 秒变为 2.500 秒也不能报告新增 501 毫秒。脚本不测电流，不能定位具体耗电应用。
 
 上游 v1.0.0 的 [XNU 休眠入口和报告](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0062-k27-sm8750-sleep-1-macOS-s-system-sleep-as-suspend-to.patch#L1031-L1037)分别维护尝试次数和累计时长。[取消路径](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch#L162-L173)在次数增加之后执行。脚本读取唤醒结果中的 `cancelled`，不重复加上驱动的取消请求或被拒次数。[RPMh 统计](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L328-L371)已由内核换算为秒和毫秒。
+
+### 深睡条件与取消请求
+
+- `llcc_reads` 和 `llcc_reserved` 分别统计内核实时检查 LLCC 缓存保留条件的次数和其中满足条件的次数。若前者大于后者，说明至少一次读取时不满足该条件。驱动映射不可用也可能出现这种结果。两项均为零表示没有新增检查。只提供静态启动读数或计数不一致时显示 `unknown`。
+- `driver_cancel_refused` 统计[内核拒绝的取消请求](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-honour-a-driver-s-sleep-cancel-without-a-boot-argument.patch#L86-L96)，例如请求到达时取消窗口已关闭。它不会增加 `sleep_cancelled` 或任何唤醒计数。
+
+[默认配置](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/tools/build#L1082-L1102)将正常空闲上限设为 cl5，系统休眠上限设为 ss3，并启用 LLCC 实时检查。内核在[准备休眠及评估 ss3 时](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0064-k27-sm8750-llcc-island-live-1-and-sm8750-sleep-cancel-1.patch#L452-L467)都可能检查缓存条件，不能将读数直接换算成深睡次数。
+
+### 离线核对每次唤醒
+
+若已有同一次开机的纯文本内核日志，可在电脑上用 [sleep-wakes.py](../scripts/sleep-wakes.py) 分析。无需连接平板或重新采集。用 `-` 代替文件名可从标准输入读取。
+
+```sh
+python3 scripts/sleep-wakes.py sleep.log
+```
+
+只汇总 [v1.0.0 的完整唤醒行](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch#L187-L209)。不回显原文、时间戳、路径或休眠序号。
+
+| 字段 | 如何解读 |
+| --- | --- |
+| `completed`、`wake_reasons`、`wake_irqs` | 每条完成记录计一次。仅在最终原因为中断时按编号汇总，不能单凭编号认定某个外设有故障。 |
+| `sleep_activity` | 分列轮询、处理器间中断、伪中断和 IPCC 活动。[RTC 看门狗维护](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch#L153-L165)可以计入轮询。内核处理 IPCC 信号后可继续休眠。 |
+| `by_level_limit` | 按本次休眠上限分组。`sleep_ms` 是该组完整休眠时长之和。`entries`、`denied`、`rejected` 仅统计引导核对应档位。`cycles_without_entry` 记录该档进入次数为零的周期，其他较浅档仍可能生效。 |
+| `sequence_gaps` | 相邻完成记录之间跳过的序号数。中止、取消或缺日志都能造成间隔。不能补推缺失的原因和时长。 |
+
+例如两条合成记录分别由 USB 和中断 274 唤醒，各记录 4 次 IPCC 活动。结果为 2 次唤醒和 8 次 IPCC 活动。无法识别的唤醒行、重复或倒序的序号会导致退出码 2，不输出部分统计。日志不包含可靠的开机标识，也无法检测首尾丢失。
 
 ## 唤醒前后逐核对照
 
@@ -135,6 +161,8 @@ python3 scripts/cpu-idle.py before.txt after.txt
 [UFS 请求](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/ufs/UfsCpuQos.h)和[超级闪充电荷泵](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/board/erhai/pump/ErhaiPumpCpuHold.h)都可以把 CPU 空闲退出延迟约束到 44 微秒。内核报告所有请求中的最小值。两个请求同时存在时，其中一个释放后仍可显示 44。SCM 调用可以临时将上限收紧到 1 微秒。充电驱动的 `charge_cpu_assertion` 则影响系统能否入睡，和这里的空闲退出延迟分开判断。
 
 [主机回放](../tests/power/run-idle)编译固定内核补丁中的请求分配和释放代码，使用实际 UFS 和电荷泵头文件，以模拟时钟替代硬件。两种申请顺序、两种释放顺序分别对照正常计时与睡眠清理，共八组。第二次存储操作结束后重新计满 10 毫秒，旧回调不会提前释放。模拟睡眠则立即归还，检查迟到的回调不会再申请。另测全部请求槽占满后恢复。临时删掉 UFS 的释放调用时，剩余请求数量断言会失败。
+
+回放按 XNU 补丁清单重建两个选档策略头，将实际请求上限交给内核函数。模拟所有核心空闲、期限充足、缓存已保留，系统休眠上限为 ss3。44 微秒低于两簇进入 ret 所需的退出延迟门槛（129 和 130 微秒），两簇只能选择 wfi。上限为 129 微秒时，能效核可以选择 ret，性能核仍选 wfi。最后一项限制释放后，两簇都可选 ss3。缓存条件不足则回退至 cl5。把测试输入临时改为始终无限制会触发断言。
 
 这项测试没有运行真实中断、调度器或充电握手，也没有重建 XNU。没有证据表明应移除 44 微秒限制或关闭充电监督。
 

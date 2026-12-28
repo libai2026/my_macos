@@ -72,7 +72,7 @@ Linux 组合测试和两组逐项补丁检查并行运行。预览与安装环�
 
 ## 发热与待机耗电
 
-见[发热与待机耗电排查](docs/thermal.md)。已经安装项目版 macOS 的设备可以用 [pad-thermal](scripts/pad-thermal) 只读查看各测点温度、功耗、低电量模式和 USB 唤醒次数。用 `sh pad-thermal --standby` 对照锁屏前后的休眠时长、取消次数和唤醒来源。用 [pad-gpu](scripts/pad-gpu) 对比播放和暂停后的 GPU 忙时，`--idle` 会先静置 5 秒。无需为了排查而刷机。
+见[发热与待机耗电排查](docs/thermal.md)。已经安装项目版 macOS 的设备可以用 [pad-thermal](scripts/pad-thermal) 只读查看各测点温度、功耗、低电量模式和 USB 唤醒次数。用 `sh pad-thermal --standby` 对照锁屏前后的休眠时长、取消次数和唤醒来源。已有内核日志可用 [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 区分最终唤醒和休眠期间的中断活动。用 [pad-gpu](scripts/pad-gpu) 对比播放和暂停后的 GPU 忙时，`--idle` 会先静置 5 秒。无需为了排查而刷机。
 
 ## 已安装 macOS 后核对版本
 

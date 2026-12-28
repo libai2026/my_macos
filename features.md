@@ -31,7 +31,8 @@
 | GPU 休眠等待 · implemented | 上游 v1.0.0 在访问失败时复用正常退出通知，避免计数已归零仍等到超时。 | 模拟电源状态切换。请求 GX 失败的并发时序与真机耗时待测。 |
 | 手写笔休眠供电 · implemented | 上游 v1.0.0 在升压请求未完成时排队释放，沿用原有超时。 | 主机模拟串行应答，未测实际供电和待机电流。 |
 | 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 报告机型是 OPD2413。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
-| 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源和 RPMh 时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
+| 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源、LLCC 条件和 RPMh 次数与时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
+| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列休眠期间的活动和引导核选档计数。 | 仅核对 v1.0.0 格式和合成日志，无法确定缺失记录的原因或实际驻留时间。 |
 | 温控降频对照 · implemented | [pad-thermal](docs/thermal.md) 分列 CPU 两簇和 GPU 的降频档位、温控与策略上限，临界时隐藏阈值占位和旧读数。 | 合成读数验证解析。一次采样无法证明硬件已执行限频。 |
 | 温控与省电回归 · implemented | GitHub 在 Linux 运行传感器通道、调频、GPU 档位、节能策略和通知测试。在 macOS 使用系统 plutil 解析合成样本。 | 验证逻辑与解析，不测量真实温度、功耗或睡眠时长。 |
 | 电源状态回归 · implemented | 在 GitHub 上用 ASan 与 UBSan 运行上游 power-source 测试 | 验证合成事件下的发布频率和状态转换，未调整驱动或充电参数。 |
@@ -92,6 +93,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-29 修复 RPMh 进入次数回退时误报时长，补充 LLCC 条件、取消拒绝、离线唤醒统计和两簇 CPU 选档回放。
 
 - 2026-12-29 新增远控 CPU 快照和两组硬件行为回放。逐项补丁检查按 11 项与 13 项拆分并行，保留完整组合测试。
 
