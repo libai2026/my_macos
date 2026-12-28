@@ -2,6 +2,7 @@
 // Deterministic callback order, with microseconds as virtual clock ticks.
 #include "ErhaiPumpCpuHold.h"
 #include "UfsCpuQos.h"
+#include "sm8750_s2idle_policy.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -35,10 +36,62 @@ struct ClockPort {
     void unlock() { assert(locked); locked = false; }
 };
 
+// Use the kernel's level selectors with one microsecond per tick. The last
+// idle CPU has enough time to let the entire domain enter ss3 unless noted.
+void expectLevel(const sm8750_pm_state *table, int expected, unsigned reads,
+                 bool reserved = true, uint64_t deadline = 20000, int max = 3) {
+    uint64_t residency[SM8750_PM_LEVELS];
+    uint8_t disabled[SM8750_PM_LEVELS]{};
+    for (int i = 0; i < SM8750_PM_LEVELS; ++i) residency[i] = table[i].residency_us;
+    sm8750_pm_pick pick{};
+    pick.table = table;
+    pick.residency = residency;
+    pick.disabled = disabled;
+    pick.max = max;
+    pick.until = pick.cluster_until = pick.all_until = deadline;
+    pick.latency_us = sm8750_latency_us;
+    pick.cluster_mask = table == sm8750_pm_states_e ? 0x3f : 0xc0;
+    pick.idle = pick.all_mask = 0xff;
+    struct Island { bool reserved; unsigned reads; } island{reserved, 0};
+    auto probe = [](void *data) {
+        auto &state = *static_cast<Island *>(data);
+        ++state.reads;
+        return state.reserved;
+    };
+    uint32_t param = 0;
+    int level = sm8750_pm_pick_cpu(&pick);
+    if (level) level = max >= 3 ? sm8750_pm_pick_domain_island(&pick, &param, probe, &island)
+                                : sm8750_pm_pick_domain(&pick, &param);
+    assert(level == expected && param == table[expected].param && island.reads == reads);
+}
+
 void expectLimit(uint32_t expected, unsigned count) {
     unsigned active = 0;
     for (auto slot : sm8750_latency_slot) active += slot != 0;
     assert(!kernelLocked && sm8750_latency_us == expected && active == count);
+    for (auto table : {sm8750_pm_states_e, sm8750_pm_states_p}) {
+        if (expected == 44 || expected == 1) expectLevel(table, 0, 0);
+        if (expected == UINT32_MAX) expectLevel(table, 3, 1);
+    }
+}
+
+void boundaries() {
+    ClockPort port;
+    for (auto table : {sm8750_pm_states_e, sm8750_pm_states_p}) {
+        for (int level = 1; level <= 3; ++level) {
+            int handle = port.hold(table[level].exit_us - 1);
+            expectLevel(table, level - 1, 0);
+            port.release(handle);
+            handle = port.hold(table[level].exit_us);
+            expectLevel(table, level, level == 3);
+            port.release(handle);
+            expectLevel(table, level - 1, 0, true, table[level].residency_us - 1);
+            expectLevel(table, level, level == 3, true, table[level].residency_us);
+        }
+        expectLevel(table, 2, 1, false); // Missing LLCC reservation.
+        expectLevel(table, 2, 0, true, 20000, 2); // Ordinary idle cap.
+    }
+    expectLimit(UINT32_MAX, 0);
 }
 
 void overlap(bool pumpFirst, bool releasePumpFirst, bool sleep) {
@@ -107,6 +160,8 @@ void fullTable() {
     ufsCpuQosEnd(port, ufs);
     assert(!pump.active() && ufs.handle < 0 && !port.deadline);
     expectLimit(129, SM8750_LATENCY_SLOTS);
+    expectLevel(sm8750_pm_states_e, 1, 0);
+    expectLevel(sm8750_pm_states_p, 0, 0);
     for (auto handle : holds) port.release(handle);
     expectLimit(UINT32_MAX, 0);
     pump.sync(port, true);
@@ -122,5 +177,7 @@ int main() {
             for (bool sleep : {false, true})
                 overlap(pumpFirst, releaseFirst, sleep);
     fullTable();
+    boundaries();
+    std::puts("idle: E/P latency, residency and LLCC boundaries passed");
     std::puts("idle: 8 UFS/pump orderings, nested latency and slot exhaustion passed");
 }
