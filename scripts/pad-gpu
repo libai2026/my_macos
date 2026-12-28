@@ -66,6 +66,9 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         awake=total-delta[12]
         printf "gpu_accounted_ms=%.0f\ngpu_busy_pct=%.2f\ngpu_asleep_pct=%.2f\n", total, delta[2]/(10*total), 100*delta[12]/total
         printf "gpu_submits=%.0f\n", delta[6]
+        printf "gpu_bursts=%.0f\n", delta[8]
+        if (delta[6]) printf "gpu_busy_us_per_submit=%.2f\n", delta[2]/delta[6]
+        else print "gpu_busy_us_per_submit=unknown"
         printf "gpu_submits_per_s=%.2f\ngpu_vote_ge_967_mhz_pct=%.2f\n", 1000*delta[6]/total, 100*high/total
         if (awake) printf "gpu_awake_vote_mhz=%.2f\n", weighted/awake
         else print "gpu_awake_vote_mhz=unknown"

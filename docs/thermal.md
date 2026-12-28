@@ -128,5 +128,6 @@ sh pad-gpu --idle
 - `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各频率的增量毫秒数。bin 1 有两个 1050 MHz 档位，先逐档检查计数，再合并为一行。
 - `gpu_vote_ge_967_mhz_pct` 是请求至少 967 MHz 的时间占全部计入时间的百分比，含休眠时间。967 MHz 仅用于与 #929 对照。最高档低于该值时结果恒为零。
 - `gpu_submits` 是提交次数，`gpu_submits_per_s` 按计入时长换算为每秒提交次数。多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
+- `gpu_bursts` 统计提交间隔达到[默认 80 ms](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h#L44) 后开始的新一轮工作。它不能当作休眠唤醒次数。`gpu_busy_us_per_submit` 是区间忙时微秒数除以提交数，无提交时为 `unknown`。跨采样边界的工作会影响比值，无法据此确定某一帧的耗时。
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。

@@ -52,6 +52,7 @@ esac''')
     def test_interval_separates_busy_time_sleep_and_votes(self):
         self.assertEqual(self.sample(), dict(
             gpu_accounted_ms='10000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
+            gpu_bursts='4', gpu_busy_us_per_submit='4087.72',
             gpu_submits='627', gpu_submits_per_s='62.70', gpu_vote_ge_967_mhz_pct='80.00',
             gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
             gpu_vote_967_mhz_ms='5000', gpu_vote_1100_mhz_ms='3000'))
@@ -95,9 +96,11 @@ esac''')
         self.assertEqual(got['gpu_asleep_pct'], '100.00')
         self.assertEqual(got['gpu_awake_vote_mhz'], 'unknown')
         self.assertEqual(got['gpu_busy_pct'], '0.00')
+        self.assertEqual(got['gpu_bursts'], '0')
+        self.assertEqual(got['gpu_busy_us_per_submit'], 'unknown')
 
     def test_reset_missing_level_changed_table_and_bad_data(self):
-        for last in (FIRST, 'none', LAST.replace('750', '0'), LAST.replace('3600', '1'),
+        for last in (FIRST, 'none', LAST.replace('750', '0'), LAST.replace('bursts 7', 'bursts 2'), LAST.replace('3600', '1'),
                      LAST.replace('967:', '960:'), LAST.replace('967:', '342:'),
                      LAST.replace('6063000', '16063000'), LAST.rsplit(' ', 1)[0],
                      LAST.replace('low_submits', 'PRIVATE'), LAST + '\nPRIVATE',

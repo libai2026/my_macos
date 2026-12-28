@@ -19,7 +19,7 @@ struct Scenario {
     Desk::Load load;
     std::string_view pattern; // One character per refresh, 1 requests a frame.
     unsigned expected, warmMs=2000, sampleMs=10000;
-    bool extra=false;
+    unsigned extraPeriod=0, expectedExtra=0;
 };
 
 static Result replay(const Scenario &scene, uint32_t ceiling=0)
@@ -50,7 +50,7 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
         const auto end=gEnv.now+uint64_t(ms)*1000000;
         while(gEnv.now<end) {
             const auto refresh=gEnv.now/Desk::Refresh;
-            const bool insert=scene.extra && refresh%44==1;
+            const bool insert=scene.extraPeriod && refresh%scene.extraPeriod==1;
             const bool draw=phase==Drag || insert || scene.pattern[refresh%scene.pattern.size()]=='1';
             Stats *stats=phase==Warm?nullptr:phase==Drag?&animation:insert?&added:&normal;
             const auto &load=phase==Drag?drag:scene.load;
@@ -92,8 +92,10 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
         if(i && levels[i-1].khz>=967000)high+=ns;
     }
     CHECK(total>0 && normal.shown>0);
-    CHECK(normal.requested==scene.expected && added.requested==(scene.extra?27u:0u));
+    CHECK(normal.requested==scene.expected && added.requested==scene.expectedExtra);
     CHECK(!normal.skipped && !added.skipped);
+    if(scene.extraPeriod==18)
+        CHECK(normal.shown==scene.expected && added.shown==scene.expectedExtra && !added.missedFirst);
     Result result{desk.fps(),desk.mhz(),100.*high/total,100.*(after.busyNs-before.busyNs)/total,0,0,normal.missedFirst};
     const auto count=dcvs.submissions()-submits;
     CHECK(count==normal.requested+added.requested);
@@ -113,7 +115,7 @@ int main()
 {
     // 4.1 M cycles is an estimate in #929. The phase and extra work are hypotheses.
     const Desk::Load video{.kcycles=4100,.startMs=3.5};
-    const Scenario extra{"redraw",video,"10",600,2000,10000,true};
+    const Scenario extra{"redraw",video,"10",600,2000,10000,44,27};
     const auto steady=replay({"steady",video,"10",600});
     const auto mixed=replay(extra);
     const auto capped=replay(extra,525000);
@@ -122,6 +124,9 @@ int main()
     const auto uneven=replay({"2-2-1",video,"10101",720});
     const auto fixed=replay({"fixed",{.kcycles=1000,.fixedMs=7.5},"10",300,1500,5000});
     const auto late=replay({"offset",{.kcycles=500,.fixedMs=6,.startMs=4.5},"10",300,1500,5000});
+    // Nine video frames between redraws can just qualify for a relaxed deadline.
+    const auto frequent=replay({"redraw18",video,"10",300,1500,5000,18,33});
+    CHECK(frequent.missedFirst==0);
     CHECK(steady.fps>59 && steady.fps<61 && steady.highPct==0);
     CHECK(mixed.fps>62 && mixed.fps<64);
     CHECK(capped.mhz<=525 && low.mhz<=342 && capped.highPct==0 && low.highPct==0);
@@ -129,7 +134,7 @@ int main()
     CHECK(alternating.missedFirst==0 && uneven.missedFirst==0);
     CHECK(mixed.missedFirst<=271);
     // The 30th and 120th requests can only appear after the measurement ends.
-    for(const auto &r:{steady,mixed,alternating,uneven,fixed,late})
+    for(const auto &r:{steady,mixed,alternating,uneven,fixed,late,frequent})
         CHECK(r.firstDrag==29 && r.drag==119);
     CHECK(capped.firstDrag<steady.firstDrag && low.firstDrag<steady.firstDrag);
 }
