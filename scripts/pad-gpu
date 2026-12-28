@@ -47,7 +47,7 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         for (i=12; i<=NF; ++i) {
             if (split($i,p,":")!=2 || !counter(p[1]) || !counter(p[2])) invalid()
             mhz=p[1]+0
-            if ((i==12 && mhz!=0) || (i>12 && mhz<=freq[i-1]) ||
+            if ((i==12 && mhz!=0) || (i>12 && (!mhz || mhz<freq[i-1])) ||
                 (NR==2 && (mhz!=freq[i] || p[2]+0<base[i]))) invalid()
             freq[i]=mhz
             delta[i]=p[2]-base[i]
@@ -59,13 +59,22 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         for (i=12; i<=fields; ++i) {
             total+=delta[i]
             weighted+=freq[i]*delta[i]
+            # Compare with issue #929 using all accounted time, including level zero.
+            if (freq[i]>=967) high+=delta[i]
         }
         if (!total || delta[2]>total*1000) exit 1
         awake=total-delta[12]
         printf "gpu_accounted_ms=%.0f\ngpu_busy_pct=%.2f\ngpu_asleep_pct=%.2f\n", total, delta[2]/(10*total), 100*delta[12]/total
         printf "gpu_submits=%.0f\n", delta[6]
+        printf "gpu_submits_per_s=%.2f\ngpu_vote_ge_967_mhz_pct=%.2f\n", 1000*delta[6]/total, 100*high/total
         if (awake) printf "gpu_awake_vote_mhz=%.2f\n", weighted/awake
         else print "gpu_awake_vote_mhz=unknown"
-        for (i=13; i<=fields; ++i)
-            printf "gpu_vote_%.0f_mhz_ms=%.0f\n", freq[i], delta[i]
+        # Bin 1 ends in two 1050 MHz levels. Diff each counter before grouping.
+        for (i=13; i<=fields; ++i) {
+            ms+=delta[i]
+            if (i==fields || freq[i]!=freq[i+1]) {
+                printf "gpu_vote_%.0f_mhz_ms=%.0f\n", freq[i], ms
+                ms=0
+            }
+        }
     }' || unavailable

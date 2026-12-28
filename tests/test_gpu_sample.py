@@ -44,13 +44,42 @@ esac''')
         self.assertNotIn('PRIVATE', run.stdout + run.stderr)
         if code:
             self.assertEqual(run.stdout, '')
-        return dict(line.split('=') for line in run.stdout.splitlines())
+        lines = run.stdout.splitlines()
+        values = dict(line.split('=') for line in lines)
+        self.assertEqual(len(lines), len(values), 'duplicate metric name')
+        return values
 
     def test_interval_separates_busy_time_sleep_and_votes(self):
         self.assertEqual(self.sample(), dict(
             gpu_accounted_ms='10000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
-            gpu_submits='627', gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
+            gpu_submits='627', gpu_submits_per_s='62.70', gpu_vote_ge_967_mhz_pct='80.00',
+            gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
             gpu_vote_967_mhz_ms='5000', gpu_vote_1100_mhz_ms='3000'))
+
+    def test_bin1_preserves_two_independent_1050_mhz_levels(self):
+        # ErhaiGpuInputs.h bin 1 has two different GMU indices at the same frequency.
+        levels = (0, 160, 222, 342, 389, 443, 525, 607, 660, 734, 832, 900, 967, 1050, 1050)
+        prefix = FIRST.split('ms_at_mhz')[0] + 'ms_at_mhz '
+        def report(counts):
+            return prefix + ' '.join(f'{mhz}:{ms}' for mhz, ms in zip(levels, counts))
+        first = report([0]*13 + [200, 900])
+        last = report([0]*12 + [1000, 4200, 5900])
+        got = self.sample(last, first)
+        self.assertEqual(got['gpu_vote_1050_mhz_ms'], '9000')
+        self.assertEqual(got['gpu_accounted_ms'], '10000')
+        self.assertEqual(got['gpu_awake_vote_mhz'], '1041.70')
+        self.assertEqual(got['gpu_vote_ge_967_mhz_pct'], '100.00')
+        # The combined total grows even though one individual counter reset.
+        self.sample(report([0]*13 + [199, 10900]), first, code=2)
+
+    def test_rates_follow_accounted_time_not_sleep_command(self):
+        got = self.sample(FIRST.replace('123 bursts', '133 bursts').replace('342:2000', '342:4000'))
+        self.assertEqual(got['gpu_submits_per_s'], '5.00')
+        self.assertEqual(got['gpu_vote_ge_967_mhz_pct'], '0.00')
+
+    def test_zero_or_descending_active_frequencies_are_rejected(self):
+        for bad in ('0:', '160:'):
+            self.sample(LAST.replace('967:', bad), FIRST.replace('967:', bad), code=2)
 
     def test_idle_waits_before_both_samples_without_polling(self):
         standard = self.sample()
