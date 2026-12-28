@@ -1,0 +1,112 @@
+From 789da6cd595fd87d244a5658eecc8091eb34ef2f Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:09:53 +0800
+Subject: [PATCH] bluetooth: retry pending RX immediately only if the FIFO fits
+
+With four bytes free and eight waiting, portPoll leaves the FIFO intact
+but the worker treats any free byte as a reason to retry without sleeping.
+Share the whole-snapshot test, including the last partial word, and leave
+unrelated work, IRQ wakeups and the existing backpressure delay alone.
+
+Exercise the worker predicate before and after the same portPoll calls.
+The zero-backpressure report in #1005 does not establish this cause.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/bluetooth/BtBringup.h               | 10 ++++++++--
+ drivers/soc/bluetooth/Sm8750Bluetooth.cpp       |  5 ++---
+ drivers/soc/bluetooth/tests/bt_bringup_host.cpp | 16 ++++++++++++++++
+ 3 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
+index 737f342a..7a064889 100644
+--- a/drivers/soc/bluetooth/BtBringup.h
++++ b/drivers/soc/bluetooth/BtBringup.h
+@@ -231,6 +231,13 @@ inline void portFeed(Port &p, const uint8_t *bytes, size_t n)
+   });
+ }
+ 
++// GENI reserves one complete FIFO snapshot. The worker can retry immediately
++// only when portPoll could take that same snapshot.
++inline bool portCanPoll(const Port &p, const RxStatus &rs)
++{
++  return rs.words && (!p.raw || (p.rawHave <= p.rawCap && rxBytes(rs) <= p.rawCap - p.rawHave));
++}
++
+ // Pops what the RX FIFO holds. Returns the bytes taken.
+ inline size_t portPoll(Port &p)
+ {
+@@ -239,8 +246,7 @@ inline size_t portPoll(Port &p)
+   if (!rs.words) return 0;
+   // A raw owner must make room before popping any FIFO word. The GENI's hardware RFR
+   // watermark holds the controller while the owner's downstream byte FIFO is full.
+-  const size_t bytes = size_t(rs.words) * 4 - (rs.last ? 4 - rs.lastBytes : 0);
+-  if (p.raw && (p.rawHave > p.rawCap || bytes > p.rawCap - p.rawHave)) {
++  if (!portCanPoll(p, rs)) {
+     ++p.backpressurePolls;
+     return 0;
+   }
+diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+index 2f9cb246..69aa2e6b 100644
+--- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
++++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+@@ -1396,13 +1396,12 @@ void Sm8750Bluetooth::run()
+                         !txWork && !fShim->hasDrainableRx() && !drainPending;
+       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
+       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
+-                         (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
++                         portCanPoll(gB.port, decodeRxStatus(detail::seRd(gB.port, kRxFifoStatus)));
+       // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
+       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
+                              fShimRxDelivered != shimBefore || txWork ||
+                              fWant || fPowerRequest || fSuspended ||
+-                             fUartIrq.wake.load() != obs ||
+-                             (rxNow && gB.port.rawHave < gB.port.rawCap));
++                             fUartIrq.wake.load() != obs || rxNow);
+     }
+     if (!slept) {
+       IOLockUnlock(fLock);
+diff --git a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+index 23dfd8e8..b29ab591 100644
+--- a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
++++ b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+@@ -716,23 +716,39 @@ static void testRawBackpressure()
+   uint8_t capture[64] = {};
+   gB.port.raw = capture;
+   gB.port.rawCap = sizeof capture;
++  const auto canPoll = [] {
++    return portCanPoll(gB.port, decodeRxStatus(detail::seRd(gB.port, kRxFifoStatus)));
++  };
++  CHECK(!canPoll());
+   gB.port.rawHave = sizeof capture - 4;
+   const uint8_t acl[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
+   for (uint8_t byte : acl) b.rxFifo.push_back(byte);
+   const uint64_t received = gB.port.rxBytes;
++  // Four free bytes were enough to spin the worker, but not to receive this packet.
++  CHECK(!canPoll());
+   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == sizeof acl);
++  CHECK(!canPoll());
+   CHECK(gB.port.rawHave == sizeof capture - 4 && gB.port.backpressurePolls == 1);
+   gB.port.rawHave = sizeof capture - sizeof acl;
++  CHECK(canPoll());
+   CHECK(portPoll(gB.port) == sizeof acl && b.rxFifo.empty());
+   CHECK(gB.port.rawHave == sizeof capture && !memcmp(capture + sizeof capture - sizeof acl, acl, sizeof acl));
+   CHECK(gB.port.rxBytes == received + sizeof acl && gB.port.droppedPackets == 0);
+   // Include a last partial word in the reservation calculation.
+   b.rxFifo.push_back(0x04); b.rxFifo.push_back(0x10); b.rxFifo.push_back(0x01);
++  CHECK(!canPoll());
+   CHECK(portPoll(gB.port) == 0 && b.rxFifo.size() == 3);
++  gB.port.rawHave = sizeof capture + 1;
++  CHECK(!canPoll());
++  gB.port.rawHave = sizeof capture - 2;
++  CHECK(!canPoll());
+   gB.port.rawHave = sizeof capture - 3;
++  CHECK(canPoll());
+   CHECK(portPoll(gB.port) == 3 && b.rxFifo.empty());
++  CHECK(!canPoll());
+   CHECK(capture[61] == 4 && capture[62] == 0x10 && capture[63] == 1);
+   gB.port.raw = nullptr;
++  CHECK(portCanPoll(gB.port, decodeRxStatus(1)));
+   gB.port.rawHave = 0;
+   safeOff(gB, hw, options(3));
+ }
