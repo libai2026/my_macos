@@ -22,17 +22,25 @@ concurrency:
 
 jobs:
   thermal-snapshot:
-    # The shell fixtures use system plutil and awk. They do not compile tablet binaries.
+    # The shell fixtures use system plutil and awk. Compile the macOS callers without launching them.
     runs-on: macos-15-intel
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          submodules: true
           persist-credentials: false
       - name: Check synthetic thermal snapshots and standby intervals on macOS
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
+      - name: Compile the battery telemetry and pen callbacks for arm64e
+        working-directory: upstream
+        run: |
+          git apply ../patches/0042-bench-temperature.patch ../patches/0043-pen-disconnect.patch
+          flags=(-target arm64e-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -O2 -Wall -Wextra -Werror)
+          xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/bench/erhai-bench.c -o "$RUNNER_TEMP/bench.o"
+          xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -91,7 +99,7 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
-      - name: Check GPU and video patches with their upstream host tests
+      - name: Check GPU, video and userland patches with their upstream host tests
         run: |
           tree="$RUNNER_TEMP/gpu-review"
           git -C upstream worktree add --quiet --detach "$tree" HEAD
@@ -106,6 +114,8 @@ jobs:
           check_patch 0039-gpu-vote-snapshots gpu-votes
           check_patch 0040-video-input-demand video-input-demand
           check_patch 0041-video-queued-peak video-queued-peak
+          check_patch 0042-bench-temperature upstream-0042-0045
+          check_patch 0043-pen-disconnect upstream-0042-0045
       - name: Replay video cadence and the transition to animation under ASan and UBSan
         run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures
@@ -188,6 +198,7 @@ jobs:
             TabletFlows.test_a_full_install_keeps_the_tablets_debug_channel \
             TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
             TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on \
+            TabletFlows.test_failed_store_readback_leaves_assembly_pending \
             TabletFlows.test_a_stop_after_every_write_resumes \
             TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
             TabletFlows.test_update_rehooks_boot_a_with_the_installer_boot_version \

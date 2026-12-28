@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前三十份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前三十四份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -34,6 +34,12 @@
 | 0039 | 本仓独立实现 · [GPU 档位快照](../docs/gpu-votes.md) | 依赖 0038。并发读写时成对传递 GPU 和内存总线档位，验证休眠唤醒及故障恢复。 |
 | 0040 | 本仓独立实现 · [视频解码负载](../docs/video-input-demand.md) | 输入槽或帧额度用尽时，未接纳的重试不计入解码负载。验证选档和第二路会话准入。 |
 | 0041 | 本仓独立实现 · [解码输入峰值](../docs/video-queued-peak.md) | 依赖 0040。按仍占用的输入槽估算负载，验证乱序归还与大小包交替时的选档。 |
+| 0042 | Celestite-lu · [#918](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/918) · [dd10ed54](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/dd10ed544aa3ab6383d9b49aabe1fc8424bda17e) | 修正 macOS 基准工具两次电池温度采样的单位与符号。 |
+| 0043 | percyHu1997 · [#927](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/927) · [5ec801dc](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5ec801dc4309d73a95984e16c7938a4d06d779b4) | 手写笔断连后撤销使用中信号，让面板服务恢复之前的刷新率选择。 |
+| 0044 | percyHu1997 · [#932](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/932) · [fc9ea6e0](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/fc9ea6e06e7a064c33acf0f919611e13dc09ab69) | 触屏重装时保存本轮菜单和设备文件，续装不再沿用上次的副本。 |
+| 0045 | John962-65 · [#936](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/936) · [9b3eed35](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/9b3eed355132f686d62726297a1edfd74a44ad88) | 原地组装系统盘时检查元数据的写入长度和回读结果，异常时停止。 |
+
+[0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
 迁移到 v1.0.0 时移除 0017、0019、0033、0034、0036、0037。上游已包含对应代码和回归，见[本次迁移记录](../docs/upstream-1.0.0.md)和[上次升级记录](../docs/upstream-0.17.0.md)。
 
@@ -58,8 +64,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0042-installer-ui.patch
-git add patches/0042-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0046-installer-ui.patch
+git add patches/0046-installer-ui.patch
 git diff --cached --stat
 ```
 
