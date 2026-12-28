@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+# Compile the actual slot allocator from the pinned k27 patch. Fail on a
+# missing or ambiguous source instead of silently using a copied model.
+python3 - > "$out/latency.inc" <<'PY'
+from pathlib import Path
+patch, = Path("kernel/patches").glob("xnu-*/sm8750/k27/0061-*-cpuidle-*.patch")
+source = patch.read_text()
+
+def section(start, end):
+    _, body = source.split('\n+' + start)
+    body, _ = body.split('\n+' + end)
+    for line in body.strip('\n').splitlines():
+        if not line.startswith('+'):
+            raise ValueError("latency section no longer contiguous")
+        print(line[1:])
+
+section("/* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */",
+        "static _Atomic uint32_t sm8750_latency_us")
+section("/* ---- latency holds ---- */", "/* ---- the report ---- */")
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -Idrivers/soc/ufs -Idrivers/board/erhai/pump -Idrivers/soc/power \
+    "$here/idle.cpp" -o "$out/idle"
+"$out/idle"
