@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+dp=drivers/soc/dp
+python3 "$dp/dp-phy-tables.py" header "$dp" "$out/DpQmpTables.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$dp" -Idrivers/common/include -I"$out" "$here/displayid.cpp" -o "$out/displayid"
+"$out/displayid"
