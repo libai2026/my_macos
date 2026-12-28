@@ -1,0 +1,57 @@
+From 0486d063bce0c634c44198922ce2603d5af632e9 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:24:00 +0800
+Subject: [PATCH] video: use the encoder guest deadline when waiting for
+ replies
+
+Efds and Eemt start the guest timer before enqueueing. Queue backpressure
+can consume most or all of that interval. Starting a new timeout after
+sending keeps the worker waiting after the receiver rejects late replies.
+
+Check expiration alongside the reply under the session lock and wait for
+the earlier of the original deadline and native progress. An answer already
+accepted by the receiver still counts when the worker runs late.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp b/drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp
+index 178a8bcf..277fe297 100644
+--- a/drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp
++++ b/drivers/soc/video/vt/Sm8750VideoVTEncHost.cpp
+@@ -43,7 +43,6 @@ constexpr int kEncodeMalfunction = -12911;
+ constexpr int kEncoderBusy = -12915; // kVTVideoEncoderNotAvailableNowErr
+ 
+ // Bounded waits matching VideoStreamState.h (Guest 2 s) and Sm8750VideoVTHost.cpp (900 ms hold).
+-constexpr uint64_t kGuestReplyWaitMs = 2000;
+ constexpr uint64_t kQueueRetryWaitMs = 2000;
+ constexpr uint64_t kHoldReplyMs = 900;
+ // Worker tick matching VideoStreamState.h and Linux iris_core.h polling cadence.
+@@ -306,12 +305,13 @@ uint64_t nextHostRequest(EncHostSession *s)
+ // Wait for a Guest FlagGuestReply to Efds or Eemt while pumping HFI in the background.
+ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &replyErr)
+ {
+-  const uint64_t endMs = nowMs() + kGuestReplyWaitMs;
+-  const uint64_t endUs = endMs * 1000ull;
+   for (;;) {
+     const uint32_t seen = sm8750_video_native_event_seq();
+     IOLockLock(s->lock);
+     const bool stop = s->stopping || s->invalidating || s->firstError;
++    // The receiver uses the deadline set before sending, including any time the queue was full.
++    const bool expired = s->guest.expired(nowMs());
++    uint64_t deadlineUs = s->guest.deadline * 1000ull;
+     const bool done = s->guest.type == type && s->guest.request == reqId && s->guest.replied;
+     if (done) {
+       replyErr = s->guestReplyErr;
+@@ -319,8 +319,7 @@ bool waitGuestReply(EncHostSession *s, uint64_t reqId, uint32_t type, int &reply
+     }
+     IOLockUnlock(s->lock);
+     if (done) return true;
+-    if (stop || nowMs() >= endMs) return false;
+-    uint64_t deadlineUs = endUs;
++    if (stop || expired) return false;
+     if (s->nativePrepared) {
+       const int prc = sm8750_video_native_enc_poll(s->native, nullptr);
+       if (prc < 0) { noteFailure(s, 32, prc); return false; }

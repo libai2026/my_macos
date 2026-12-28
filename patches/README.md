@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前五十一份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前五十二份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -55,6 +55,7 @@
 | 0060 | stmtc233 · [#1036](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1036) · `3d099523` · 注释调整 | [Gen8 围栏](../docs/gpu-ring-switch.md)按切换控制寄存器设置起点，验证 GMU 启动序列。 |
 | 0061 | cyq1017 · [#1015](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1015) · `071f4bc8` · 下游适配 | [GPU 中断切换](../docs/gpu-irq.md)检查供电和访问围栏，拒绝时保留状态，恢复时按轮询设置重新屏蔽。 |
 | 0062 | owmhbry5 · [#1032](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1032) · `4d935c1c` · 下游适配 | [解码缓冲区](../docs/video-planes.md)为首个图像平面预留对齐空间，保留实际整页检查。 |
+| 0063 | 下游独立实现 | [编码回执](../docs/video-reply.md)与接收端共用绝对期限，保留已收到的回复及更早的固件期限。 |
 
 [0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
@@ -81,8 +82,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0063-installer-ui.patch
-git add patches/0063-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0064-installer-ui.patch
+git add patches/0064-installer-ui.patch
 git diff --cached --stat
 ```
 
