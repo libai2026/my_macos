@@ -1,0 +1,105 @@
+From 768d1ca91df8f3fb9bdf33f54ba615e7f11b5f59 Mon Sep 17 00:00:00 2001
+From: Celestite-lu <179733718+Celestite-lu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:44:18 +0800
+Subject: [PATCH] bench: decode macOS battery temperature in hundredths of a
+ degree
+
+AppleSmartBattery publishes a 32-bit value in hundredths of a
+degree Celsius. Using the Linux tenths conversion made 31.2 C
+appear as 312.0 C in telemetry. Convert both macOS endpoints to
+millidegrees using the signed value and keep the sysfs scale.
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+---
+ userland/bench/BatteryTemperature.h    | 12 ++++++++++++
+ userland/bench/erhai-bench.c           |  7 ++++---
+ userland/bench/tests/test_bench_host.c | 11 ++++++++++-
+ 3 files changed, 26 insertions(+), 4 deletions(-)
+ create mode 100644 userland/bench/BatteryTemperature.h
+
+diff --git a/userland/bench/BatteryTemperature.h b/userland/bench/BatteryTemperature.h
+new file mode 100644
+index 00000000..01d935f9
+--- /dev/null
++++ b/userland/bench/BatteryTemperature.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef ERHAI_BATTERY_TEMPERATURE_H
++#define ERHAI_BATTERY_TEMPERATURE_H
++
++#include <stdint.h>
++
++// PowerSource.cpp publishes AppleSmartBattery.Temperature in signed 32-bit hundredths of a degree Celsius.
++static inline int64_t erhaiBatteryMilliC(int64_t raw) {
++    return (int64_t)(int32_t)raw * 10;
++}
++
++#endif
+diff --git a/userland/bench/erhai-bench.c b/userland/bench/erhai-bench.c
+index f5826384..094efd9b 100644
+--- a/userland/bench/erhai-bench.c
++++ b/userland/bench/erhai-bench.c
+@@ -22,6 +22,7 @@
+ #include <unistd.h>
+ 
+ #ifdef __APPLE__
++#include "BatteryTemperature.h"
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <CoreGraphics/CoreGraphics.h>
+ #include <IOKit/IOKitLib.h>
+@@ -1310,8 +1311,8 @@ static int cmd_telemetry(unsigned seconds) {
+     size_t n1 = ioreg_u32_data("Sm8750Thermal", "cpu1-levels-khz", lv1, 32);
+     size_t m0a = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_a, 32);
+     size_t m1a = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_a, 32);
+-    int64_t t_deci = 0;
+-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) start_temp_mc = t_deci * 100;
++    int64_t t_centi = 0;
++    if (ioreg_num("AppleSmartBattery", "Temperature", &t_centi) == 0) start_temp_mc = erhaiBatteryMilliC(t_centi);
+ 
+     for (unsigned s = 0; s <= seconds; ++s) {
+         int64_t ua = 0, ma = 0;
+@@ -1328,7 +1329,7 @@ static int cmd_telemetry(unsigned seconds) {
+ 
+     size_t m0b = ioreg_u64_array("Sm8750Thermal", "cpu0-residency-ms", r0_b, 32);
+     size_t m1b = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_b, 32);
+-    if (ioreg_num("AppleSmartBattery", "Temperature", &t_deci) == 0) end_temp_mc = t_deci * 100;
++    if (ioreg_num("AppleSmartBattery", "Temperature", &t_centi) == 0) end_temp_mc = erhaiBatteryMilliC(t_centi);
+ 
+     ErhaiDist db;
+     erhaiComputeDist(batt_ma, n_batt, &db);
+diff --git a/userland/bench/tests/test_bench_host.c b/userland/bench/tests/test_bench_host.c
+index 6db080b8..b608eb26 100644
+--- a/userland/bench/tests/test_bench_host.c
++++ b/userland/bench/tests/test_bench_host.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Host unit tests for FrameTrace ring decoding, wrap-around, fence matching, and per-frame latency decomposition.
++// Host unit tests for battery temperature and FrameTrace analysis.
+ #include <assert.h>
+ #include <math.h>
+ #include <stdint.h>
+@@ -7,6 +7,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "../BatteryTemperature.h"
+ #include "../FrameTraceAnalyze.h"
+ 
+ /* 19.2 MHz ARM generic timer: 1 ms = 19200 ticks, numer=125 denom=3 (Wait: 19.2MHz is 1000/19.2 = 125/2.4 -> 625/12 ns/tick). */
+@@ -289,8 +290,16 @@ static void test_pointer_moves_are_no_frames(void) {
+     assert(s.pointer_updates == 24 && s.pointer_ms.n == 23 && approx(s.pointer_ms.max_v, 1000.0 / 120.0, 0.01));
+ }
+ 
++static void test_battery_temperature(void) {
++    assert(erhaiBatteryMilliC(3120) == 31200);
++    assert(erhaiBatteryMilliC(0) == 0);
++    assert(erhaiBatteryMilliC(-310) == -3100);
++    assert(erhaiBatteryMilliC((uint32_t)-310) == -3100);
++}
++
+ int main(void) {
+     test_empty_ring_lengths();
++    test_battery_temperature();
+     test_pointer_moves_are_no_frames();
+     test_display_fence_intervals();
+     test_pipeline_decomposition();
