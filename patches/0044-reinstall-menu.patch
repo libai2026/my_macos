@@ -1,0 +1,97 @@
+From 186adbf3b36a50031697c57604be0fee93db69e3 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:55:56 +0800
+Subject: [PATCH] installer: resume a reinstall with its own saved menu
+
+The installer keeps its work directory on the ESP between reinstalls. Filling only missing files can bring back a previous boot default on a later resume. Save the current inputs before publishing the new state and restore them only when continuing that installation. Leave the original Android backup alone.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ tests/installer/test_tablet.py |  8 ++++++++
+ tools/installer/tablet.py      | 26 ++++++++++++++------------
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index dc5f5d90..c241789e 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -780,6 +780,7 @@ class TabletFlows(unittest.TestCase):
+     def test_a_stopped_reinstall_of_macos_carries_on(self):
+         t, _ = self.install('android-linux-macos')
+         identity, table = self.esp_files(t)[main.identity.FILE], t.table
++        menu = t.root / 'espfs' / f'sda{table.part("macos_esp").number}' / main.MENU
+         t.events.clear()
+ 
+         def stop_amid_the_esp_files(app):
+@@ -794,6 +795,12 @@ class TabletFlows(unittest.TestCase):
+         for index, (key, amid) in enumerate([('format:macos_esp', False), ('flash:macos_nvram', False), ('assemble:macos', False),
+                                              ('files:macos_esp', True), ('files:macos_esp', False), ('boot:boot_a', False)]):
+             with self.subTest(stop=key, amid=amid):
++                # The previous reinstall left its own saved menu. Keep this run's choice, including no menu.
++                target = ('android', 'linux', None)[index % 3]
++                if target:
++                    menu.write_text(main.menu_config.set_default_system(menu.read_text(), target))
++                else:
++                    menu.unlink()
+                 first = self.installer(t, 'reinstall-macos', run=2 * index)
+                 if amid:
+                     stop_amid_the_esp_files(first)
+@@ -805,6 +812,7 @@ class TabletFlows(unittest.TestCase):
+                 self.run_installer(again)
+                 self.check_installed(t, 'android-linux-macos')
+                 self.assertEqual(self.esp_files(t)[main.identity.FILE], identity)
++                self.assertEqual(main.menu_config.parse_unixnu_toml(menu.read_text())['default'], target or 'macos')
+                 self.assertEqual(t.table, table)
+                 self.assertFalse([e for e in t.events if e[0] in ('table', 'format', 'erase')])
+ 
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 1efcc3ea..b9f766c7 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -478,16 +478,6 @@ class TabletInstaller(main.Installer):
+             with self.esp(write=True) as root:
+                 self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
+ 
+-    def saved_work(self, root):
+-        """Put what this installation keeps in RAM-only work beside its state, or back into work when resuming."""
+-        for rel in SAVED_FILES:
+-            here, there = self.work / rel, root / SAVED / rel
+-            if here.is_file() and not there.is_file():
+-                self.put(root, f'{SAVED}/{rel}', here)
+-            elif there.is_file() and not here.is_file():
+-                here.parent.mkdir(parents=True, exist_ok=True)
+-                shutil.copyfile(there, here)
+-
+     def esp_backup(self, root):
+         """Keep the first backup an installation made on this tablet: the one restore-android goes back to. A fresh ESP gets
+         back the one it held."""
+@@ -858,7 +848,14 @@ class TabletInstaller(main.Installer):
+             for directory in ('EFI/DARWIN', 'EFI/UniXNU', DIR):
+                 (root / directory).mkdir(parents=True, exist_ok=True)
+             self.esp_backup(root)
+-            self.saved_work(root)
++            if not self.resumed:
++                # A reinstall reuses the ESP. Its last run's work must not become this run's resume data.
++                for rel in SAVED_FILES:
++                    source = self.work / rel
++                    if source.is_file():
++                        self.put(root, f'{SAVED}/{rel}', source)
++                    else:
++                        (root / SAVED / rel).unlink(missing_ok=True)
+             self.state['esp'] = True
+             self.put_bytes(root, STATE, json.dumps(self.state, indent=2).encode() + b'\n')
+ 
+@@ -884,7 +881,12 @@ class TabletInstaller(main.Installer):
+     def write_esp_files(self, table, keep):
+         tree = Path(self.assembled['esp'])
+         with self.esp(write=True, table=table) as root:
+-            self.saved_work(root)
++            if self.resumed:
++                for rel in SAVED_FILES:
++                    saved = root / SAVED / rel
++                    if saved.is_file():
++                        (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
++                        shutil.copyfile(saved, self.work / rel)
+             if keep:
+                 # Keep the installer directory and files recovered by fsck.fat, including those from earlier repairs.
+                 for entry in sorted(root.iterdir()):
