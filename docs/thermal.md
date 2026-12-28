@@ -145,6 +145,20 @@ sh pad-gpu --idle
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。
 
+## 查看命令环切换
+
+仅适用于已经运行本项目 macOS 的设备。对比同一应用静止和滚动时的换环分布，亮度、刷新率与供电条件保持一致。无需安装 Python，也无需改变 IFPC 设置。
+
+```sh
+sh pad-gpu --rings
+```
+
+间隔约 10 秒读取两次 [GPU 报告](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L665-L677)。输出 `gpu_ring_switches` 和五个[互斥区间](https://github.com/yzddmr6/TurnipMetal/blob/ccfdb6065efaf92800ea349ca9f4d16937202f92/kernel/GpuPlatform.h#L117-L128)的新增次数，依次为小于 50、50–199、200–999、1000–4999、至少 5000 微秒。任一组倒退、缺失、格式异常或重复时退出 2。系统调度和睡眠会拉长间隔，脚本不把次数直接换算成每秒速率。
+
+**读取会重置驱动记录的近期延迟峰值**，包括页面、换环、提交和提交各阶段的峰值。详见 [GpuDevice::describe](https://github.com/yzddmr6/TurnipMetal/blob/ccfdb6065efaf92800ea349ca9f4d16937202f92/kernel/GpuDevice.cpp#L606-L642)。避免与依赖峰值的工具同时使用。脚本不保存或显示原报告里的应用名和进程号，普通模式和 `--idle` 不读取该报告。
+
+[换环计时](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp#L161-L196) 从两次地址写入之后开始，直到驱动观察到完成。它不包含此前的地址重写耗时，也不能区分主动交接和作业中途抢占。高换环数本身无法判断耗电或定位 [#1031](gpu-ring-switch.md) 的成因。
+
 ## 唤醒后的手写笔与内屏模式
 
 仅供已经运行本项目 macOS 的设备使用。取下笔后，在平板终端执行下列只读命令，提示出现后在内屏上先用笔写几笔，再用手指滑动。若有条件，可在正常使用时和自然唤醒出现异常时分别对照。无需刻意反复休眠。

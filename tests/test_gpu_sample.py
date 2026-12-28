@@ -11,6 +11,13 @@ FIRST = 'busy_us 3500000 low_busy_us 400 submits 123 bursts 3 low_submits 4 ms_a
 LAST = 'busy_us 6063000 low_busy_us 500 submits 750 bursts 7 low_submits 6 ms_at_mhz 0:1300 342:3000 967:5900 1100:3600'
 
 
+def rings(a, b, c, d, e, longest=0):
+    return (f"wired 2 MiB\nclocks: paired 12 times\nsurfaces' pages: PRIVATE\n"
+            f"ring switches: {a} under 50 us, {b} under 200, {c} under 1000, {d} under 5000, "
+            f"{e} longer; longest since the last look {longest} us\n"
+            "submissions: PRIVATE\nPRIVATE[123] 4 MiB, jobs 4 unfinished 0\n")
+
+
 class GpuSample(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -115,6 +122,40 @@ esac''')
         self.command('uname', 'echo Linux')
         self.sample(code=2)
         self.assertFalse((self.root / 'waited').exists())
+
+    def ring_sample(self, first, last, code=0):
+        self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_gpu_memory" ] || exit 1
+echo read >> calls
+echo PRIVATE >&2
+if [ -e waited ]; then cat last; else cat first; fi''')
+        return self.sample(last, first, code, ('--rings',))
+
+    def test_ring_bins_are_disjoint_and_longest_resets_on_read(self):
+        first = rings(11, 22, 33, 44, 55, 20000)
+        result = self.ring_sample(first, rings(12, 2222, 533, 294, 104, 6000))
+        self.assertEqual(result, dict(gpu_ring_switches='3000', gpu_ring_lt_50_us='1',
+                                      gpu_ring_50_199_us='2200', gpu_ring_200_999_us='500',
+                                      gpu_ring_1000_4999_us='250', gpu_ring_ge_5000_us='49'))
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['read', 'wait 10', 'read'])
+        self.assertEqual(set(self.ring_sample(first, first).values()), {'0'})
+
+    def test_ring_reset_wrap_or_ambiguous_report_discards_whole_interval(self):
+        first = rings(1, 2, 3, 4, 5)
+        for bad in ('none', first+first, first.replace('under 200,', 'under 201,'),
+                    first.split(' longer')[0], rings(100, 2, 3, 4, 4), rings(1, -2, 3, 4, 5),
+                    rings(1, 2, 3, 4, 2**32), rings(1, 2, 3, 'PRIVATE', 5)):
+            with self.subTest(bad=bad):
+                self.ring_sample(first, bad, code=2)
+        self.ring_sample('none', first, code=2)
+        self.assertFalse((self.root / 'waited').exists())
+        self.ring_sample(rings(2**32-1, 0, 0, 0, 0), rings(0, 1, 2, 3, 4), code=2)
+
+    def test_ring_read_failure_does_not_publish_partial_data(self):
+        self.command('sysctl', 'cat first; echo PRIVATE >&2; [ ! -e waited ]')
+        self.sample(first=rings(1, 2, 3, 4, 5), args=('--rings',), code=2)
+        self.assertTrue((self.root / 'waited').exists())
+        self.sample(args=('--idle', '--rings'), code=2)
+        self.assertFalse((self.root / 'calls').exists())
 
 
 if __name__ == '__main__':

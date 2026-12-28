@@ -1,12 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Difference two read-only DCVS reports. No polling or load generation between them.
+# Compare two GPU reports. No polling or load generation between them.
 set -eu
 export LC_ALL=C
 case "$#:${1-}" in
-    0:|1:--idle) ;;
-    1:--help) echo 'Usage: pad-gpu [--idle]  (two samples 10 seconds apart, --idle waits 5 seconds first)'; exit 0 ;;
-    *) echo 'Usage: pad-gpu [--idle]' >&2; exit 2 ;;
+    0:|1:--idle|1:--rings) ;;
+    1:--help) echo 'Usage: pad-gpu [--idle | --rings]  (two samples 10 seconds apart, --idle waits 5 seconds first)
+--rings reads GPU memory statistics and resets recent latency maxima in the driver.'; exit 0 ;;
+    *) echo 'Usage: pad-gpu [--idle | --rings]' >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -17,6 +18,40 @@ unavailable() {
     echo 'GPU counters unavailable or inconsistent. No interval reported.' >&2
     exit 2
 }
+
+# GpuDevice::describe also lists client names and PIDs. Retain only the
+# five disjoint counters. Reading this report resets its recent maxima.
+ring_counts() {
+    report=$(sysctl -n machdep.sm8750_gpu_memory 2>/dev/null) || return 1
+    printf '%s\n' "$report" | awk '
+        /^ring switches:/ {
+            if (++seen != 1 || $0 !~ /^ring switches: [0-9]+ under 50 us, [0-9]+ under 200, [0-9]+ under 1000, [0-9]+ under 5000, [0-9]+ longer; longest since the last look [0-9]+ us$/) exit 1
+            split("3 7 10 13 16 23", columns, " ")
+            for (i in columns)
+                if ($(columns[i])+0 > 4294967295) exit 1
+            print $3, $7, $10, $13, $16
+        }
+        END { if (seen != 1) exit 1 }'
+}
+
+if [ "${1-}" = --rings ]; then
+    first=$(ring_counts) || unavailable
+    sleep 10 || unavailable
+    last=$(ring_counts) || unavailable
+    printf '%s\n%s\n' "$first" "$last" | awk '
+        NR==1 { for (i=1; i<=5; ++i) base[i]=$i; next }
+        {
+            split("lt_50 50_199 200_999 1000_4999 ge_5000", bins, " ")
+            for (i=1; i<=5; ++i) {
+                delta[i]=$i-base[i]
+                if (delta[i]<0) exit 1
+                total+=delta[i]
+            }
+            printf "gpu_ring_switches=%.0f\n", total
+            for (i=1; i<=5; ++i) printf "gpu_ring_%s_us=%.0f\n", bins[i], delta[i]
+        }' || unavailable
+    exit 0
+fi
 
 # Sm8750Gpu::adreno830_board_idle defaults to 4 s of quiet before slumber.
 # Leave the terminal untouched during settling and sampling.
