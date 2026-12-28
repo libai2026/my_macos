@@ -3,10 +3,11 @@
 # One read per service per snapshot. Keep registry data in memory and emit only typed scalars.
 set -eu
 export LC_ALL=C
+usage='Usage: pad-thermal [--cpu | --standby | --charge | --bluetooth | --pen]'
 case "$#:${1-}" in
-    0:|1:--standby|1:--charge|1:--bluetooth|1:--pen) ;;
-    1:--help) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth | --pen]'; exit 0 ;;
-    *) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth | --pen]' >&2; exit 2 ;;
+    0:|1:--cpu|1:--standby|1:--charge|1:--bluetooth|1:--pen) ;;
+    1:--help) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -299,7 +300,46 @@ if [ "${1-}" = --charge ]; then
     exit 0
 fi
 
+# A single sample, before running plutil. comm excludes arguments. Never
+# print arbitrary executable names, paths, PIDs or the original ps output.
+cpu_load() {
+    # A failed ps may already have produced some rows. Reject that sample.
+    { ps -A -ww -o pcpu= -o comm= 2>/dev/null || printf '\nfailed\n'; } | awk '
+        BEGIN {
+            n=split("ToDesk WindowServer VTDecoderXPCService kernel_task", names, " ")
+            split("todesk windowserver vtdecoder kernel other", keys, " ")
+            for (i=1; i<=n; i++) group[names[i]]=i
+        }
+        # The target has eight logical CPUs. Process load is per core.
+        NF < 2 || $1 !~ /^[0-9]+([.][0-9]+)?$/ || $1+0 > 800 { bad=1; next }
+        {
+            pct=$1+0
+            sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "")
+            sub(/^.*\//, "")
+            sub(/[[:space:]]+$/, "")
+            i=($0 in group) ? group[$0] : n+1
+            seen[i]++
+            load[i]+=pct
+        }
+        END {
+            if (bad || !NR) exit 1
+            for (i=1; i<=n+1; i++) {
+                printf "%s_processes=%d\n", keys[i], seen[i]
+                printf "%s_cpu_pct=%s\n", keys[i], seen[i] ? sprintf("%.1f", load[i]) : "unknown"
+            }
+        }'
+}
+
 # Capture before starting the individual plutil processes. These reads are sequential.
+cpu_failed=0
+if [ "${1-}" = --cpu ]; then
+    if load=$(cpu_load); then
+        printf '%s\n' "$load"
+    else
+        echo 'Process CPU sample unavailable. Reporting thermal readings only.' >&2
+        cpu_failed=1
+    fi
+fi
 thermal=$(snapshot Sm8750Thermal) || thermal=
 policy=$(snapshot Sm8750Policy) || policy=
 battery=$(snapshot AppleSmartBattery) || battery=
@@ -366,3 +406,4 @@ sleep_status=$(sleep_fields snapshot)
         print "lpm_agreement=" result
         if (!have_temp) exit 2
     }'
+[ "$cpu_failed" = 0 ] || exit 2

@@ -59,6 +59,47 @@ print(str(obj).lower())
         self.assertNotIn('PRIVATE', result.stdout + result.stderr)
         return dict(line.split('=', 1) for line in result.stdout.splitlines())
 
+    def test_cpu_groups_keep_paths_private_and_do_not_imply_throttling(self):
+        self.service('Sm8750Thermal', {'thermal-state': 0, 'hottest-cpu-deci-c': 1050})
+        self.command('ps', '''[ "$*" = "-A -ww -o pcpu= -o comm=" ] || exit 1
+echo PRIVATE >&2
+cat <<'EOF'
+  195.7 /Applications/PRIVATE App/Contents/MacOS/ToDesk
+  10.1 ToDesk
+  14.2 /System/Library/PRIVATE/WindowServer
+  0.0 kernel_task
+  3.0 ToDesk Helper
+  5.0 /PRIVATE/NotToDesk
+EOF''')
+        got = self.sample('--cpu')
+        self.assertEqual((got['todesk_processes'], got['todesk_cpu_pct']), ('2', '205.8'))
+        self.assertEqual((got['windowserver_cpu_pct'], got['kernel_cpu_pct']), ('14.2', '0.0'))
+        self.assertEqual((got['other_processes'], got['other_cpu_pct']), ('2', '8.0'))
+        self.assertEqual((got['vtdecoder_processes'], got['vtdecoder_cpu_pct']), ('0', 'unknown'))
+        self.assertEqual((got['cpu_c'], got['thermal_state']), ('105.00', '0'))
+
+    def test_cpu_rejects_partial_samples_but_preserves_temperature(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        for script in ('exit 0', 'echo "32 ToDesk"; echo PRIVATE >&2; exit 1',
+                       'echo "4.5 WindowServer"; echo "n/a PRIVATE"', 'echo "801 ToDesk"'):
+            with self.subTest(script=script):
+                self.command('ps', script)
+                got = self.sample('--cpu', code=2)
+                self.assertEqual(got['cpu_c'], '57.00')
+                self.assertFalse(any(key.endswith(('_processes', '_cpu_pct')) for key in got))
+
+    def test_cpu_mode_preserves_critical_trip_exit(self):
+        self.service('Sm8750Thermal', {'thermal-state': 3, 'hottest-cpu-deci-c': 1250})
+        self.command('ps', 'echo "39.1 /PRIVATE/VTDecoderXPCService"')
+        got = self.sample('--cpu', code=2)
+        self.assertEqual((got['vtdecoder_cpu_pct'], got['cpu_c']), ('39.1', 'unknown'))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native macOS ps format')
+    def test_cpu_accepts_native_ps_without_printing_process_details(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        got = self.sample('--cpu')
+        self.assertGreater(int(got['other_processes']), 0)
+
     def test_power_and_temperature_units_and_wake_counters(self):
         self.service('Sm8750Thermal', {
             'hottest-cpu-deci-c': 980, 'gpu-temp-deci-c': 802, 'skin-mC': 55000,
