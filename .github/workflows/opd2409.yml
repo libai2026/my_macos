@@ -139,6 +139,8 @@ jobs:
           check_patch 0050-wifi-bytes wake-and-relink
           check_patch 0051-cover-scan wake-and-relink
           check_patch 0052-ucsi-relink wake-and-relink
+          check_patch 0053-bluetooth-rx bluetooth-and-reserve
+          check_patch 0054-usb-reserve bluetooth-and-reserve
       - name: Replay video cadence and the transition to animation under ASan and UBSan
         run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures

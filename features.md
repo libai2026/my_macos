@@ -60,6 +60,8 @@
 | 温度失读和供电诊断 · implemented | [0048](docs/idle-and-thermal.md) 按簇检查加速条件。[pad-thermal --charge](docs/thermal.md#带线重启后显示-usb-5-w) 对照适配器、协议和输入遥测。 | 模拟失读和带线重启后的可疑状态。未修改快充协商。 |
 | 充电监督与重连 · implemented | [0049、0052](docs/wake-and-relink.md) 过滤休眠读数回退，报告充电线程的 CPU 电源请求，重建连接时清除旧的重试期限。 | 验证合成时钟和 USB-C 协议模型。带线重启后实际输入功率仍待测。 |
 | 无线诊断与键盘扫描 · implemented | [0050、0051](docs/wake-and-relink.md) 保留跨 4 GiB 的无线字节统计，避免键盘扫描被旧回调截断。 | 模拟收发和扫描回调，未测射频功耗和真实配对。 |
+| 蓝牙接收等待 · implemented | [0053](docs/bluetooth-and-reserve.md) 仅在整批接收数据能放下时因待收数据立即重试。[只读对照](docs/thermal.md#蓝牙收发与线程空转)列出收发、中断、背压和重新同步增量。 | 主机模拟，未确认 #1005 的现场成因或真实耗电。 |
+| USB 唤醒低电量保护 · implemented | [0054](docs/bluetooth-and-reserve.md) 仅在识别 USB 供电变化后重算弱电源持续放电时长。 | 模拟 2% 电量、重复遥测失联和恢复充电，未测真机。 |
 
 ## Planned Features
 
@@ -76,6 +78,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-28 增加 30 与 29.97 fps 上屏间隔对照，修复蓝牙接收空间不足时的无效重试，收窄 #1014 的弱供电计时重置条件。
 
 - 2026-12-28 增加周期重绘晚帧回归，修复休眠读数倒退和 USB-C 旧期限，回移上游 #938、#943。
 
