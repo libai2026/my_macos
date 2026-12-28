@@ -30,7 +30,7 @@ This independent community project has no affiliation with or endorsement from A
 
 **If Apple or its authorized representative informs us that this project may not remain public, we will immediately stop builds and distribution, remove releases under our control and take this public repository offline upon receipt and verification of the notice.** Rights holders may contact us via [Issues](https://github.com/libai2026/my_macos/issues/new). Please identify the material and provide a verifiable official contact without posting confidential information. We cannot recall third-party copies or independent forks.
 
-已有两份内核快照时，可[逐核对照唤醒前后的空闲状态](docs/thermal.md#唤醒前后逐核对照)。已有 macOS 日志时，可[离线统计视频解码的 CPU 拷贝](docs/thermal.md#离线统计解码拷贝)。[解码缓冲区修复](docs/video-planes.md)和 [GPU 调频对照](docs/video-cadence.md#复核四帧后退出慢帧状态的提案)均未在目标平板上验证功耗。
+已有项目版 macOS 的设备可[只读对照进程 CPU 占用与温度](docs/thermal.md#远控时的-cpu-占用)。已有两份内核快照时，可[逐核对照唤醒前后的空闲状态](docs/thermal.md#唤醒前后逐核对照)。已有 macOS 日志时，可[离线统计视频解码的 CPU 拷贝](docs/thermal.md#离线统计解码拷贝)。[解码缓冲区修复](docs/video-planes.md)和 [GPU 调频对照](docs/video-cadence.md#复核四帧后退出慢帧状态的提案)均未在目标平板上验证功耗。
 
 ## 不刷机时怎么验证
 
@@ -41,6 +41,8 @@ This independent community project has no affiliation with or endorsement from A
 | `check` | 本仓库脚本、256 GB 分区、模拟 12 GB 内存、全新安装前的镜像和归档核验、分段下载与异常响应的断点保护、系统盘参数、备份 GPT、最小分区空间、触屏分区方案与中断恢复、欢迎页重启、软链接打包、主机预检、模拟电源事件、同版本更新、缺少安装目录、空间不足、安装环境自更新、启动与 ESP 恢复失败、蓝牙与 USB 休眠、CPU 空闲与唤醒策略 | 测试记录 |
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、调整大小页和 USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，8 张模拟截图保留 7 天 |
 | `installer` | 在主分支或手动选择的 `dev/` 分支同时执行预览和 ARM64 编译，回读同次构建的镜像及四个配套归档 | 摘要记录大小和 SHA-256，不上传镜像 |
+
+Linux 组合测试和两组逐项补丁检查并行运行。预览与安装环境均等待这三项成功。详见[本轮审查与验证](docs/idle-and-display-review.md)。
 
 开发分支在 **Run workflow** 里选择 `dev/` 开头的分支和 `installer` 模式才会编译。主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 

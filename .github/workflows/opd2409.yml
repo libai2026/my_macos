@@ -139,7 +139,8 @@ jobs:
           "$RUNNER_TEMP/power-source"
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
-      - name: Fetch the pinned TurnipMetal host fixtures for GPU and display tests
+      - &fetch-turnipmetal
+        name: Fetch the pinned TurnipMetal host fixtures for GPU and display tests
         working-directory: upstream
         run: |
           pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/turnipmetal.lock.toml","rb"))["source"]["commit"])')
@@ -150,50 +151,11 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
-      - name: Install FAT and partition tools for sensor and installer fixtures
+      - &install-test-tools
+        name: Install FAT and partition tools for sensor and installer fixtures
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools gdisk
-      - name: Check driver and userland patches with their upstream host tests
-        run: |
-          tree="$RUNNER_TEMP/gpu-review"
-          git -C upstream worktree add --quiet --detach "$tree" HEAD
-          cd "$tree"
-          export TURNIPMETAL="$TURNIPMETAL_DIR"
-          # The default 20 lines can contain only the ASan legend. Keep the
-          # failure and its stack in the log without changing any test commands.
-          checker="$RUNNER_TEMP/pr-check"
-          grep -Fq 'output.rstrip().splitlines()[-20:]' tools/pr-check
-          sed 's/output\.rstrip()\.splitlines()\[-20:\]/output.rstrip().splitlines()[-200:]/' tools/pr-check > "$checker"
-          check_patch() {
-            git -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              am "$GITHUB_WORKSPACE/patches/$1.patch"
-            python3 "$checker" --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
-          }
-          check_patch 0038-gpu-slumber-status gpu-slumber
-          check_patch 0039-gpu-vote-snapshots gpu-votes
-          check_patch 0040-video-input-demand video-input-demand
-          check_patch 0041-video-queued-peak video-queued-peak
-          check_patch 0042-bench-temperature upstream-0042-0045
-          check_patch 0043-pen-disconnect upstream-0042-0045
-          check_patch 0046-video-autosuspend idle-and-thermal
-          check_patch 0047-touch-cover idle-and-thermal
-          check_patch 0048-thermal-boost idle-and-thermal
-          check_patch 0049-power-sleep wake-and-relink
-          check_patch 0050-wifi-bytes wake-and-relink
-          check_patch 0051-cover-scan wake-and-relink
-          check_patch 0052-ucsi-relink wake-and-relink
-          check_patch 0053-bluetooth-rx bluetooth-and-reserve
-          check_patch 0054-usb-reserve bluetooth-and-reserve
-          check_patch 0055-panel-pen panel-pen
-          check_patch 0056-bluetooth-tail bluetooth-waits
-          check_patch 0057-bluetooth-reply bluetooth-waits
-          check_patch 0058-bluetooth-tx bluetooth-waits
-          check_patch 0059-gpu-fenced-write gpu-ring-switch
-          check_patch 0060-gpu-fence-range gpu-ring-switch
-          check_patch 0061-gpu-irq gpu-irq
-          check_patch 0062-video-plane-prefix video-planes
-          check_patch 0063-video-encoder-reply video-reply
       - name: Replay guest reply deadlines and resident video power callbacks
         run: tests/video/run-waits
       - name: Replay runtime IRQ requests and GX access refusals
@@ -222,6 +184,10 @@ jobs:
         run: |
           python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
             --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
+      - name: Compare DisplayID parsing and external modes after hotplug
+        run: tests/display/run-displayid
+      - name: Replay overlapping UFS and fast-charge CPU idle constraints
+        run: tests/power/run-idle
       - name: Check first and last CPU idle latency holds around nested SCM calls
         working-directory: upstream
         run: |
@@ -239,7 +205,8 @@ jobs:
           suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
           tests = {case['name']: case for case in suite}
           for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-idle', 'usb-sleep',
-                       'wifi-pcie-sleep', 'ufs-sleep-clocks', 'kernel-ipcc-s2idle',
+                       'wifi-pcie-sleep', 'ufs-sleep-clocks', 'ufs-async-queue', 'ufs-auto-hibern8',
+                       'pump-cpu-hold', 'power-charge', 'kernel-ipcc-s2idle',
                        'kernel-pdc-wake', 'kernel-rpmh-cache',
                        'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
                        'touch-keyboard-hall', 'touch-wake', 'touch-display-sync',
@@ -340,9 +307,74 @@ jobs:
             Acceptance.test_keeping_android_and_linux_keeps_the_identity_or_refuses \
             Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
+  patch-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [first, second]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - *fetch-turnipmetal
+      - *install-test-tools
+      - name: Check driver and userland patches with their upstream host tests
+        env:
+          BATCH: ${{ matrix.batch }}
+        run: |
+          [[ "$BATCH" == first || "$BATCH" == second ]] || exit 2
+          tree="$RUNNER_TEMP/patch-review"
+          git -C upstream worktree add --quiet --detach "$tree" HEAD
+          cd "$tree"
+          export TURNIPMETAL="$TURNIPMETAL_DIR"
+          # The default 20 lines can contain only the ASan legend. Keep the
+          # failure and its stack in the log without changing any test commands.
+          checker="$RUNNER_TEMP/pr-check"
+          grep -Fq 'output.rstrip().splitlines()[-20:]' tools/pr-check
+          sed 's/output\.rstrip()\.splitlines()\[-20:\]/output.rstrip().splitlines()[-200:]/' tools/pr-check > "$checker"
+          # Both batches start at the pinned commit. Replay the earlier
+          # commits before reviewing later ones so every parent tree matches.
+          batch=first
+          check_patch() {
+            git -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              am "$GITHUB_WORKSPACE/patches/$1.patch"
+            if [[ "$batch" != "$BATCH" ]]; then return 0; fi
+            echo "Reviewing $1"
+            python3 "$checker" --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
+          }
+          check_patch 0038-gpu-slumber-status gpu-slumber
+          check_patch 0039-gpu-vote-snapshots gpu-votes
+          check_patch 0040-video-input-demand video-input-demand
+          check_patch 0041-video-queued-peak video-queued-peak
+          check_patch 0042-bench-temperature upstream-0042-0045
+          check_patch 0043-pen-disconnect upstream-0042-0045
+          check_patch 0046-video-autosuspend idle-and-thermal
+          check_patch 0047-touch-cover idle-and-thermal
+          check_patch 0048-thermal-boost idle-and-thermal
+          check_patch 0049-power-sleep wake-and-relink
+          check_patch 0050-wifi-bytes wake-and-relink
+          if [[ "$BATCH" == first ]]; then exit 0; fi
+          batch=second
+          check_patch 0051-cover-scan wake-and-relink
+          check_patch 0052-ucsi-relink wake-and-relink
+          check_patch 0053-bluetooth-rx bluetooth-and-reserve
+          check_patch 0054-usb-reserve bluetooth-and-reserve
+          check_patch 0055-panel-pen panel-pen
+          check_patch 0056-bluetooth-tail bluetooth-waits
+          check_patch 0057-bluetooth-reply bluetooth-waits
+          check_patch 0058-bluetooth-tx bluetooth-waits
+          check_patch 0059-gpu-fenced-write gpu-ring-switch
+          check_patch 0060-gpu-fence-range gpu-ring-switch
+          check_patch 0061-gpu-irq gpu-irq
+          check_patch 0062-video-plane-prefix video-planes
+          check_patch 0063-video-encoder-reply video-reply
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
-    needs: check
+    needs: [check, patch-review]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -369,7 +401,7 @@ jobs:
       needs.check.outputs.mode == 'installer' && github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' ||
        (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/dev/')))
-    needs: check
+    needs: [check, patch-review]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
