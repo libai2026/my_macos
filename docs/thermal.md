@@ -79,6 +79,8 @@ sh pad-thermal --standby
 
 上游 [#929](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/929) 报告 v0.17.0 播放视频时 GPU 忙时约 26%，却经常请求较高频率。该报告没有给出逐帧截止时间，不能据此判定 GPU 一定可以降频。[#925](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/925) 也提到低电量模式下滚动和拖窗变卡。分支保留原有频率策略。
 
+[视频负载对照](video-cadence.md)展示了为什么还需要测量提交间隔和拖动响应。额外绘制能在模拟中增加高频驻留。固定限频也会拖慢后续动画，所以本仓没有设置全局频率上限。
+
 已安装项目版 macOS 且设备温度正常时，可以把 [pad-gpu](../scripts/pad-gpu) 复制到平板，播放日常观看的视频时执行以下命令。无需安装 Python。脚本间隔 10 秒读取两次驱动计数，中间不轮询、不产生测试负载。
 
 ```sh
@@ -95,7 +97,8 @@ sh pad-gpu --idle
 
 - `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
 - `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。驱动也可能把恢复过程记入零档。GPU 醒着时也可能空闲，这两项不必合计为 100%。
-- `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各档增量毫秒数。
-- `gpu_submits` 是提交次数，多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
+- `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各频率的增量毫秒数。bin 1 有两个 1050 MHz 档位，先逐档检查计数，再合并为一行。
+- `gpu_vote_ge_967_mhz_pct` 是请求至少 967 MHz 的时间占全部计入时间的百分比，含休眠时间。967 MHz 仅用于与 #929 对照。最高档低于该值时结果恒为零。
+- `gpu_submits` 是提交次数，`gpu_submits_per_s` 按计入时长换算为每秒提交次数。多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。

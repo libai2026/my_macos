@@ -91,14 +91,21 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
-      - name: Run upstream dependency checks on the isolated GPU slumber patch
+      - name: Check each GPU patch with its upstream host tests
         run: |
           tree="$RUNNER_TEMP/gpu-review"
           git -C upstream worktree add --quiet --detach "$tree" HEAD
-          git -C "$tree" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            am "$PWD/patches/0038-gpu-slumber-status.patch"
           cd "$tree"
-          TURNIPMETAL="$TURNIPMETAL_DIR" python3 tools/pr-check --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/gpu-slumber.md"
+          export TURNIPMETAL="$TURNIPMETAL_DIR"
+          check_patch() {
+            git -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              am "$GITHUB_WORKSPACE/patches/$1.patch"
+            python3 tools/pr-check --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
+          }
+          check_patch 0038-gpu-slumber-status gpu-slumber
+          check_patch 0039-gpu-vote-snapshots gpu-votes
+      - name: Replay video cadence and the transition to animation under ASan and UBSan
+        run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures
         working-directory: upstream
         run: |
