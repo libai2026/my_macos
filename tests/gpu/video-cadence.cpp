@@ -4,15 +4,25 @@
 #include "GpuDesk.h"
 #include "ErhaiGpuInputs.h"
 #include <deque>
+#include <string_view>
 
 static const Adreno830Level levels[]=SM8750_GPU_BIN2_LEVELS;
 static const A830DcvsTable table={levels, SM8750_GPU_BIN2_COUNT, kDdr, 12};
 
 struct Result {
-    double fps, mhz, highPct, busyPct, dragFps;
+    double fps, mhz, highPct, busyPct;
+    unsigned firstDrag, drag, missedFirst;
 };
 
-static Result replay(bool extra, uint32_t ceiling)
+struct Scenario {
+    const char *name;
+    Desk::Load load;
+    std::string_view pattern; // One character per refresh, 1 requests a frame.
+    unsigned expected, warmMs=2000, sampleMs=10000;
+    bool extra=false;
+};
+
+static Result replay(const Scenario &scene, uint32_t ceiling=0)
 {
     resetAll();
     A830PowerState power;
@@ -30,53 +40,50 @@ static Result replay(bool extra, uint32_t ceiling)
     adreno830_dcvs_set_ceiling(ceiling);
 
     Desk desk(dcvs);
-    // 4.1 M cycles is an estimate in #929. The phase and extra work are hypotheses.
-    const Desk::Load video{.kcycles=4100,.startMs=3.5,.everyRefresh=2};
-    const Desk::Load redraw{.kcycles=4100,.startMs=3.5};
-    struct Request {uint64_t refresh; bool redraw, measured;};
+    const Desk::Load drag{.kcycles=4200,.ahead=1};
+    enum Phase {Warm, Video, Drag};
     struct Stats {unsigned requested=0, skipped=0, shown=0, missedFirst=0;};
-    Stats normal, added;
+    struct Request {uint64_t refresh; Stats *stats;};
+    Stats normal, added, animation;
     std::deque<Request> queued;
-    bool measuring=false;
-    const auto play=[&](unsigned ms) {
+    const auto play=[&](unsigned ms, Phase phase) {
         const auto end=gEnv.now+uint64_t(ms)*1000000;
         while(gEnv.now<end) {
-            // An extra redraw between two regular frames once every 22 video frames.
             const auto refresh=gEnv.now/Desk::Refresh;
-            const bool insert=extra && refresh%44==1;
-            const auto &load=insert?redraw:video;
-            const bool wanted=(refresh!=desk.refresh || desk.fresh) && refresh%load.everyRefresh==0 &&
+            const bool insert=scene.extra && refresh%44==1;
+            const bool draw=phase==Drag || insert || scene.pattern[refresh%scene.pattern.size()]=='1';
+            Stats *stats=phase==Warm?nullptr:phase==Drag?&animation:insert?&added:&normal;
+            const auto &load=phase==Drag?drag:scene.load;
+            const bool wanted=draw && (refresh!=desk.refresh || desk.fresh) &&
                               gEnv.now%Desk::Refresh>=uint64_t(load.startMs*1e6);
             const auto frames=desk.frames, submissions=dcvs.submissions();
-            desk.run(&load,Desk::Step/1e6);
+            desk.run(draw?&load:nullptr,Desk::Step/1e6);
             if(desk.frames!=frames) {
                 CHECK(!queued.empty());
                 const auto request=queued.front();
                 queued.pop_front();
-                if(request.measured) {
-                    auto &stats=request.redraw?added:normal;
-                    ++stats.shown;
-                    if(refresh>request.refresh+1)++stats.missedFirst;
+                // A queued video frame can be displayed after the switch. It is not a drag frame.
+                if(request.stats && (phase!=Drag || request.stats==&animation)) {
+                    ++request.stats->shown;
+                    if(refresh>request.refresh+1)++request.stats->missedFirst;
                 }
             }
-            if(wanted && measuring) {
-                auto &stats=insert?added:normal;
-                ++stats.requested;
-                if(dcvs.submissions()==submissions)++stats.skipped;
+            if(wanted && stats) {
+                ++stats->requested;
+                if(dcvs.submissions()==submissions)++stats->skipped;
             }
             if(dcvs.submissions()!=submissions) {
                 CHECK(wanted);
-                queued.push_back({refresh,insert,measuring});
+                queued.push_back({refresh,stats});
             }
             CHECK(queued.size()==desk.shown.size());
         }
     };
-    play(2000);
-    measuring=true;
+    play(scene.warmMs,Warm);
     desk.count();
     const auto before=dcvs.stats();
     const auto submits=dcvs.submissions();
-    play(10000);
+    play(scene.sampleMs,Video);
     const auto after=dcvs.stats();
     uint64_t high=0,total=0;
     for(unsigned i=0;i<=table.count;++i) {
@@ -85,30 +92,44 @@ static Result replay(bool extra, uint32_t ceiling)
         if(i && levels[i-1].khz>=967000)high+=ns;
     }
     CHECK(total>0 && normal.shown>0);
-    CHECK(normal.requested==600 && added.requested==(extra?27u:0u));
+    CHECK(normal.requested==scene.expected && added.requested==(scene.extra?27u:0u));
     CHECK(!normal.skipped && !added.skipped);
-    Result result{desk.fps(),desk.mhz(),100.*high/total,100.*(after.busyNs-before.busyNs)/total,0};
+    Result result{desk.fps(),desk.mhz(),100.*high/total,100.*(after.busyNs-before.busyNs)/total,0,0,normal.missedFirst};
     const auto count=dcvs.submissions()-submits;
     CHECK(count==normal.requested+added.requested);
-    desk.count();
-    const Desk::Load drag{.kcycles=4200,.ahead=1};
-    desk.run(&drag,1000);
-    result.dragFps=desk.fps();
-    std::printf("Video extra=%d cap_khz=%u submits=%u fps=%.1f avg_mhz=%.1f ge967_pct=%.1f busy_pct=%.1f video_late=%u/%u extra_late=%u/%u drag_fps=%.1f\n",
-                extra,ceiling,count,result.fps,result.mhz,result.highPct,result.busyPct,
-                normal.missedFirst,normal.shown,added.missedFirst,added.shown,result.dragFps);
+    play(250,Drag);
+    result.firstDrag=animation.shown;
+    play(750,Drag);
+    result.drag=animation.shown;
+    CHECK(animation.requested==120);
+    std::printf("Video scene=%s cap_khz=%u submits=%u fps=%.1f avg_mhz=%.1f ge967_pct=%.1f busy_pct=%.1f video_late=%u/%u extra_late=%u/%u drag_250ms=%u drag_1s=%u drag_skipped=%u\n",
+                scene.name,ceiling,count,result.fps,result.mhz,result.highPct,result.busyPct,
+                normal.missedFirst,normal.shown,added.missedFirst,added.shown,result.firstDrag,result.drag,animation.skipped);
     adreno830_dcvs_set_ceiling(0);
     return result;
 }
 
 int main()
 {
-    const auto steady=replay(false,0);
-    const auto mixed=replay(true,0);
-    const auto capped=replay(true,525000);
-    const auto low=replay(true,342000);
+    // 4.1 M cycles is an estimate in #929. The phase and extra work are hypotheses.
+    const Desk::Load video{.kcycles=4100,.startMs=3.5};
+    const Scenario extra{"redraw",video,"10",600,2000,10000,true};
+    const auto steady=replay({"steady",video,"10",600});
+    const auto mixed=replay(extra);
+    const auto capped=replay(extra,525000);
+    const auto low=replay(extra,342000);
+    const auto alternating=replay({"2-1",video,"101",800});
+    const auto uneven=replay({"2-2-1",video,"10101",720});
+    const auto fixed=replay({"fixed",{.kcycles=1000,.fixedMs=7.5},"10",300,1500,5000});
+    const auto late=replay({"offset",{.kcycles=500,.fixedMs=6,.startMs=4.5},"10",300,1500,5000});
     CHECK(steady.fps>59 && steady.fps<61 && steady.highPct==0);
     CHECK(mixed.fps>62 && mixed.fps<64);
     CHECK(capped.mhz<=525 && low.mhz<=342 && capped.highPct==0 && low.highPct==0);
-    CHECK(mixed.dragFps>112);
+    CHECK(alternating.fps>79 && uneven.fps>71 && fixed.fps>59 && late.fps>59);
+    CHECK(alternating.missedFirst==0 && uneven.missedFirst==0);
+    CHECK(mixed.missedFirst<=271);
+    // The 30th and 120th requests can only appear after the measurement ends.
+    for(const auto &r:{steady,mixed,alternating,uneven,fixed,late})
+        CHECK(r.firstDrag==29 && r.drag==119);
+    CHECK(capped.firstDrag<steady.firstDrag && low.firstDrag<steady.firstDrag);
 }
