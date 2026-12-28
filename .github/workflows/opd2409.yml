@@ -99,6 +99,10 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
+      - name: Install FAT and partition tools for sensor and installer fixtures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mtools gdisk
       - name: Check driver and userland patches with their upstream host tests
         run: |
           tree="$RUNNER_TEMP/gpu-review"
@@ -176,8 +180,6 @@ jobs:
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mtools gdisk
           python3 tests/installer/test_opd2409_restore.py -v
           python3 upstream/tests/installer/test_boot_slot.py -v
           python3 upstream/tests/installer/test_transport.py -v \
