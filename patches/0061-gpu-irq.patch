@@ -1,0 +1,409 @@
+From 917e7cc537a47f6ad9ee741338ea6d6233bfe75d Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:41:33 +0800
+Subject: [PATCH] gpu: guard A830 interrupt transitions and restore the polling
+ mask
+
+Adapt cyq1017's #1015 (071f4bc8). Check GX and the IFPC fence before
+accessing RBBM. Hold OOB_GPU over runtime transitions because a primary
+handler may drop KEEPALIVE. Poll the fence without changing its hold.
+Refuse requests while fatal masking is visible. Skip the extra access
+on steady polls.
+The DCVS service already holds register access across pollFaults and
+recovery refuses collapse while that access is outstanding.
+
+Publish polling changes only after success, including device-only masking
+on platforms without disable. Leave the S6 mask intact before first attach.
+Mask again on a failed resume when accessible, and on restore after CP
+initialization when still polling. Exercise the guards, refusals, restore,
+the DCVS reader scope and cold recovery admission in host tests.
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Irq.cpp   |  42 +++--
+ drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.h |   3 +-
+ .../Sm8750Gpu/adreno830/Adreno830Start.cpp    |   7 +-
+ .../adreno830/tests/test_a830irq.cpp          | 159 +++++++++++++++++-
+ drivers/soc/gpu/tests/opp-policy.cpp          |  11 +-
+ drivers/soc/gpu/tests/gmu-cold-recovery.cpp   |   4 +-
+ 6 files changed, 208 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.cpp
+index 1f471dad..95291e65 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.cpp
+@@ -178,7 +178,13 @@ bool A830Irq::keepAlive(bool on)
+ {
+     if(!config_.gmu.valid())return true;
+     config_.gmu.write32(config_.gmu.cookie,A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE),on?1u:0u);
+-    if(!on)return true;
++    return !on || waitForFence();
++}
++
++/* Runtime IRQ transitions already hold OOB_GPU. Do not clear a primary handler's KEEPALIVE. */
++bool A830Irq::waitForFence()
++{
++    if(!config_.gmu.valid())return false;
+     for(unsigned poll=0;;++poll) {
+         if(config_.gmu.read32(config_.gmu.cookie,A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL))==A830_AHB_FENCE_CTRL_ALLOW)
+             return true;
+@@ -248,8 +254,10 @@ IOReturn A830Irq::attach(uint32_t intid)
+     if(gpu_guard_.attached())return kIOReturnExclusiveAccess;
+     /* ARCHITECTURE 3.4 S8: clear what is pending (the CP init fence of S6 left bit20) before the line is enabled. The mask
+      * itself was programmed in S6 (A830Cp, 4.8 step 16). */
++    if(!gxAcquire())return kIOReturnNotReady;
+     const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
+     gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status|A8XX_INT_MASK);
++    gxRelease();
+     __atomic_store_n(&stats_.last_status,status,__ATOMIC_RELAXED);
+     const IOReturn result=gpu_guard_.attach(config_.platform,intid,false,A830IrqOffGpu,A830_IRQ_STORM_GPU,primaryTrampoline,this,
+                                             maskGpu,this,false);
+@@ -258,22 +266,33 @@ IOReturn A830Irq::attach(uint32_t intid)
+ 
+ IOReturn A830Irq::setUserEnabled(bool enabled,uint32_t intid)
+ {
+-    if(!started_)return kIOReturnNotReady;
++    RecoveryAccess access(*this);
++    if(!access.allowed() || !started_ || fatalMasked())return kIOReturnNotReady;
+     if(!enabled) {
+-        if(__atomic_exchange_n(&user_polled_,true,__ATOMIC_ACQ_REL))return kIOReturnSuccess;
+-        gpuWrite(A8XX_RBBM_INT_0_MASK,0);
++        if(__atomic_load_n(&user_polled_,__ATOMIC_ACQUIRE))return kIOReturnSuccess;
++        /* Before first attach keep the S6 mask. With GX up, check the fence before changing either side. */
++        const bool mask=gpu_guard_.attached() && __atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE);
++        if(mask && ifpc() && !waitForFence())return kIOReturnNotReady;
+         const IOReturn result=gpu_guard_.suspend();
+-        return result;
++        if(result!=kIOReturnSuccess && !(mask && result==kIOReturnUnsupported))return result;
++        if(mask)gpuWrite(A8XX_RBBM_INT_0_MASK,0);
++        __atomic_store_n(&user_polled_,true,__ATOMIC_RELEASE);
++        return kIOReturnSuccess;
+     }
+     if(__atomic_load_n(&polled_,__ATOMIC_ACQUIRE) || gpu_guard_.off())return kIOReturnNotReady;
+-    const bool wasPolled=__atomic_exchange_n(&user_polled_,false,__ATOMIC_ACQ_REL);
+-    if(!gpu_guard_.attached())return attach(intid);
+-    if(!wasPolled)return kIOReturnSuccess;
++    if(!gpu_guard_.attached()) {
++        const IOReturn result=attach(intid);
++        if(result==kIOReturnSuccess)__atomic_store_n(&user_polled_,false,__ATOMIC_RELEASE);
++        return result;
++    }
++    if(!__atomic_load_n(&user_polled_,__ATOMIC_ACQUIRE))return kIOReturnSuccess;
++    if(!__atomic_load_n(&gx_on_,__ATOMIC_ACQUIRE) || (ifpc() && !waitForFence()))return kIOReturnNotReady;
+     const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
+     gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
++    gpuWrite(A8XX_RBBM_INT_0_MASK,A8XX_INT_MASK);
+     const IOReturn result=gpu_guard_.resume();
+-    if(result==kIOReturnSuccess)gpuWrite(A8XX_RBBM_INT_0_MASK,A8XX_INT_MASK);
+-    else __atomic_store_n(&user_polled_,true,__ATOMIC_RELEASE);
++    if(result==kIOReturnSuccess)__atomic_store_n(&user_polled_,false,__ATOMIC_RELEASE);
++    else if(!ifpc() || waitForFence())gpuWrite(A8XX_RBBM_INT_0_MASK,0);
+     return result;
+ }
+ 
+@@ -572,10 +591,11 @@ IOReturn A830Irq::restore()
+     __atomic_store_n(&error_pending_,0u,__ATOMIC_RELEASE);
+     __atomic_store_n(&gx_on_,true,__ATOMIC_RELEASE);
+     const bool polled=this->polled();
+-    /* Whatever the reset left pending is stale; the mask is A830Cp's (hw_init programmed it again). */
++    /* Whatever the reset left pending is stale; CP hw_init also unmasked the source, even in polling mode. */
+     if(gxAcquire()) {
+         const uint32_t status=gpuRead(A8XX_RBBM_INT_0_STATUS);
+         if(status)gpuWrite(A8XX_RBBM_INT_CLEAR_CMD,status);
++        if(polled)gpuWrite(A8XX_RBBM_INT_0_MASK,0);
+         gxRelease();
+     }
+     __atomic_store_n(&fatal_masked_,false,__ATOMIC_RELEASE);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.h
+index d27140db..1be09a62 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Irq.h
+@@ -227,6 +227,7 @@ class A830Irq final {
+     void gpuWrite(uint32_t dword,uint32_t value);
+     void lockMmio();
+     void unlockMmio();
++    bool waitForFence();
+     bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
+     bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows only if true */
+     void gxRelease();
+@@ -278,7 +279,7 @@ public:
+     IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
+     bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
+     IOReturn restore();
+-    // Caller holds power access; applies a user request without clearing a hardware fallback.
++    // Runtime caller holds GX power access; applies a user request without clearing a hardware fallback.
+     IOReturn setUserEnabled(bool enabled,uint32_t intid);
+     /* IFPC (P2, M13): the top half and the snapshot keep GX alive (GMU KEEPALIVE, AHB fence poll 100 x 1 us). */
+     void setIfpc(bool on) {__atomic_store_n(&ifpc_,on,__ATOMIC_RELEASE);}
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+index 37372ea2..82887f70 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+@@ -2251,7 +2251,12 @@ void reportSlumbers(uint64_t now)
+ uint32_t runtimeIrqWanted=1;
+ void dcvsPollFaults(void *)
+ {
+-    g830.irq.setUserEnabled(__atomic_load_n(&runtimeIrqWanted,__ATOMIC_ACQUIRE)!=0,g830.board->irq_gpu);
++    /* Only a transition needs OOB_GPU. An in-flight handler can clear the shared KEEPALIVE bit. */
++    const bool enabled=__atomic_load_n(&runtimeIrqWanted,__ATOMIC_ACQUIRE)!=0;
++    if(enabled==g830.irq.polled() && !(enabled && g830.irq.off()) && g830.power_state.accessBegin(true)) {
++        g830.irq.setUserEnabled(enabled,g830.board->irq_gpu);
++        g830.power_state.accessEnd(true);
++    }
+     if(g830.gmu.interruptsOff() || !g830.gmu.interruptsWired())g830.gmu.pollFatal();
+     g830.smmu.poll();
+     if(g830.fence.polling())g830.power_state.noteRetired();   /* no fence interrupt does */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830irq.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830irq.cpp
+index 1d594ef4..218ac1cb 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830irq.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830irq.cpp
+@@ -93,8 +93,11 @@ bool touched(const std::vector<FakeAccess> &log,uint32_t dword,bool write)
+ 
+ /* Platform tables for "export missing" and "attach refused". */
+ IOReturn refuseAttach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *) {return kIOReturnNoResources;}
++IOReturn refuseToggle(uint32_t) {return kIOReturnNoResources;}
+ const A830IrqPlatform kNoDisable={armcpu_spi_attach,nullptr,nullptr,armcpu_spi_count};
+ const A830IrqPlatform kRefuse={refuseAttach,armcpu_spi_disable,armcpu_spi_enable,armcpu_spi_count};
++const A830IrqPlatform kRefuseEnable={armcpu_spi_attach,armcpu_spi_disable,refuseToggle,armcpu_spi_count};
++const A830IrqPlatform kRefuseDisable={armcpu_spi_attach,refuseToggle,armcpu_spi_enable,armcpu_spi_count};
+ const A830IrqPlatform kNoAttach={nullptr,nullptr,nullptr,nullptr};
+ 
+ void attachClearsAndWires()
+@@ -475,7 +478,7 @@ void fallBack()
+     EXPECT(rig->fence.waitNs(1,0)==kIOReturnSuccess && HostRunCalls(true)==1 && sink.last_completed==1);
+ }
+ 
+-/* Neither attach() nor restore() writes RBBM_INT_0_MASK: it is A830Cp's. */
++/* In interrupt mode neither attach() nor restore() writes RBBM_INT_0_MASK: it is A830Cp's. */
+ void maskIsNotOurs()
+ {
+     Rig *rig=fresh();
+@@ -490,18 +493,166 @@ void maskIsNotOurs()
+ 
+ void runtimeControl()
+ {
+-    Rig *r=fresh();
++    Rig *r=fresh(true,nullptr,false,true);
++    r->irq.setIfpc(true);
+     EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+     EXPECT(gGic.enabled(kGpuIntid) && !r->irq.polled());
+     EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
+     EXPECT(!gGic.enabled(kGpuIntid) && r->gpu.maskNow()==0 && r->irq.polled());
+     EXPECT(r->irq.quiesce(true)==kIOReturnSuccess);
++    r->gpu.mask=A8XX_INT_MASK;   /* CP hw_init restored the device mask */
+     EXPECT(r->irq.restore()==kIOReturnSuccess);
+-    EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
++    EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled() && r->gpu.maskNow()==0);
+     EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+     EXPECT(gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A8XX_INT_MASK && !r->irq.polled());
+ }
+ 
++void runtimeDisable()
++{
++    Rig *r=fresh(true,&kRefuseDisable,false,true);
++    r->irq.setIfpc(true);
++    EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++    for(unsigned i=0;i<2;++i) {
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnNoResources);
++        EXPECT(!r->irq.polled() && gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A8XX_INT_MASK);
++        EXPECT(r->gmu.get(A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE))==0);
++    }
++
++    r=fresh(true,&kNoDisable);
++    EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++    EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
++    EXPECT(r->irq.polled() && gGic.enabled(kGpuIntid) && r->gpu.maskNow()==0);
++    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess && r->gpu.maskNow()==A8XX_INT_MASK);
++
++    r=fresh(true,nullptr,false,true);
++    r->irq.setIfpc(true);
++    EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
++    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
++    EXPECT(!r->irq.polled() && gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A8XX_INT_MASK);
++    const uint64_t before=r->gpu.accessCount();
++    const unsigned disables=gGic.disables;
++    r->gmu.set(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL),1);
++    EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnNotReady);
++    EXPECT(!r->irq.polled() && gGic.enabled(kGpuIntid) && gGic.disables==disables);
++    EXPECT(r->gpu.accessCount()==before && r->gmu.get(A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE))==0);
++    for(bool enabled:{true,false}) {
++        if(!enabled) {
++            r->gmu.set(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL),0);
++            EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
++        }
++        const uint64_t accesses=r->gpu.accessCount();
++        const auto writes=r->gmu.writes.size();
++        EXPECT(r->irq.setUserEnabled(enabled,kGpuIntid)==kIOReturnSuccess);
++        EXPECT(r->gpu.accessCount()==accesses && r->gmu.writes.size()==writes);
++    }
++}
++
++void runtimeControlIfpcAndRecovery()
++{
++    const uint32_t keepalive=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE);
++    const uint32_t fence=A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL);
++
++    // 1. Attach owns KEEPALIVE. Runtime transitions under OOB_GPU must leave a running handler's hold alone.
++    {
++        Rig *r=fresh(true,nullptr,false,true);
++        r->irq.setIfpc(true);
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess && gGic.enabled(kGpuIntid) && !r->irq.polled());
++        {
++            std::lock_guard<std::mutex> g(r->gmu.m);
++            EXPECT(r->gmu.writes.size()==2 && r->gmu.writes[0].dword==keepalive && r->gmu.writes[0].value==1 &&
++                   r->gmu.writes[1].dword==keepalive && r->gmu.writes[1].value==0);
++            r->gmu.writes.clear();
++        }
++        r->gmu.set(keepalive,1);   /* primary() has entered but has not finished */
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && !gGic.enabled(kGpuIntid) && r->irq.polled());
++        EXPECT(r->gmu.get(keepalive)==1 && r->gmu.writes.empty());
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess && gGic.enabled(kGpuIntid) && !r->irq.polled());
++        EXPECT(r->gpu.maskNow()==A8XX_INT_MASK);
++        EXPECT(r->gmu.get(keepalive)==1 && r->gmu.writes.empty());
++        r->gmu.set(keepalive,0);
++        // 2. Closed AHB fence on attached re-enable: returns kIOReturnNotReady, 0 GX accesses, keeps polled().
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->irq.polled());
++        r->gmu.set(fence,1);
++        const uint64_t before=r->gpu.accessCount();
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->gpu.accessCount()==before && r->irq.polled() && !gGic.enabled(kGpuIntid));
++        EXPECT(r->gmu.get(keepalive)==0);
++        r->gmu.set(fence,0);
++    }
++    // A hard fault deliberately leaves KEEPALIVE and the fence-only mask for fault handling.
++    {
++        Rig *r=fresh(true,nullptr,false,true);
++        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++        r->irq.setIfpc(true);
++        r->gpu.raise(A8XX_RBBM_INT_0_CP_HW_ERROR);
++        EXPECT(gGic.deliver(kGpuIntid)==1 && r->irq.fatalMasked());
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->gmu.get(keepalive)==1 && r->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY);
++        EXPECT(gGic.enabled(kGpuIntid) && !r->irq.polled());
++        HostRunCalls(true);
++    }
++    // 3. GX off with user_polled_ == false: both disable and re-enable touch 0 GX registers and emit 0 KEEPALIVE writes.
++    {
++        Rig *r=fresh(true,nullptr,false,true);
++        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++        r->irq.setIfpc(true);
++        EXPECT(r->irq.quiesce(true)==kIOReturnSuccess);
++        {
++            std::lock_guard<std::mutex> g(r->gmu.m);
++            r->gmu.writes.clear();
++        }
++        const uint64_t offAccesses=r->gpu.accessCount();
++        EXPECT(!r->irq.polled());
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->gpu.accessCount()==offAccesses && r->irq.polled() && !gGic.enabled(kGpuIntid));
++        {
++            std::lock_guard<std::mutex> g(r->gmu.m);
++            for(const auto &w:r->gmu.writes) EXPECT(w.dword!=keepalive);
++        }
++    }
++    // 4. Recovery quiesced: setUserEnabled() returns kIOReturnNotReady without touching GX or GIC.
++    {
++        Rig *r=fresh();
++        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++        EXPECT(r->irq.quiesceForRecovery()==kIOReturnSuccess);
++        const uint64_t before=r->gpu.accessCount();
++        const unsigned enables=gGic.enables,disables=gGic.disables;
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->gpu.accessCount()==before && !gGic.enabled(kGpuIntid));
++        EXPECT(gGic.enables==enables && gGic.disables==disables);
++    }
++    // 5. Failed attach() from setUserEnabled(true) (both closed fence and platform refusal) keeps polled() == true.
++    {
++        Rig *r=fresh(true,nullptr,false,true);
++        r->irq.setIfpc(true);
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->irq.polled());
++        r->gmu.set(fence,1);
++        const uint64_t before=r->gpu.accessCount();
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
++        EXPECT(r->gpu.accessCount()==before && r->irq.polled() && !gGic.enabled(kGpuIntid) && r->gmu.get(keepalive)==0);
++    }
++    {
++        Rig *r=fresh(true,&kRefuse,false,true);
++        r->irq.setIfpc(true);
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->irq.polled());
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNoResources);
++        EXPECT(r->irq.polled() && !gGic.enabled(kGpuIntid) && r->gmu.get(keepalive)==0);
++    }
++    // 6. resume() failure keeps user_polled_ = true and re-masks RBBM_INT_0_MASK = 0 under OOB_GPU.
++    {
++        Rig *r=fresh(true,&kRefuseEnable,false,true);
++        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
++        r->irq.setIfpc(true);
++        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->irq.polled());
++        r->gmu.set(keepalive,1);
++        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNoResources);
++        EXPECT(r->irq.polled() && r->gpu.maskNow()==0 && !gGic.enabled(kGpuIntid));
++        EXPECT(r->gmu.get(keepalive)==1 && r->gmu.writes.empty());
++    }
++}
++
+ void mmioDirect()
+ {
+     uint32_t window[4]={1,2,3,4};
+@@ -515,7 +666,9 @@ void mmioDirect()
+ int main()
+ {
+     HostManualCalls(true);
++    runtimeDisable();
+     runtimeControl();
++    runtimeControlIfpcAndRecovery();
+     mmioDirect();
+     attachClearsAndWires();
+     attachFailures();
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index f40287df..2c269c0b 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -219,7 +219,13 @@ static void testFullTableAndAcd()
+         const A830DcvsTable table={bins[bin],uint8_t(counts[bin]),kDdr,12};
+         const Sm8750TsensIo sensors={nullptr,tsens};
+         temperature=450;
+-        CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
++        A830DcvsOps ops=gDcvsOps;
++        ops.context=&power;
++        ops.pollFaults=[](void *ctx) {
++            CHECK(static_cast<A830PowerState *>(ctx)->registerAccessInProgress());
++            ++gOps.polls;
++        };
++        CHECK(dcvs.init(c,table,gIo,gPowerEnv,ops,&power,&recovery,&sensors)==kIOReturnSuccess);
+         CHECK(dcvs.start()==kIOReturnSuccess);
+         const auto step=[&] {
+             gEnv.now+=16000000;
+@@ -245,6 +251,9 @@ static void testFullTableAndAcd()
+         adreno830_dcvs_set_ceiling(0);step();
+         CHECK(dcvs.ceiling()==counts[bin]);
+         temperature=450;
++        gEnv.now+=uint64_t(c.statusMs)*1000000u;
++        dcvs.serviceTick(gEnv.now);
++        CHECK(gOps.polls==1 && !power.registerAccessInProgress());
+     }
+ }
+ 
+diff --git a/drivers/soc/gpu/tests/gmu-cold-recovery.cpp b/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
+index d127dfd1..54861851 100644
+--- a/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
++++ b/drivers/soc/gpu/tests/gmu-cold-recovery.cpp
+@@ -358,11 +358,13 @@ void testColdRestartFlow()
+ 
+     /* 4. Register/table access held across beginRecovery drain -> refuse reset and declare lost. */
+     h.setup(20);
++    h.forceOffResult = kIOReturnTimeout;  // would take the cold collapse path if admitted
+     CHECK(h.power.accessBegin(false));
+     CHECK(h.power.registerAccessInProgress());
+     CHECK(h.rec.recover(A830FaultHang, 0) == kIOReturnTimeout);
+     h.power.accessEnd(false);
+-    CHECK(h.rec.lost());
++    CHECK(h.rec.lost() && !h.power.accessBegin(false));
++    CHECK(h.count("gmuForceOff") == 0);
+     CHECK(h.count("prepareCxCollapse") == 0 && h.count("cxPowerOff") == 0 && h.count("cpStart") == 0);
+ 
+     std::puts("PASS: single cold CX collapse recovery, !cxAccessible path, StillOn abort, register-access drain guard");
