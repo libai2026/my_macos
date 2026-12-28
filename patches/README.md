@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前四十七份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前四十九份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -51,6 +51,8 @@
 | 0056 | John962-65 · [#1026](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1026) · `8d714e2f` | [休眠尾包](../docs/bluetooth-waits.md)保留停止接收前后的两批数据，唤醒后按容量恢复流控。 |
 | 0057 | John962-65 · [#1025](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1025) · `0d72b666` | [等待应答](../docs/bluetooth-waits.md)时区分已排队和可以立即发送的命令。 |
 | 0058 | lester2pastm · [#1019](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1019) · `b1a3b2b0` · 下游适配 | [串口发送等待](../docs/bluetooth-waits.md)使用水位和完成中断，沿用 0053 整批接收判断。 |
+| 0059 | stmtc233 · [#1036](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1036) · `c15f066a` · 下游适配 | [换环写入](../docs/gpu-ring-switch.md)每 32 位独立确认，覆盖低位和高位的丢写与超时。 |
+| 0060 | stmtc233 · [#1036](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1036) · `3d099523` · 注释调整 | [Gen8 围栏](../docs/gpu-ring-switch.md)按切换控制寄存器设置起点，验证 GMU 启动序列。 |
 
 [0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
@@ -77,8 +79,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0059-installer-ui.patch
-git add patches/0059-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0061-installer-ui.patch
+git add patches/0061-installer-ui.patch
 git diff --cached --stat
 ```
 
