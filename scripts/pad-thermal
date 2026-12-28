@@ -307,13 +307,18 @@ sleep_status=$(sleep_fields snapshot)
 
 {
     data=$thermal
+    field thermal_state thermal-state
+    field cpu_thermal_limit_pct cpu-speed-limit
     field cpu_c hottest-cpu-deci-c
     field gpu_c gpu-temp-deci-c
     field skin_c skin-mC
     field xo_c xo-mC
-    field thermal_state thermal-state
+    field gpu_cooling_state gpu-cooling-state
+    field gpu_thermal_limit_mhz gpu-ceiling-khz
     field thermal_lpm low-power-mode bool
     for n in 0 1; do
+        field "cpu${n}_c" "cpu$n-temp-deci-c"
+        field "cpu${n}_cooling_state" "cpu$n-cooling-state"
         field "cpu${n}_mhz" "cpu$n-current-khz"
         field "cpu${n}_ceiling_mhz" "cpu$n-ceiling-khz"
     done
@@ -327,13 +332,23 @@ sleep_status=$(sleep_fields snapshot)
     field charging IsCharging bool
     printf '%s\n' "$sleep_status"
 } | awk '
-    BEGIN { scale["cpu_c"]=scale["gpu_c"]=10; scale["battery_c"]=100; scale["skin_c"]=scale["xo_c"]=1000 }
+    BEGIN { scale["cpu_c"]=scale["cpu0_c"]=scale["cpu1_c"]=scale["gpu_c"]=10
+            scale["battery_c"]=100; scale["skin_c"]=scale["xo_c"]=1000 }
     {
         key=$1
         v=$2
         if (v == "true") v=1
         if (v == "false") v=0
+        # Critical publishes the trip in place of the CPU peak, then skips the
+        # normal sensor, frequency and cooling properties. Do not reuse those.
+        if (critical && (key ~ /^cpu[01]_/ || key ~ /^(cpu_c|gpu_c|skin_c|xo_c|gpu_cooling_state|gpu_thermal_limit_mhz)$/))
+            v="unknown"
         if (v !~ /^-?[0-9]+$/ || NF != 2) v="unknown"
+        else if (key=="thermal_state") {
+            if (v<0 || v>3) v="unknown"
+            critical=(v==3)
+        } else if (key=="cpu_thermal_limit_pct" && (v<1 || v>100)) v="unknown"
+        else if ((key ~ /_cooling_state$/ || key=="gpu_thermal_limit_mhz") && (v<0 || v>4294967295)) v="unknown"
         else if (key in scale) {
             # IORegistry may expose signed 32-bit temperatures as unsigned integers.
             if (v >= 2147483648) v-=4294967296

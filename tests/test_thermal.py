@@ -72,11 +72,60 @@ print(str(obj).lower())
             'PowerTelemetryData': {'SystemLoad': 18800, 'SystemPowerIn': 5000}})
         self.assertEqual(self.sample(), dict(
             cpu_c='98.00', gpu_c='80.20', skin_c='55.00', xo_c='42.65', thermal_state='0',
+            cpu0_c='unknown', cpu1_c='unknown', cpu_thermal_limit_pct='unknown',
+            cpu0_cooling_state='unknown', cpu1_cooling_state='unknown',
+            gpu_cooling_state='unknown', gpu_thermal_limit_mhz='unknown',
             thermal_lpm='0', cpu0_mhz='900.000', cpu1_mhz='4320.000',
             cpu0_ceiling_mhz='2400.000', cpu1_ceiling_mhz='4320.000', policy_lpm='0',
             gpu_policy_limit_mhz='0.000', battery_c='35.00', system_w='18.800',
             external='1', charging='0', suspends='22', usb_wakes='21', sleep_aborted='0',
             sleep_cancelled='unknown', sleep_total_ms='1234', lpm_agreement='off'))
+
+    def test_hot_readings_do_not_determine_throttling(self):
+        # Same temperatures as #1022, synthetic controls. XO and hysteresis can
+        # affect cooling independently of the instantaneous peak temperatures.
+        fields = {'hottest-cpu-deci-c': 1060, 'cpu0-temp-deci-c': 950,
+                  'cpu1-temp-deci-c': 1060, 'gpu-temp-deci-c': 1040, 'skin-mC': 70000,
+                  'thermal-state': 0, 'cpu-speed-limit': 100, 'cpu0-cooling-state': 0,
+                  'cpu1-cooling-state': 0, 'gpu-cooling-state': 0, 'gpu-ceiling-khz': 0}
+        self.service('Sm8750Policy', {'sm8750-policy-gpu-khz': 342000})
+        self.service('AppleSmartBattery', {'Temperature': 4600, 'PowerTelemetryData': {'SystemLoad': 18000}})
+        self.service('Sm8750Thermal', fields)
+        got = self.sample()
+        self.assertEqual([got[k] for k in ('cpu0_c', 'cpu1_c', 'cpu_c', 'gpu_c', 'skin_c', 'battery_c', 'system_w')],
+                         ['95.00', '106.00', '106.00', '104.00', '70.00', '46.00', '18.000'])
+        self.assertEqual((got['gpu_thermal_limit_mhz'], got['gpu_policy_limit_mhz']), ('0.000', '342.000'))
+        self.assertEqual((got['cpu_thermal_limit_pct'], got['gpu_cooling_state']), ('100', '0'))
+        fields.update({'thermal-state': 1, 'cpu-speed-limit': 83, 'cpu1-cooling-state': 2,
+                       'gpu-cooling-state': 5, 'gpu-ceiling-khz': 734000})
+        self.service('Sm8750Thermal', fields)
+        got = self.sample()
+        self.assertEqual((got['cpu0_cooling_state'], got['cpu1_cooling_state'], got['gpu_cooling_state']),
+                         ('0', '2', '5'))
+        self.assertEqual((got['cpu_thermal_limit_pct'], got['gpu_thermal_limit_mhz'], got['gpu_policy_limit_mhz']),
+                         ('83', '734.000', '342.000'))
+
+    def test_critical_trip_is_not_a_measured_cpu_peak(self):
+        self.service('Sm8750Thermal', {'thermal-state': 3, 'hottest-cpu-deci-c': 1250, 'cpu-speed-limit': 11,
+                                      'gpu-temp-deci-c': 780, 'skin-mC': 41000, 'xo-mC': 40000,
+                                      'cpu1-temp-deci-c': 850, 'cpu1-current-khz': 900000,
+                                      'gpu-ceiling-khz': 0, 'gpu-cooling-state': 0, 'cpu0-cooling-state': 0})
+        self.service('AppleSmartBattery', {'Temperature': 3900})
+        got = self.sample(code=2)
+        self.assertEqual((got['thermal_state'], got['cpu_thermal_limit_pct'], got['battery_c']), ('3', '11', '39.00'))
+        for key in ('cpu_c', 'gpu_c', 'skin_c', 'xo_c', 'cpu1_c', 'cpu1_mhz',
+                    'gpu_thermal_limit_mhz', 'gpu_cooling_state', 'cpu0_cooling_state'):
+            self.assertEqual(got[key], 'unknown')
+
+    def test_invalid_cooling_data_is_not_an_inactive_limit(self):
+        self.service('Sm8750Thermal', {'cpu0-temp-deci-c': 2**32-15, 'thermal-state': 4,
+                                      'gpu-ceiling-khz': -1, 'cpu-speed-limit': 101,
+                                      'gpu-cooling-state': 2**32, 'cpu1-cooling-state': 'PRIVATE'})
+        got = self.sample()
+        self.assertEqual(got['cpu0_c'], '-1.50')
+        for key in ('thermal_state', 'gpu_thermal_limit_mhz', 'cpu_thermal_limit_pct',
+                    'gpu_cooling_state', 'cpu1_cooling_state'):
+            self.assertEqual(got[key], 'unknown')
 
     def test_missing_fields_and_disagreement(self):
         self.service('Sm8750Thermal', {

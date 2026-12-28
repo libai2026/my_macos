@@ -21,7 +21,10 @@ sh pad-thermal
 | 输出 | 含义和限制 |
 | --- | --- |
 | `cpu_c`、`gpu_c`、`skin_c`、`xo_c`、`battery_c` | 单位 °C。依次为 CPU 热点、GPU 热点、机身内部热敏电阻、XO 测点和电池。机身测点不等于手接触处的表面温度。 |
-| `thermal_state` | 驱动报告的热状态。0 不能保证握持舒适。 |
+| `thermal_state` | 0 正常、1 有限频、2 严重、3 临界。0 不能保证握持舒适。状态为 3 时停止使用，脚本会隐藏可能过期的温度、频率与档位，退出码为 2。 |
+| `cpu0_c`、`cpu1_c`、`cpu_thermal_limit_pct` | 两簇各自的热点温度，以及两簇热上限占各自最高频率百分比的较小值。该百分比不代表 CPU 使用率。 |
+| `cpu0_cooling_state`、`cpu1_cooling_state`、`gpu_cooling_state` | 温控要求从各自最高频率往下调的档数，0 表示未降档。各档频差不等。 |
+| `gpu_thermal_limit_mhz` | GPU 温控请求上限，0 表示未要求限频或无可用档位。与策略上限分列，不能证明硬件已执行。 |
 | `system_w`、`external`、`charging` | 整机估算负载（W）、外部供电、充电中。布尔值 1 表示是，0 表示否。负载取自 `PowerTelemetryData.SystemLoad`，不能用充电器额定瓦数代替。 |
 | `cpu0_mhz`、`cpu1_mhz`、对应的 `_ceiling_mhz` | 两簇当时报告的频率和上限（MHz）。单点频率不能说明持续负载。 |
 | `policy_lpm`、`thermal_lpm`、`lpm_agreement` | 策略和温控模块各自收到的低电量状态。两者均开启显示 on，均关闭显示 off。切换时可能短暂 mismatch，持续不一致再检查策略传递。两者一致也不能证明实际功耗已下降。 |
@@ -90,7 +93,9 @@ sh pad-thermal --standby
 ## 已核对的代码和证据
 
 - [#534](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/534) 是 OPD2409 16+512 的 v0.14.1 报告。CPU 峰值 103°C，某次面板同时显示 CPU 98°C、机身测点 55°C、电池 35°C、整机 18.8 W。缺少同条件对照，不能据此认定充电、刷新率或某个驱动是主因。
-- [v0.17.0 板级定义](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L11-L24) 规定 CPU 和 GPU 的被动降频点分别是 118°C 和 105°C，另有 XO 保护。[机身传感器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v0.17.0/drivers/soc/thermal/ErhaiThermalBoard.h#L59-L61) 只做遥测。这些芯片阈值不能用作安全接触温度。没有改动硬件保护或充电参数。
+- [#1022](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1022) 是 OPD2413 16+512 的单次面板读数。未充电时 CPU 106°C、GPU 104°C、机身测点 70°C、电池 46°C、整机约 18 W。缺少前后档位、XO 温度和频率记录，无法确认是否已降频。测试用相同温度配两组模拟控制值，验证脚本能区分两种状态。
+- [v1.0.0 板级定义](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/thermal/ErhaiThermalBoard.h#L10-L24)中，CPU 热点取 TSENS0 的 1–12 和 TSENS1 的 1–4，GPU 取 TSENS2 的 1–8。被动降频点分别为 118°C 和 105°C。XO 的 88°C 和 90°C 两级保护及温度回落时的滞后也会影响档位。[机身热敏电阻](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/thermal/ErhaiThermalBoard.h#L59-L61)只做遥测。芯片阈值不能用作安全接触温度。
+- [驱动临界分支](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/thermal/Sm8750Thermal.cpp#L547-L648)发现任一 TSENS 达到 125°C 时，要求两簇降至最低档、停放 GPU 并异步请求关机。此时 CPU 热点字段写入的是阈值，常规数据没有刷新。脚本保留热状态、CPU 限速百分比和独立电池读数。未验证真机关机，未改动任何保护或充电参数。
 - [上游 6fe42da5](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6fe42da5) 修复空口误唤醒。原始报告来自 OPD2413。主机测试验证空口角色切换和真实接入状态的判定。现有安装环境构建不重编 macOS 内核，不能让原版 v0.17.0 自动获得修复。尚无 OPD2409 实机功耗、温度或续航对照。
 
 ## 进入休眠时的两个时序问题
