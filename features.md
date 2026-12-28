@@ -56,6 +56,8 @@
 | 视频播放功耗排查 · implemented | [pad-gpu](docs/thermal.md#播放视频时-gpu-长时间处于高频档) 间隔 10 秒读两次累计计数，汇总同频档位，计算每秒提交数和 ≥967 MHz 的驻留占比。`--idle` 先等 5 秒。[视频回归](docs/video-cadence.md)比较额外绘制和限频后的动画表现。 | 使用合成样本。没有测量实际视频帧率、GPU 物理时钟或功耗。 |
 | 发热排查 · implemented | [pad-thermal](docs/thermal.md) 分列温度、功耗、频率、低电量状态和睡眠计数。 | 合成数据验证单位、缺值、隐私和两模块状态差异。仍需真机确认读数。 |
 | 启动后只读检查 · implemented | `scripts/pad-status` 输出精简状态，可核对 12 位上游提交号。模拟命令测试在 `tests/test_status.py` | 设备端命令输出格式仍需实测。上游版本相同的不同下游补丁不能仅凭该字段区分。 |
+| 编解码空闲与合盖触控 · implemented | [0046、0047](docs/idle-and-thermal.md) 在最后一路释放后延时断电，合盖后让触控跟随休眠。 | 主机模拟快速重开、固件忙和键盘服务替换。待测真实唤醒与功耗。 |
+| 温度失读和供电诊断 · implemented | [0048](docs/idle-and-thermal.md) 按簇检查加速条件。[pad-thermal --charge](docs/thermal.md#带线重启后显示-usb-5-w) 对照适配器、协议和输入遥测。 | 模拟失读和带线重启后的可疑状态。未修改快充协商。 |
 
 ## Planned Features
 
@@ -72,6 +74,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-28 增加视频空闲断电、合盖触控、CPU 温度失读测试和充电只读快照。
 
 - 2026-12-28 修复视频解码重试重复计数，增加解码器负载、固件消息、零拷贝和中断主机回归。
 

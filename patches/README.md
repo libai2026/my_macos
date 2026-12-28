@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前三十四份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前三十七份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -38,6 +38,9 @@
 | 0043 | percyHu1997 · [#927](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/927) · [5ec801dc](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5ec801dc4309d73a95984e16c7938a4d06d779b4) | 手写笔断连后撤销使用中信号，让面板服务恢复之前的刷新率选择。 |
 | 0044 | percyHu1997 · [#932](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/932) · [fc9ea6e0](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/fc9ea6e06e7a064c33acf0f919611e13dc09ab69) | 触屏重装时保存本轮菜单和设备文件，续装不再沿用上次的副本。 |
 | 0045 | John962-65 · [#936](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/936) · [9b3eed35](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/9b3eed355132f686d62726297a1edfd74a44ad88) | 原地组装系统盘时检查元数据的写入长度和回读结果，异常时停止。 |
+| 0046 | 本仓 · [视频空闲](../docs/idle-and-thermal.md) | 最后一路编解码释放后延时断电，保留忙时供电和按需恢复。 |
+| 0047 | Kkverse404 · [#992](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/992) · 22896abd · 下游改编 | 触控跟随键盘盖，验证旧通知、失去订阅、开盖和唤醒。 |
+| 0048 | 本仓 · [温度失读](../docs/idle-and-thermal.md) | 无当前温度时跳过该 CPU 簇的额外加速，保留真实负载需求与热限制。 |
 
 [0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
@@ -64,8 +67,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0046-installer-ui.patch
-git add patches/0046-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0049-installer-ui.patch
+git add patches/0049-installer-ui.patch
 git diff --cached --stat
 ```
 
