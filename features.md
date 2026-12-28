@@ -49,6 +49,7 @@
 | 型号显示和预览 · implemented | `patches/0001-installer-model.patch` 使用后端型号，`scripts/preview-installer.py` 在中英文安装和维护页验证三种型号 | 使用合成数据。后端按分区布局判定的型号可能与铭牌不同，首次启动仍需核对。 |
 | USB 操作提示 · implemented | `patches/0004-installer-usb-session.patch` 将电脑操作标记与安装失败分开处理，提示页不提供重试和关机 | 模拟更新、重试及双语提示。在触屏事务开始和欢迎页重启时检查，不显示电脑实时进度。 |
 | 视频硬解码负载 · implemented | [0040](docs/video-input-demand.md) 在解码器接纳输入后计数，避免把等待空位的重试算成额外工作。 | 模拟输入槽和帧额度用尽，核对共享选档与第二路准入。真实重试频率、流畅度和功耗待测。 |
+| 解码输入峰值 · implemented | [0041](docs/video-queued-peak.md) 在接纳输入时按仍占用的槽重新计算最大包长，避免已归还的大包长期抬高选档。 | 模拟乱序归还和五组包长分布。大小交替会增加切档，实际驻留、掉帧和功耗待测。 |
 | GPU 帧期限分析 · implemented | [离线工具](docs/video-cadence.md#离线核对已有帧记录)按频率汇总已有 v2 帧事件的原始期限余量。八组回放检查切换后 250 ms 和一秒内的新动画帧。 | C 结构与合成样本已验证。跨频和缺失记录无法补回，待核对真实帧记录。 |
 | 视频播放功耗排查 · implemented | [pad-gpu](docs/thermal.md#播放视频时-gpu-长时间处于高频档) 间隔 10 秒读两次累计计数，汇总同频档位，计算每秒提交数和 ≥967 MHz 的驻留占比。`--idle` 先等 5 秒。[视频回归](docs/video-cadence.md)比较额外绘制和限频后的动画表现。 | 使用合成样本。没有测量实际视频帧率、GPU 物理时钟或功耗。 |
 | 发热排查 · implemented | [pad-thermal](docs/thermal.md) 分列温度、功耗、频率、低电量状态和睡眠计数。 | 合成数据验证单位、缺值、隐私和两模块状态差异。仍需真机确认读数。 |

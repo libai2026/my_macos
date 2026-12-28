@@ -105,6 +105,7 @@ jobs:
           check_patch 0038-gpu-slumber-status gpu-slumber
           check_patch 0039-gpu-vote-snapshots gpu-votes
           check_patch 0040-video-input-demand video-input-demand
+          check_patch 0041-video-queued-peak video-queued-peak
       - name: Replay video cadence and the transition to animation under ASan and UBSan
         run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures
