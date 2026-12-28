@@ -14,6 +14,8 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/4c19514fc7847b5dd0d81e6828c0347e28923fb3)，保留完整来源和许可。
 
+开发分支已[审查上游 1.0.1 开发快照](docs/upstream-1.0.1-review.md)，回移安装器、背光、键盘、显示、视频和无线网络等 16 项改动。基线和预构建归档仍为 v1.0.0。安装环境构建不会重编归档中的驱动。
+
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
 ## Apple 权利声明与关停承诺

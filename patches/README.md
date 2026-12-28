@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前五十二份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前六十八份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`，以及 0068、0069 的键盘驱动源码（不含测试）为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -56,6 +56,24 @@
 | 0061 | cyq1017 · [#1015](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1015) · `071f4bc8` · 下游适配 | [GPU 中断切换](../docs/gpu-irq.md)检查供电和访问围栏，拒绝时保留状态，恢复时按轮询设置重新屏蔽。 |
 | 0062 | owmhbry5 · [#1032](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1032) · `4d935c1c` · 下游适配 | [解码缓冲区](../docs/video-planes.md)为首个图像平面预留对齐空间，保留实际整页检查。 |
 | 0063 | 下游独立实现 | [编码回执](../docs/video-reply.md)与接收端共用绝对期限，保留已收到的回复及更早的固件期限。 |
+| 0064 | Erenche · [e2f159b0](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/e2f159b0596e0db9ce8c9ccd5bb8715eef48cb99) | 菜单缺项目编号时核对序列号和 GPT，保留 fastboot 检查。 |
+| 0065 | percyHu1997 · [dd0e93ef](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/dd0e93ef9f7f5a3494bc76f57800216fff96f646) | 仅回移损坏原厂启动文件的分区前拒绝测试。 |
+| 0066 | percyHu1997 · [03964590](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/03964590e4f86a409f03d8f3c8651d9011588b2b) | 安装网络设置保留引号和反斜杠。 |
+| 0067 | yzddmr6 · [0b860d3a](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/0b860d3a6c2854904583360677c0b757bf83ca1a) | 按板级配置放置安装器崩溃日志，并更新缓存键。 |
+| 0068 | percyHu1997 · [f888addb](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/f888addbfba6d19c95e3e5cd258d4f50576fcb93) | 键盘与媒体键分别记录成功报告。 |
+| 0069 | percyHu1997 · [f25702f7](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/f25702f70356b19215bc8a2fced20952822e227b) | 心跳仅恢复触控板状态。 |
+| 0070 | percyHu1997 · [45ab691c](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/45ab691c08e4cc53c8fe4cded3d23034cc762865) | 修正 C++20 下 DSC 位深读取。 |
+| 0071 | percyHu1997 · [e1ad3544](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/e1ad35443b6234bd78d5ea07d64d05ac82c5ff5e) | 背光返回前归还共享引脚。 |
+| 0072 | percyHu1997 · [c45f961a](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c45f961ad866c21c93f4348ccab730a976075527) | 缩放指针时排除边界外像素。 |
+| 0073 | percyHu1997 · [a54ec2d0](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a54ec2d0c250957e15e0bed96059c15c5976b6dd) | 识别 CTA 118、120 外接显示模式。 |
+| 0074 | matytan · [eb92e70e](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/eb92e70ef22b46dfae3e7e89e967851d2fb401f2) | 屏幕键盘同时核对设置与进程。 |
+| 0075 | cyq1017 · [4ab9b570](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/4ab9b570ee3666aa2994b3a165ed883e762ee088) | 检查编码选项并保留上游回归。 |
+| 0076 | cyq1017 · [56a4c0d8](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/56a4c0d874e2a5ad7a67594bc378680b404b615f) | 首次有效接收后再统计丢失的组帧。 |
+| 0077 | tangyang666 · [3cca0ab1](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/3cca0ab1f38a1b5a3b2e67637e377096a3986ff1) | 连同 ABI 和构建检查引入 AirLink 发送池修正。 |
+| 0078 | yzddmr6 · [c2646ec6](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c2646ec61e0bd4241bbcbc1767bb9c9505d0d3b7) | 避免为内部 awdl0 创建额外网络服务。 |
+| 0079 | yzddmr6 · [75c4e56e](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/75c4e56e665d0e38b6e274ccdda2048ddb7b81c5) | 适配备份不匹配提示，保留全部恢复拒绝条件。 |
+
+[0064–0079 的审查与升级条件](../docs/upstream-1.0.1-review.md)列出与上游重复的变更和保留的低电量策略。
 
 [0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
