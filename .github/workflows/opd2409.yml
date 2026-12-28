@@ -45,12 +45,24 @@ jobs:
           replay_cover 1
           git apply ../patches/0051-cover-scan.patch
           replay_cover 0
-      - name: Compile the battery telemetry, pen and cover callbacks for arm64e
+      - name: Replay pen notifications during display reconfiguration without changing display settings
+        working-directory: upstream
+        run: |
+          replay_panel() {
+            xcrun clang -std=c11 -framework CoreFoundation -framework CoreGraphics -framework ColorSync -framework IOKit \
+              -Iuserland/panel-rate -DEXPECT_OLD="$1" ../tests/panel-pen.c -o "$RUNNER_TEMP/panel-pen"
+            "$RUNNER_TEMP/panel-pen"
+          }
+          replay_panel 1
+          git apply ../patches/0055-panel-pen.patch
+          replay_panel 0
+      - name: Compile the battery telemetry, pen, panel and cover callbacks for arm64e
         working-directory: upstream
         run: |
           git apply ../patches/0042-bench-temperature.patch ../patches/0043-pen-disconnect.patch
           flags=(-target arm64e-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -O2 -Wall -Wextra -Werror)
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/bench/erhai-bench.c -o "$RUNNER_TEMP/bench.o"
+          xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/panel-rate/erhai-panel-rate.c -o "$RUNNER_TEMP/panel-rate.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
   check:
@@ -146,6 +158,7 @@ jobs:
           check_patch 0052-ucsi-relink wake-and-relink
           check_patch 0053-bluetooth-rx bluetooth-and-reserve
           check_patch 0054-usb-reserve bluetooth-and-reserve
+          check_patch 0055-panel-pen panel-pen
       - name: Replay video cadence and the transition to animation under ASan and UBSan
         run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures
