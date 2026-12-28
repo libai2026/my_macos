@@ -1,0 +1,60 @@
+From 56a4c0d874e2a5ad7a67594bc378680b404b615f Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:08:25 +0800
+Subject: [PATCH] wifi: ignore pre-read group frame misses before the first
+ read
+
+Do not count undecryptable group frames seen before the first decrypted frame under a newly installed GTK toward g.missed, kStaRepGroupMissed, or g.others (including misses arriving in the same poll turn as the first read). Otherwise 16 transition frames on an ordinary rekey permanently latch g.others >= 16 and disable stale-GTK rejoin recovery (#823).
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+---
+ drivers/soc/wifi/Sm8750Wifi/WifiSta.h              | 6 +++---
+ drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp | 7 ++++++-
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+index cfb64494..75e5b6bf 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+@@ -1559,19 +1559,19 @@ inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyI
+   StaGroupWatch &g = s.group;
+   if (s.step != kStaAssociated || !g.keyed) return;
+   if (read) {
+-    g.others += g.missed + missed;
++    if (g.read) g.others += g.missed + missed;
+     g.missed = 0;
+     g.read = true;
+     return;
+   }
+-  if (!missed) return;
++  if (!g.read || !missed) return;
+   if (!g.missed) g.since = nowMs;
+   g.missed += missed;
+   if (!g.said) {
+     g.said = true;
+     stadetail::say(s, kStaRepGroupMissed, keyIndex, 0);
+   }
+-  if (!g.read || g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
++  if (g.others >= kGroupMissedFrames || g.missed < kGroupMissedFrames || nowMs - g.since < kGroupMissedMs ||
+       (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
+     return;
+   s.groupLostAt = nowMs;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
+index f8827562..d281e863 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
+@@ -1294,7 +1294,12 @@ static void testStaleGroupKey()
+     CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
+     staKeyInstalled(r.s, true);
+     missGroup(r, 200, 100);
+-    CHECK(r.stays());
++    CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
++    // the first frame decrypted under the new key may arrive with old-key frames in the same turn; none of those pre-read
++    // frames may poison g.others and turn off recovery for later missed rekeys
++    staGroupFrames(r.s, 1, 16, 2, r.now);
++    missGroup(r, 51, 100);
++    CHECK(r.s.disconnect == kStaDiscGroupKey && r.count(kStaRepGroupMissed, 2) == 1);
+   }
+   // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
+   {

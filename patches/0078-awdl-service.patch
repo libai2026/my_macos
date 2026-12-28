@@ -1,0 +1,28 @@
+From c2646ec61e0bd4241bbcbc1767bb9c9505d0d3b7 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:54:30 +0800
+Subject: [PATCH] wifi: keep awdl0 out of the network services
+
+configd took it for a second Wi-Fi, gave it a link-local address and DHCP,
+and mDNSResponder then answered itself on it, so that devices on the local
+network were not found.
+
+Fixes #1044
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp b/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+index 9275bb5d..f3fad278 100644
+--- a/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
++++ b/drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp
+@@ -203,6 +203,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
+   }
+ 
+   setProperty("IOBuiltin", true);
++  setProperty("HiddenInterface", true);  // configd makes no network service of it
+ 
+   loop_ = loop;
+   loop_->retain();

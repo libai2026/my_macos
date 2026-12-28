@@ -1,0 +1,596 @@
+From 3cca0ab1f38a1b5a3b2e67637e377096a3986ff1 Mon Sep 17 00:00:00 2001
+From: tangyang666 <43315314+tangyang666@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:15:39 +0800
+Subject: [PATCH] wifi: prepare packets allocated from AirLink's Skywalk TX
+ pool
+
+IO80211VirtualInterface::allocBpfResources() fetches getTxPacketPool()
+(slot 445) and calls IOSkywalkPacketBufferPool::allocatePacket(packet, 0)
+(slot 41) to allocate _monitorPacket, then uses setDataOffset(0) and
+later sendToBpfTap()'s getDataVirtualAddress() without ever calling
+prepareWithQueue().
+
+On a real Mac, AppleBCMWLANPCIeSkywalkPacketPool overrides slot 41 to
+prepare the allocated packet with (queue=nullptr, direction=1, options=0)
+before returning it. Sm8750AirLink returned a stock
+IOSkywalkPacketBufferPool whose slot 41 only acquires the packet handle,
+leaving mBufferCount == 0 and mBuffers[0] == nullptr, so AWDL action
+frames passing through sendToBpfTap() faulted at FAR 0x58 in
+IOSkywalkPacketBuffer::getMemorySegment().
+
+Pin IOSkywalkPacketBufferPool (55 slots, 0xc0 bytes) in the 26C91 ABI
+manifest, subclass it as Sm8750SkywalkPacketPool for txPool_ with slot 41
+overridden to prepare the packet with (nullptr, 1, 0), and cover the
+subclass in awdl-abi.py, kc-build vtable checks, and host unit tests.
+
+[yzddmr6: the override calls the two functions itself, without a
+template and its mock test, and gives the packet back when it cannot be
+prepared]
+
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Codex GPT-6.2 Sol <noreply@openai.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/soc/wifi/Sm8750AirLink.json           |  26 ++--
+ .../Sm8750AirLink/Sm8750SkywalkQueues.cpp     |  51 +++++++-
+ drivers/soc/wifi/abi/26C91-mac17j.json        |  70 +++++++++-
+ drivers/soc/wifi/abi/README.md                |  13 +-
+ drivers/soc/wifi/tooling/awdl-abi.py          | 123 ++++++++++++++----
+ tools/build-support/wifi-kexts.py             |   2 +
+ 6 files changed, 242 insertions(+), 43 deletions(-)
+
+diff --git a/drivers/soc/wifi/Sm8750AirLink.json b/drivers/soc/wifi/Sm8750AirLink.json
+index f876b413..117fb5a0 100644
+--- a/drivers/soc/wifi/Sm8750AirLink.json
++++ b/drivers/soc/wifi/Sm8750AirLink.json
+@@ -28,13 +28,21 @@
+       "IOProviderClass": "Sm8750Wifi"
+     }
+   },
+-  "vtable": {
+-    "class": "Sm8750AirLinkController",
+-    "base": "IO80211Controller",
+-    "base_kext": "com.apple.iokit.IO80211Family",
+-    "slots": 471,
+-    "ignore_slots": [
+-      16
+-    ]
+-  }
++  "vtable": [
++    {
++      "class": "Sm8750AirLinkController",
++      "base": "IO80211Controller",
++      "base_kext": "com.apple.iokit.IO80211Family",
++      "slots": 471,
++      "ignore_slots": [
++        16
++      ]
++    },
++    {
++      "class": "Sm8750SkywalkPacketPool",
++      "base": "IOSkywalkPacketBufferPool",
++      "base_kext": "com.apple.iokit.IOSkywalkFamily",
++      "slots": 55
++    }
++  ]
+ }
+diff --git a/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp b/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
+index 79f6e3ef..1d19c568 100644
+--- a/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
++++ b/drivers/soc/wifi/Sm8750AirLink/Sm8750SkywalkQueues.cpp
+@@ -2,6 +2,9 @@
+ // Four-queue / two-pool Skywalk datapath for Sm8750AirLink (macOS 27.3.1 / 26C91).
+ #include "Sm8750SkywalkQueues.h"
+ 
++#include "ApplePacketPool26C91.h"
++#include "Sm8750AirLinkState.h"
++
+ #include <IOKit/IOEventSource.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -10,10 +13,8 @@
+ class IOSkywalkRxCompletionQueue;
+ class IOSkywalkTxCompletionQueue;
+ 
+-namespace {
+-
+ // 32-byte IOSkywalkPacketBufferPool::PoolOptions layout (26C91).
+-struct PoolOptions {
++struct IOSkywalkPacketBufferPool::PoolOptions {
+   uint32_t packets;
+   uint32_t buffers;
+   uint32_t capacity;
+@@ -22,7 +23,11 @@ struct PoolOptions {
+   uint32_t flags;
+   uint64_t reserved;
+ };
+-static_assert(sizeof(PoolOptions) == 32u, "26C91 PoolOptions size");
++static_assert(sizeof(IOSkywalkPacketBufferPool::PoolOptions) == 32u, "26C91 PoolOptions size");
++
++namespace {
++
++using PoolOptions = IOSkywalkPacketBufferPool::PoolOptions;
+ 
+ using SubmitAction = uint32_t (*)(OSObject *, IOSkywalkTxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
+ using SupplyAction = uint32_t (*)(OSObject *, IOSkywalkRxSubmissionQueue *, IOSkywalkPacket *const *, uint32_t, void *);
+@@ -81,6 +86,40 @@ constexpr uint32_t kEthHdrLen = 14u;
+ 
+ }  // namespace
+ 
++// IO80211VirtualInterface::allocBpfResources() reads the packet it gets here without preparing it, which leaves it no buffer.
++// Apple's drivers have a pool that does (AppleBCMWLANPCIeSkywalkPacketPool).
++class Sm8750SkywalkPacketPool : public IOSkywalkPacketBufferPool {
++  OSDeclareDefaultStructors(Sm8750SkywalkPacketPool)
++
++public:
++  static Sm8750SkywalkPacketPool *withName(const char *name, OSObject *owner, uint32_t packetType,
++                                           const PoolOptions *options)
++  {
++    auto *pool = new Sm8750SkywalkPacketPool;
++    if (!pool) return nullptr;
++    if (!pool->initWithName(name, owner, packetType, options)) {
++      pool->release();
++      return nullptr;
++    }
++    return pool;
++  }
++
++  using IOSkywalkPacketBufferPool::allocatePacket;
++
++  IOReturn allocatePacket(IOSkywalkPacket **packet, uint32_t options) override
++  {
++    IOReturn rc = IOSkywalkPacketBufferPool::allocatePacket(packet, options);
++    if (rc != kIOReturnSuccess) return rc;
++    rc = skywalkPreparePacket(*packet, nullptr, 1u, 0u);
++    if (rc != kIOReturnSuccess) {
++      deallocatePacket(*packet);
++      *packet = nullptr;
++    }
++    return rc;
++  }
++};
++OSDefineMetaClassAndStructors(Sm8750SkywalkPacketPool, IOSkywalkPacketBufferPool)
++
+ class Sm8750SkywalkEvents : public IOEventSource {
+   OSDeclareDefaultStructors(Sm8750SkywalkEvents)
+   Sm8750SkywalkQueues *port_ = nullptr;
+@@ -121,9 +160,11 @@ IOReturn Sm8750SkywalkQueues::open(IOService *owner, IOWorkLoop *loop, SendFn se
+   rx_ = static_cast<Frame *>(IOMallocZeroData(sizeof(Frame) * (kRxDepth + 1u)));
+   events_ = new Sm8750SkywalkEvents;
+ 
++  static_assert(kCapacity >= sm8750_airlink::kMaxActionBodyBytes,
++                "TX pool buffer must hold maximum accepted AWDL action frame body at offset 0");
+   const PoolOptions txOpts{kTxPoolCount, kTxPoolCount, kCapacity, 1u, kSegmentSize, 0u, 0u};
+   const PoolOptions rxOpts{kRxPoolCount, kRxPoolCount, kCapacity, 1u, kSegmentSize, 0u, 0u};
+-  txPool_ = skywalkMakePool("sm8750-awdl-tx", owner, 1u, &txOpts);
++  txPool_ = Sm8750SkywalkPacketPool::withName("sm8750-awdl-tx", owner, 1u, &txOpts);
+   rxPool_ = skywalkMakePool("sm8750-awdl-rx", owner, 1u, &rxOpts);
+ 
+   if (!rxLock_ || !rx_ || !events_ || !events_->init(owner, this) || !txPool_ || !rxPool_) {
+diff --git a/drivers/soc/wifi/abi/26C91-mac17j.json b/drivers/soc/wifi/abi/26C91-mac17j.json
+index e6070021..ee9b441d 100644
+--- a/drivers/soc/wifi/abi/26C91-mac17j.json
++++ b/drivers/soc/wifi/abi/26C91-mac17j.json
+@@ -5877,6 +5877,71 @@
+      "signature": "virtual IOReturn setRC2_BT_COEX_PARAM(apple80211_rc2_bt_coex_param *) = 0;"
+     }
+    }
++  },
++  "IOSkywalkPacketBufferPool": {
++   "bundle": "com.apple.iokit.IOSkywalkFamily",
++   "vtable_address_point": "0xfffffe000890e350",
++   "instance_size": "0xc0",
++   "base_slots": 39,
++   "pure_count": 0,
++   "pure_slot_indices": [],
++   "slots": [
++    ["0xfffffe000ae7f828", "0x3771", "__ZN25IOSkywalkPacketBufferPoolD1Ev"],
++    ["0xfffffe000ae7f830", "0x56b7", "__ZN25IOSkywalkPacketBufferPoolD0Ev"],
++    ["0xfffffe000c2a1478", "0xbaa2", "__ZNK8OSObject7releaseEi"],
++    ["0xfffffe000c2a146c", "0x3607", "__ZNK8OSObject14getRetainCountEv"],
++    ["0xfffffe000c2a143c", "0x2e4a", "__ZNK8OSObject6retainEv"],
++    ["0xfffffe000c2a140c", "0x3a87", "__ZNK8OSObject7releaseEv"],
++    ["0xfffffe000c2a1274", "0x89a9", "__ZNK8OSObject9serializeEP11OSSerialize"],
++    ["0xfffffe000ae7f890", "0xfffc", "__ZNK25IOSkywalkPacketBufferPool12getMetaClassEv"],
++    ["0xfffffe000c29de00", "0xfc74", "__ZNK15OSMetaClassBase9isEqualToEPKS_"],
++    ["0xfffffe000c2a11e4", "0x5635", "__ZNK8OSObject12taggedRetainEPKv"],
++    ["0xfffffe000ae803c0", "0xbe60", "__ZNK25IOSkywalkPacketBufferPool13taggedReleaseEPKv"],
++    ["0xfffffe000c2a1054", "0x32e5", "__ZNK8OSObject13taggedReleaseEPKvi"],
++    ["0xfffffe000c2fc030", "0x9209", "__ZN8OSObject8DispatchE5IORPC"],
++    ["0xfffffe000c4a31ec", "0xb518", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase0Ev"],
++    ["0xfffffe000c4a31b8", "0x565f", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase1Ev"],
++    ["0xfffffe000c4a3184", "0xab6d", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase2Ev"],
++    ["0xfffffe000c3e340c", "0x8ee2", "__ZN15OSMetaClassBase8DispatchE5IORPC"],
++    ["0xfffffe000c4a311c", "0x46e9", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase4Ev"],
++    ["0xfffffe000c4a30e8", "0xe986", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase5Ev"],
++    ["0xfffffe000c4a30b4", "0x7ec6", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase6Ev"],
++    ["0xfffffe000c4a3080", "0xb1d4", "__ZN15OSMetaClassBase25_RESERVEDOSMetaClassBase7Ev"],
++    ["0xfffffe000c2a1048", "0x4a6a", "__ZN8OSObject4initEv"],
++    ["0xfffffe000ae80664", "0xedc5", "__ZN25IOSkywalkPacketBufferPool4freeEv"],
++    ["0xfffffe000c4a3668", "0x0112", "__ZN8OSObject18_RESERVEDOSObject0Ev"],
++    ["0xfffffe000c4a364c", "0xb5b6", "__ZN8OSObject18_RESERVEDOSObject1Ev"],
++    ["0xfffffe000c4a3630", "0x2429", "__ZN8OSObject18_RESERVEDOSObject2Ev"],
++    ["0xfffffe000c4a3614", "0x69d8", "__ZN8OSObject18_RESERVEDOSObject3Ev"],
++    ["0xfffffe000c4a35f8", "0x682c", "__ZN8OSObject18_RESERVEDOSObject4Ev"],
++    ["0xfffffe000c4a35dc", "0x7886", "__ZN8OSObject18_RESERVEDOSObject5Ev"],
++    ["0xfffffe000c4a35c0", "0x1f38", "__ZN8OSObject18_RESERVEDOSObject6Ev"],
++    ["0xfffffe000c4a35a4", "0x3b4b", "__ZN8OSObject18_RESERVEDOSObject7Ev"],
++    ["0xfffffe000c4a3588", "0xb785", "__ZN8OSObject18_RESERVEDOSObject8Ev"],
++    ["0xfffffe000c4a356c", "0xe3f2", "__ZN8OSObject18_RESERVEDOSObject9Ev"],
++    ["0xfffffe000c4a3550", "0x5a9b", "__ZN8OSObject19_RESERVEDOSObject10Ev"],
++    ["0xfffffe000c4a3534", "0xfb88", "__ZN8OSObject19_RESERVEDOSObject11Ev"],
++    ["0xfffffe000c4a3518", "0x9439", "__ZN8OSObject19_RESERVEDOSObject12Ev"],
++    ["0xfffffe000c4a34fc", "0x69d2", "__ZN8OSObject19_RESERVEDOSObject13Ev"],
++    ["0xfffffe000c4a34e0", "0x3c13", "__ZN8OSObject19_RESERVEDOSObject14Ev"],
++    ["0xfffffe000c4a34c4", "0x7d04", "__ZN8OSObject19_RESERVEDOSObject15Ev"],
++    ["0xfffffe000ae7fb24", "0xf120", "__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcPvjPKNS_11PoolOptionsE"],
++    ["0xfffffe000ae7fb58", "0x24ca", "__ZN25IOSkywalkPacketBufferPool12initWithNameEPKcP8OSObjectjPKNS_11PoolOptionsE"],
++    ["0xfffffe000ae80e2c", "0xdfd1", "__ZN25IOSkywalkPacketBufferPool14allocatePacketEPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1124", "0xba90", "__ZN25IOSkywalkPacketBufferPool14allocatePacketEjPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1224", "0x131d", "__ZN25IOSkywalkPacketBufferPool15allocatePacketsEjPjPP15IOSkywalkPacketj"],
++    ["0xfffffe000aeb1424", "0x530b", "__ZN25IOSkywalkPacketBufferPool16deallocatePacketEP15IOSkywalkPacket"],
++    ["0xfffffe000aeb14b0", "0x39f7", "__ZN25IOSkywalkPacketBufferPool17deallocatePacketsEPP15IOSkywalkPacketj"],
++    ["0xfffffe000ae80f38", "0x29ff", "__ZN25IOSkywalkPacketBufferPool20deallocatePacketListEP15IOSkywalkPacket"],
++    ["0xfffffe000aeb157c", "0x35f5", "__ZN25IOSkywalkPacketBufferPool21deallocatePacketChainEy"],
++    ["0xfffffe000aeb1590", "0xa075", "__ZN25IOSkywalkPacketBufferPool20allocatePacketBufferEPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000aeb1644", "0x47d8", "__ZN25IOSkywalkPacketBufferPool21allocatePacketBuffersEPjPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000aeb16fc", "0x7bcd", "__ZN25IOSkywalkPacketBufferPool22deallocatePacketBufferEP21IOSkywalkPacketBuffer"],
++    ["0xfffffe000aeb179c", "0x8a47", "__ZN25IOSkywalkPacketBufferPool23deallocatePacketBuffersEPP21IOSkywalkPacketBufferj"],
++    ["0xfffffe000ae80c78", "0x9672", "__ZN25IOSkywalkPacketBufferPool9newPacketEP25IOSkywalkPacketDescriptorPP15IOSkywalkPacket"],
++    ["0xfffffe000ae80ce8", "0x307e", "__ZN25IOSkywalkPacketBufferPool15newPacketBufferEP31IOSkywalkPacketBufferDescriptorPP21IOSkywalkPacketBuffer"],
++    ["0xfffffe000ae80d28", "0xddcc", "__ZN25IOSkywalkPacketBufferPool16newMemorySegmentEP32IOSkywalkMemorySegmentDescriptorPP22IOSkywalkMemorySegment"]
++   ]
+   }
+  },
+  "linked_symbols": {
+@@ -5949,6 +6014,9 @@
+   "__ZNK15IOSkywalkPacket21getDataVirtualAddressEv": "0xfffffe000ae82268",
+   "__ZN22IOSkywalkNetworkPacket11setHeadroomEh": "0xfffffe000ae835f8",
+   "__ZN22IOSkywalkNetworkPacket19setLinkHeaderLengthEh": "0xfffffe000ae83634",
+-  "__ZN17IO80211Controller20loadCardCapabilitiesEP23IO80211SkywalkInterface": "0xfffffe000a61455c"
++  "__ZN17IO80211Controller20loadCardCapabilitiesEP23IO80211SkywalkInterface": "0xfffffe000a61455c",
++  "__ZN25IOSkywalkPacketBufferPool10gMetaClassE": "0xfffffe000cc807a0",
++  "__ZN25IOSkywalkPacketBufferPoolC2EPK11OSMetaClass": "0xfffffe000ae7f7b0",
++  "__ZN25IOSkywalkPacketBufferPoolD2Ev": "0xfffffe000ae7f820"
+  }
+ }
+diff --git a/drivers/soc/wifi/abi/README.md b/drivers/soc/wifi/abi/README.md
+index b1e79ed1..79aa7a52 100644
+--- a/drivers/soc/wifi/abi/README.md
++++ b/drivers/soc/wifi/abi/README.md
+@@ -3,7 +3,7 @@
+ 
+ `26C91-mac17j.json` pins the exact arm64e C++ ABI that `Sm8750AirLink` (`drivers/soc/wifi/Sm8750AirLink/`) compiles against for one macOS kernel collection: the vtable slot counts, arm64e `IA + addr` PAC diversities, resolved target symbols, `OSMetaClass` instance sizes, pure-virtual signatures, linked symbols, and `APPLE80211_M_*` event codes for `IO80211Family`, `IOSkywalkFamily`, `IONetworkingFamily`, and `corecapture`.
+ 
+-It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tooling/awdl-abi.py` reads: for the six IO80211 classes Sm8750AirLink subclasses and the four bases the generated headers declare (`IOEthernetController`, `IOSkywalkInterface`, `IOSkywalkNetworkInterface`, `IOSkywalkEthernetInterface`), the bundle, vtable address point, instance size, slot list (`[address, PAC diversity, target symbol]`), base slot count and pure-virtual slots; and the pinned addresses of the linked symbols. `awdl-abi.py check-kc` re-derives every slot, diversity, target symbol and instance size of all ten classes from the pinned collection's chained fixups and metaclass constructors, so the manifest is that collection's data. The C++ declarations under `pure_slots` are the one part the collection does not carry (those slots point at `___cxa_pure_virtual`); `check-object` holds the compiled subclasses to their slot counts and diversities. Generated C++ ABI headers (`AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, and `AppleInfraProtocol26C91.h`) are build outputs produced by `drivers/soc/wifi/tooling/awdl-abi.py header` and are never hand-edited out of sync with the manifest.
++It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tooling/awdl-abi.py` reads: for the seven IO80211/IOSkywalk classes Sm8750AirLink subclasses and the four bases the generated headers declare (`IOEthernetController`, `IOSkywalkInterface`, `IOSkywalkNetworkInterface`, `IOSkywalkEthernetInterface`), the bundle, vtable address point, instance size, slot list (`[address, PAC diversity, target symbol]`), base slot count and pure-virtual slots; and the pinned addresses of the linked symbols. `awdl-abi.py check-kc` re-derives every slot, diversity, target symbol and instance size of all eleven classes from the pinned collection's chained fixups and metaclass constructors, so the manifest is that collection's data. The C++ declarations under `pure_slots` are the one part the collection does not carry (those slots point at `___cxa_pure_virtual`); `check-object` holds the compiled subclasses to their slot counts and diversities. Generated C++ ABI headers (`AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, `AppleInfraProtocol26C91.h`, and `ApplePacketPool26C91.h`) are build outputs produced by `drivers/soc/wifi/tooling/awdl-abi.py header` and are never hand-edited out of sync with the manifest.
+ 
+ | Field | Value |
+ | --- | --- |
+@@ -15,14 +15,15 @@ It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tool
+ | `IO80211AWDLProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **585** slots (base 521), **65** pure virtuals (slot 504 + slots 521–584) |
+ | `IO80211InfraInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **484** slots (base 475), **1** pure virtual (slot 483 `setMacAddress(mloAddrArray &)`) |
+ | `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **207** pure virtuals (slot 483 + slots 484–689) |
+-| Linked symbols | 70 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
++| `IOSkywalkPacketBufferPool` | `com.apple.iokit.IOSkywalkFamily`, instance size `0xc0` (192 B), **55** slots (base 39), 0 pure virtuals; `allocatePacket(IOSkywalkPacket**, unsigned int)` = slot 41 (`0xdfd1`) |
++| Linked symbols | 73 pinned addresses across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
+ 
+ ## Build-Time Gates (`drivers/soc/wifi/tooling/awdl-abi.py`)
+ 
+-- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, and `AppleInfraProtocol26C91.h` from the pinned manifest.
+-- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the ten classes differ from `26C91-mac17j.json`.
+-- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, or 690), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
++- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C91.h`, `AppleAwdlProtocol26C91.h`, `AppleInfraProtocol26C91.h`, and `ApplePacketPool26C91.h` from the pinned manifest.
++- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the eleven classes differ from `26C91-mac17j.json`.
++- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra|Sm8750SkywalkPacketPool OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, 690, or 55), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`, and `allocatePacket` slot 41 on `Sm8750SkywalkPacketPool`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
+ - `awdl-abi.py check-imports [--abi DATA.json] [--descriptor KEXT.json] KC.bin OBJ1.o [OBJ2.o ...]`: verifies every undefined external symbol resolves uniquely in `KC.bin` (or `Sm8750WifiRadio.h` sibling exports from `Sm8750Wifi`).
+-- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
++- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690/55-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
+ 
+ **Never carry slot numbers across macOS seeds.** Rebuild `26C91-mac17j.json` for a new donor collection; the gates are designed to fail loudly if the collection changes.
+diff --git a/drivers/soc/wifi/tooling/awdl-abi.py b/drivers/soc/wifi/tooling/awdl-abi.py
+index 7e3b4024..99679dca 100755
+--- a/drivers/soc/wifi/tooling/awdl-abi.py
++++ b/drivers/soc/wifi/tooling/awdl-abi.py
+@@ -4,7 +4,7 @@
+ 
+     awdl-abi.py header        [--abi DATA.json] --out DIR
+     awdl-abi.py check-kc      [--abi DATA.json] KC.bin
+-    awdl-abi.py check-object  [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o
++    awdl-abi.py check-object  [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra|Sm8750SkywalkPacketPool OBJECT.o
+     awdl-abi.py check-imports [--abi DATA.json] [--descriptor KEXT.json] KC.bin OBJ1.o [OBJ2.o ...]
+     awdl-abi.py self-test     [--abi DATA.json]
+     awdl-abi.py show          [--abi DATA.json]
+@@ -103,6 +103,11 @@ SUBCLASS_CONTRACTS = {
+             22, 293, 366, 367, 381, 382, 383, 385, 386, 387, 388, 389, 390, 439,
+         }),
+     },
++    'Sm8750SkywalkPacketPool': {
++        'base': 'IOSkywalkPacketBufferPool',
++        'required_overrides': frozenset({41}),  # allocatePacket(IOSkywalkPacket**, uint32_t)
++        'allowed_overrides': frozenset({41}),
++    },
+ }
+ 
+ # Verified base classes checked against the donor kernel collection in check-kc.
+@@ -113,6 +118,7 @@ KC_CHECK_CLASSES = (
+     'IO80211AWDLProtocol',
+     'IO80211InfraInterface',
+     'IO80211InfraProtocol',
++    'IOSkywalkPacketBufferPool',
+ )
+ # Their bases, which only the generated headers read; check-kc verifies them too, so every slot, diversity, symbol and size in
+ # the manifest is re-derived from the pinned collection (only pure_slots' declarations are not in it).
+@@ -188,9 +194,14 @@ CLASS_TYPES = frozenset({
+     'IOSkywalkEthernetInterface',
+     'IOSkywalkInterface',
+     'IOSkywalkLogicalLink',
++    'IOSkywalkMemorySegment',
++    'IOSkywalkMemorySegmentDescriptor',
+     'IOSkywalkNetworkInterface',
+     'IOSkywalkPacket',
++    'IOSkywalkPacketBuffer',
++    'IOSkywalkPacketBufferDescriptor',
+     'IOSkywalkPacketBufferPool',
++    'IOSkywalkPacketDescriptor',
+     'IOSkywalkPacketQueue',
+ })
+ 
+@@ -299,6 +310,17 @@ RETURN_TYPES = {
+     'getAssocState()': 'bool',
+     'setLinkState(IO80211LinkState, unsigned int)': 'void',
+     'configureIfnet()': 'void',
++    # IOSkywalkPacketBufferPool virtuals (all non-void slots)
++    'initWithName(char const*, void*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)': 'bool',
++    'initWithName(char const*, OSObject*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*)': 'bool',
++    'allocatePacket(IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePacket(unsigned int, IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePackets(unsigned int, unsigned int*, IOSkywalkPacket**, unsigned int)': 'IOReturn',
++    'allocatePacketBuffer(IOSkywalkPacketBuffer**, unsigned int)': 'IOReturn',
++    'allocatePacketBuffers(unsigned int*, IOSkywalkPacketBuffer**, unsigned int)': 'IOReturn',
++    'newPacket(IOSkywalkPacketDescriptor*, IOSkywalkPacket**)': 'IOReturn',
++    'newPacketBuffer(IOSkywalkPacketBufferDescriptor*, IOSkywalkPacketBuffer**)': 'IOReturn',
++    'newMemorySegment(IOSkywalkMemorySegmentDescriptor*, IOSkywalkMemorySegment**)': 'IOReturn',
+ }
+ 
+ # Methods exposed as public: on each generated class so subclasses can override or invoke them
+@@ -343,6 +365,9 @@ PUBLIC_METHODS = {
+         'getAssocState', 'setMacAddress',
+     }),
+     'IO80211InfraProtocol': frozenset(),  # all pure slots are emitted public
++    'IOSkywalkPacketBufferPool': frozenset({
++        'taggedRelease', 'free', 'initWithName', 'allocatePacket', 'deallocatePacket',
++    }),
+ }
+ 
+ KERNEL_PREFIXES = (
+@@ -368,6 +393,7 @@ def load_abi(path):
+         'IO80211AWDLProtocol': (585, 521, 0x130, 65),
+         'IO80211InfraInterface': (484, 475, 0x130, 1),
+         'IO80211InfraProtocol': (690, 484, 0x130, 207),
++        'IOSkywalkPacketBufferPool': (55, 39, 0xc0, 0),
+     }
+     for cls, (slots, base, size, pure) in expected.items():
+         if cls not in classes:
+@@ -758,21 +784,43 @@ def generate_infra_stubs(abi):
+     return '\n'.join(decl_lines) + '\n', '\n'.join(def_lines) + '\n'
+ 
+ 
++def generate_packet_pool_header(abi):
++    block, ref_types = render_class_block(
++        abi, 'IOSkywalkPacketBufferPool', 'OSObject', include_nested=('PoolOptions',)
++    )
++    fwd = render_forward_decls(ref_types, exclude={'IOSkywalkPacketBufferPool'})
++    return (
++        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
++        '// Generated by drivers/soc/wifi/tooling/awdl-abi.py from drivers/soc/wifi/abi/26C91-mac17j.json.\n'
++        '// Build output pinned to macOS 27.3.1 (26C91, mac17j). Virtual declarations use Apple C++ names verbatim.\n'
++        '#pragma once\n'
++        '\n'
++        '#include <IOKit/IOReturn.h>\n'
++        '#include <libkern/c++/OSObject.h>\n'
++        '\n'
++        f'{fwd}\n'
++        '\n'
++        f'{block}\n'
++    )
++
++
+ def write_headers(abi, out_dir):
+     out = Path(out_dir)
+     out.mkdir(parents=True, exist_ok=True)
+     ctrl_path = out / 'AppleController26C91.h'
+     awdl_path = out / 'AppleAwdlProtocol26C91.h'
+     infra_path = out / 'AppleInfraProtocol26C91.h'
++    pool_path = out / 'ApplePacketPool26C91.h'
+     stubs_decl_path = out / 'AppleInfraStubsDecl26C91.inc'
+     stubs_def_path = out / 'AppleInfraStubsDef26C91.inc'
+     ctrl_path.write_text(generate_controller_header(abi))
+     awdl_path.write_text(generate_awdl_header(abi))
+     infra_path.write_text(generate_infra_header(abi))
++    pool_path.write_text(generate_packet_pool_header(abi))
+     s_decl, s_def = generate_infra_stubs(abi)
+     stubs_decl_path.write_text(s_decl)
+     stubs_def_path.write_text(s_def)
+-    return ctrl_path, awdl_path, infra_path
++    return ctrl_path, awdl_path, infra_path, pool_path
+ 
+ 
+ # --------------------------------------------------------------------------------- fileset kernelcache reader
+@@ -1367,7 +1415,8 @@ def self_test(abi):
+     problems = []
+     refused_count = 0
+ 
+-    for cls_name in ('Sm8750AirLinkController', 'Sm8750AirLinkInterface', 'Sm8750AirLinkInfra'):
++    for cls_name in ('Sm8750AirLinkController', 'Sm8750AirLinkInterface',
++                     'Sm8750AirLinkInfra', 'Sm8750SkywalkPacketPool'):
+         contract = SUBCLASS_CONTRACTS[cls_name]
+         base_info = abi['classes'][contract['base']]
+         nslots = len(base_info['slots'])
+@@ -1379,13 +1428,15 @@ def self_test(abi):
+         except Refused as exc:
+             problems.append(f'{cls_name}: refused valid synthetic vtable: {exc}')
+ 
+-        sample_pure = base_info['pure_slot_indices'][0]
+-        sample_inherited = 402 if cls_name == 'Sm8750AirLinkController' else 480
++        pure_slots = base_info['pure_slot_indices']
++        sample_slot = pure_slots[0] if pure_slots else sorted(contract['required_overrides'])[0]
++        sample_inherited = {'Sm8750SkywalkPacketPool': 44, 'Sm8750AirLinkController': 402}.get(cls_name, 480)
++        sample_missing = 20 if cls_name == 'Sm8750SkywalkPacketPool' else 200
+         cases = {}
+ 
+         # 1. Wrong PAC diversity
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1] ^ 1, True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1] ^ 1, True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['wrong PAC diversity'] = bad
+ 
+         # 2. Extra virtual method appended beyond base slot count
+@@ -1395,13 +1446,14 @@ def self_test(abi):
+ 
+         # 3. Missing slot relocation
+         bad = dict(good)
+-        del bad[200]
++        del bad[sample_missing]
+         cases['missing slot relocation'] = bad
+ 
+-        # 4. Pure-virtual residue
+-        bad = dict(good)
+-        bad[sample_pure] = ('___cxa_pure_virtual', bad[sample_pure][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+-        cases['pure-virtual residue'] = bad
++        # 4. Pure-virtual residue (for bases with pure slots)
++        if pure_slots:
++            bad = dict(good)
++            bad[pure_slots[0]] = ('___cxa_pure_virtual', bad[pure_slots[0]][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++            cases['pure-virtual residue'] = bad
+ 
+         # 5. Stolen / unexpected slot override
+         bad = dict(good)
+@@ -1413,17 +1465,17 @@ def self_test(abi):
+ 
+         # 6. Wrong PAC key
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], True, 1, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], True, 1, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['wrong PAC key'] = bad
+ 
+         # 7. Missing address diversification
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], False, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], False, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['non-address-diversified pointer'] = bad
+ 
+         # 8. Unsigned relocation
+         bad = dict(good)
+-        bad[sample_pure] = (bad[sample_pure][0], bad[sample_pure][1], True, 0, ARM64_RELOC_UNSIGNED)
++        bad[sample_slot] = (bad[sample_slot][0], bad[sample_slot][1], True, 0, ARM64_RELOC_UNSIGNED)
+         cases['unsigned relocation'] = bad
+ 
+         # 9. Un-rebound slot 16 (_RESERVEDOSMetaClassBase3 instead of Dispatch(IORPC))
+@@ -1436,8 +1488,8 @@ def self_test(abi):
+         bad[1] = (base_info['slots'][1][2], bad[1][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+         cases['parent deleting destructor in slot 1'] = bad
+ 
+-        # 11. Missing required overrides (e.g. enable/disable/configureIfnet, getLogPipes 429, getBSDInterface 293, getAssocState 439)
+-        req_slots = (272, 273, 492) if cls_name == 'Sm8750AirLinkInterface' else (293, 439) if cls_name == 'Sm8750AirLinkInfra' else (429,)
++        # 11. Missing required overrides
++        req_slots = {'Sm8750AirLinkInterface': (272, 273, 492), 'Sm8750AirLinkInfra': (293, 439), 'Sm8750SkywalkPacketPool': (41,)}.get(cls_name, (429,))
+         for req_slot in req_slots:
+             bad = dict(good)
+             bad[req_slot] = (base_info['slots'][req_slot][2], bad[req_slot][1], True, 0, ARM64_RELOC_AUTHENTICATED_POINTER)
+@@ -1462,16 +1514,19 @@ def self_test(abi):
+ 
+     # 13. Header generation sanity check
+     with tempfile.TemporaryDirectory() as tmpdir:
+-        ctrl_h, awdl_h, infra_h = write_headers(abi, tmpdir)
++        ctrl_h, awdl_h, infra_h, pool_h = write_headers(abi, tmpdir)
+         ctrl_txt = ctrl_h.read_text()
+         awdl_txt = awdl_h.read_text()
+         infra_txt = infra_h.read_text()
++        pool_txt = pool_h.read_text()
+         if 'static_assert(sizeof(IO80211Controller) == 296' not in ctrl_txt:
+             problems.append('header: missing IO80211Controller size static_assert')
+         if 'static_assert(sizeof(IO80211AWDLProtocol) == 304' not in awdl_txt:
+             problems.append('header: missing IO80211AWDLProtocol size static_assert')
+         if 'static_assert(sizeof(IO80211InfraProtocol) == 304' not in infra_txt:
+             problems.append('header: missing IO80211InfraProtocol size static_assert')
++        if 'static_assert(sizeof(IOSkywalkPacketBufferPool) == 192' not in pool_txt:
++            problems.append('header: missing IOSkywalkPacketBufferPool size static_assert')
+         for cls_name, decl in (
+             ('IO80211VirtualInterface', 'virtual void configureIfnet();'),
+             ('IO80211SkywalkInterface', 'virtual IOReturn enable(unsigned int) override;'),
+@@ -1487,7 +1542,30 @@ def self_test(abi):
+                     pub.add(s)
+             if decl not in pub:
+                 problems.append(f'header: {cls_name} missing public {decl}')
+-        if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt:
++        m = re.search(r'class IOSkywalkPacketBufferPool :.*?\n\};', pool_txt, re.S)
++        pool_by_acc, acc = {'public': set(), 'private': set()}, 'private'
++        for s in (ln.strip() for ln in (m.group(0).splitlines() if m else ())):
++            if s in ('public:', 'private:'):
++                acc = s[:-1]
++            elif acc in pool_by_acc:
++                pool_by_acc[acc].add(s)
++        for want_acc, decl in (
++            ('public', 'struct PoolOptions;'),
++            ('public', 'virtual bool initWithName(char const*, void*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*);'),
++            ('public', 'virtual bool initWithName(char const*, OSObject*, unsigned int, IOSkywalkPacketBufferPool::PoolOptions const*);'),
++            ('public', 'virtual IOReturn allocatePacket(IOSkywalkPacket**, unsigned int);'),
++            ('public', 'virtual IOReturn allocatePacket(unsigned int, IOSkywalkPacket**, unsigned int);'),
++            ('public', 'virtual void deallocatePacket(IOSkywalkPacket*);'),
++            ('private', 'virtual IOReturn allocatePackets(unsigned int, unsigned int*, IOSkywalkPacket**, unsigned int);'),
++            ('private', 'virtual IOReturn allocatePacketBuffer(IOSkywalkPacketBuffer**, unsigned int);'),
++            ('private', 'virtual IOReturn allocatePacketBuffers(unsigned int*, IOSkywalkPacketBuffer**, unsigned int);'),
++            ('private', 'virtual IOReturn newPacket(IOSkywalkPacketDescriptor*, IOSkywalkPacket**);'),
++            ('private', 'virtual IOReturn newPacketBuffer(IOSkywalkPacketBufferDescriptor*, IOSkywalkPacketBuffer**);'),
++            ('private', 'virtual IOReturn newMemorySegment(IOSkywalkMemorySegmentDescriptor*, IOSkywalkMemorySegment**);'),
++        ):
++            if decl not in pool_by_acc[want_acc]:
++                problems.append(f'header: IOSkywalkPacketBufferPool missing {want_acc} {decl}')
++        if '__asm__' in ctrl_txt or '__asm__' in awdl_txt or '__asm__' in infra_txt or '__asm__' in pool_txt:
+             problems.append('header: forbidden __asm__ alias found in generated virtual class header')
+ 
+     # 14. Multi-segment va_for_offset() with VA gaps and check_imports() bundle/N_PEXT enforcement
+@@ -1576,7 +1654,8 @@ def self_test(abi):
+         raise Refused('AWDL ABI gate self-test FAILED: ' + '; '.join(problems))
+     return (
+         f'AWDL ABI gate self-test PASS: accepted valid Sm8750AirLinkController (471), '
+-        f'Sm8750AirLinkInterface (585) & Sm8750AirLinkInfra (690), refused {refused_count} drifted cases, generated headers clean'
++        f'Sm8750AirLinkInterface (585), Sm8750AirLinkInfra (690) & Sm8750SkywalkPacketPool (55), '
++        f'refused {refused_count} drifted cases, generated headers clean'
+     )
+ 
+ 
+@@ -1587,7 +1666,7 @@ def main():
+     parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
+     parser.add_argument('--out', type=Path, help='header: output directory')
+     parser.add_argument('--class', dest='cls_name',
+-                        help='check-object: Sm8750AirLinkController, Sm8750AirLinkInterface, or Sm8750AirLinkInfra')
++                        help='check-object: Sm8750AirLinkController, Sm8750AirLinkInterface, Sm8750AirLinkInfra, or Sm8750SkywalkPacketPool')
+     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: compiled .o files')
+     parser.add_argument('--descriptor', type=Path, help='check-imports: Sm8750AirLink.json descriptor')
+     parser.add_argument('--kernel', type=Path, help='check-imports: replacement kernel.macho for com.apple.kernel')
+@@ -1599,8 +1678,8 @@ def main():
+         if args.command == 'header':
+             if not args.out:
+                 sys.exit('header requires --out DIR')
+-            ctrl_h, awdl_h, infra_h = write_headers(abi, args.out)
+-            print(f'AWDL ABI: wrote {ctrl_h}, {awdl_h}, and {infra_h}')
++            ctrl_h, awdl_h, infra_h, pool_h = write_headers(abi, args.out)
++            print(f'AWDL ABI: wrote {ctrl_h}, {awdl_h}, {infra_h}, and {pool_h}')
+         elif args.command == 'check-kc':
+             if len(args.paths) != 1:
+                 sys.exit('check-kc requires KC.bin')
+diff --git a/tools/build-support/wifi-kexts.py b/tools/build-support/wifi-kexts.py
+index e74fbbc1..00292d6b 100644
+--- a/tools/build-support/wifi-kexts.py
++++ b/tools/build-support/wifi-kexts.py
+@@ -54,6 +54,8 @@ subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirL
+                 airlink_objs / 'Sm8750AirLinkInterface.o'], check=True)
+ subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750AirLinkInfra',
+                 airlink_objs / 'Sm8750AirLinkInfra.o'], check=True)
++subprocess.run([sys.executable, AWDL_ABI, 'check-object', '--class', 'Sm8750SkywalkPacketPool',
++                airlink_objs / 'Sm8750SkywalkQueues.o'], check=True)
+ subprocess.run([sys.executable, AWDL_ABI, 'check-imports',
+                 '--descriptor', ERHAI / 'Sm8750AirLink.json',
+                 '--kernel', driver['WORK'] / 'out/k27/kernel.macho', BASE_KC,
