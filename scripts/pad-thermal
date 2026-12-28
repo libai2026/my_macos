@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# One read per service. Keep registry data in memory and emit only typed scalars.
+# One read per service per snapshot. Keep registry data in memory and emit only typed scalars.
 set -eu
 export LC_ALL=C
 case "$#:${1-}" in
-    0:|1:--standby|1:--charge) ;;
-    1:--help) echo 'Usage: pad-thermal [--standby | --charge]'; exit 0 ;;
-    *) echo 'Usage: pad-thermal [--standby | --charge]' >&2; exit 2 ;;
+    0:|1:--standby|1:--charge|1:--bluetooth) ;;
+    1:--help) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth]'; exit 0 ;;
+    *) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth]' >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -122,6 +122,39 @@ field() {
     value=$(printf '%s' "$data" | plutil -extract "0.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
     printf '%s %s\n' "$1" "${value:-unknown}"
 }
+
+# Values are published by the H4 worker itself, at most once per five
+# seconds. A quiet or stalled worker can leave the same snapshot in place.
+if [ "${1-}" = --bluetooth ]; then
+    bt_sample() {
+        data=$(snapshot Sm8750Bluetooth) || return 1
+        {
+            field bt_rx_bytes sm8750-bt-h4-rx-bytes
+            field bt_tx_bytes sm8750-bt-h4-tx-bytes
+            field bt_irqs sm8750-bt-irq-count
+            field bt_backpressure sm8750-bt-h4-backpressure
+            field bt_resyncs sm8750-bt-h4-resyncs
+        } | awk 'NF!=2 || $2 !~ /^[0-9]+$/ || $2+0>9007199254740991 {exit 1} {print}'
+    }
+    bt_unavailable() {
+        echo 'Bluetooth counters missing or reset. No interval reported.' >&2
+        exit 2
+    }
+    before=$(bt_sample) || bt_unavailable
+    sleep 10 || bt_unavailable
+    after=$(bt_sample) || bt_unavailable
+    printf '%s\n%s\n' "$before" "$after" | awk '
+        !($1 in first) { first[$1]=$2; order[++n]=$1; next }
+        {
+            if ($2+0<first[$1]+0) bad=1
+            delta[$1]=$2-first[$1]
+        }
+        END {
+            if (bad || n!=5 || NR!=10) exit 1
+            for (i=1; i<=n; i++) printf "%s=%.0f\n", order[i], delta[order[i]]
+        }' || bt_unavailable
+    exit 0
+fi
 
 # Take a single snapshot of each service. The adapter rating, UCSI contract
 # and measured input can come from different paths (PowerSourceMap.h).

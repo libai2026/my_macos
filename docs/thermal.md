@@ -49,6 +49,18 @@ sh pad-thermal --charge
 
 脚本顺次各读一次 ErhaiPower 和 AppleSmartBattery。两组数据可能跨越一次状态切换。缺值显示 unknown，两项服务均缺关键字段时返回 2。诊断不会提高电流、重置协议或改变温控。数据来源见 [ErhaiPower.cpp](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/ErhaiPower.cpp#L382-L448) 和 [PowerSourceMap.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/PowerSourceMap.h#L78-L104)。
 
+## 蓝牙收发与线程空转
+
+已安装项目版 macOS 且设备温度正常时，可在日常使用中执行一次。无需刻意制造高负载。
+
+```sh
+sh pad-thermal --bluetooth
+```
+
+脚本只读两次 Sm8750Bluetooth 属性，中间静默等待 10 秒。输出收发字节增量 `bt_rx_bytes`、`bt_tx_bytes`，中断计数增量 `bt_irqs`，接收空间不足次数增量 `bt_backpressure` 和数据流重新同步次数增量 `bt_resyncs`。属性缺失、类型不符或计数倒退时不输出部分结果，退出码为 2。
+
+[蓝牙线程](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/bluetooth/Sm8750Bluetooth.cpp#L1185-L1209)在处理工作时最多每 5 秒发布一组统计。各项可能异步变化，休眠、空闲或卡住时也可能沿用旧值。全零只表示两次读取没有看到增量。收发增长而中断不变也可能是持续处理数据，不能据此认定线程空转。背压计数统计读取尝试，同一批数据可能重复计数。详见 [0053 的复现条件](bluetooth-and-reserve.md)。
+
 ## GPU 空闲时的定时检查
 
 [补丁 0038 的模拟测试](gpu-slumber.md)中，GPU 入睡后发生一次限频变化，五秒内定时调用服务线程的次数从 9 次降到 5 次。启用屏幕休眠规则时仍按原时序检查亮屏。这里统计的是线程调度，不能据此推算平板深睡次数、温度或续航，也没有验证播放视频时的高频问题。

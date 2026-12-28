@@ -142,6 +142,35 @@ print(str(obj).lower())
         self.assertEqual(got['input_w'], 'unknown')
         self.assertEqual(got['charge_cpu_assertion'], 'unknown')
 
+    def bluetooth(self, before, after, *, code=0):
+        for name in ('calls', 'seen'):
+            (self.root / name).unlink(missing_ok=True)
+        self.command('ioreg', '''[ "$4" = Sm8750Bluetooth ] || exit 1
+echo read >> calls
+if [ -f seen ]; then cat last.plist; else touch seen; cat first.plist; fi''')
+        self.command('sleep', 'echo "wait $1" >> calls')
+        self.service('first', before)
+        self.service('last', after)
+        return self.sample('--bluetooth', code=code)
+
+    bt = {'sm8750-bt-h4-rx-bytes': 2**32 - 3, 'sm8750-bt-h4-tx-bytes': 27,
+          'sm8750-bt-irq-count': 801, 'sm8750-bt-h4-backpressure': 8, 'sm8750-bt-h4-resyncs': 1}
+
+    def test_bluetooth_interval_preserves_zero_irq_and_large_byte_counts(self):
+        last = dict(self.bt, **{'sm8750-bt-h4-rx-bytes': 2**32 + 125,
+                                'sm8750-bt-h4-tx-bytes': 40, 'sm8750-bt-h4-backpressure': 9})
+        self.assertEqual(self.bluetooth(self.bt, last), dict(
+            bt_rx_bytes='128', bt_tx_bytes='13', bt_irqs='0', bt_backpressure='1', bt_resyncs='0'))
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['read', 'wait 10', 'read'])
+        self.assertEqual(set(self.bluetooth(last, last).values()), {'0'})
+
+    def test_bluetooth_no_partial_report_after_reset_or_missing_data(self):
+        for value in (0, -1, 'PRIVATE', True, 2**53):
+            last = dict(self.bt, **{'sm8750-bt-h4-resyncs': value})
+            self.assertEqual(self.bluetooth(self.bt, last, code=2), {})
+        self.assertEqual(self.bluetooth({}, self.bt, code=2), {})
+        self.assertEqual((self.root / 'calls').read_text(), 'read\n')
+
     def standby(self, before, after, *, code=0, key='\n'):
         self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_sleep" ] || exit 1
 echo PRIVATE >&2
