@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+t=${TURNIPMETAL_DIR:?Set TURNIPMETAL_DIR to the patched TurnipMetal host fixture}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+mkdir "$out/IOKit"
+echo '#include "GpuHost.h"' > "$out/IOKit/IOTypes.h"
+c++ -std=c++17 -DGPU_HOST_TEST -pthread -O1 -Wall -Wextra -Werror \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -isystem "$out" -I"$t/tests/kernel" -I"$t/kernel" -I"$t" \
+    "$here/host-handoff.cpp" -o "$out/handoff"
+timeout 30s "$out/handoff"

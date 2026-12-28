@@ -150,7 +150,16 @@ jobs:
           git -C "$src" fetch --no-tags --depth=1 https://github.com/yzddmr6/TurnipMetal.git "$pin"
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
+          # TurnipMetal PR #20 only affects the host scheduler. Recheck on pin changes.
+          test "$pin" = ccfdb6065efaf92800ea349ca9f4d16937202f92
+          git -C "$src" apply --index "$GITHUB_WORKSPACE/tests/gpu/turnipmetal-0020.patch"
+          git -C "$src" diff --cached --check
+          git -C "$src" diff --cached --name-only | diff -u <(printf '%s\n' \
+            tests/kernel/{HostSched.cpp,HostSched.h,sparse-memory.cpp}) -
+          test "$(TURNIPMETAL_DIR="$src" tools/build-support/turnipmetal.py "$RUNNER_TEMP")" = "$src"
           echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
+      - name: Verify that GPU host callbacks finish before manual control returns
+        run: tests/gpu/run-handoff
       - &install-test-tools
         name: Install FAT and partition tools for sensor and installer fixtures
         run: |
