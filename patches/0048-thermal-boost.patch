@@ -1,0 +1,316 @@
+From 7ba5b0344ada24f52768b28691f39e1ee6451b99 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:16:44 +0800
+Subject: [PATCH] thermal: gate optional CPU boost floors on current cluster
+ readings
+
+Retain Linux sample selection and real workload demand. Withdraw stale peaks and check floor eligibility under the fast-channel lock, including before the first poll and during a concurrent loss of readings.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/thermal/Governor.h                | 19 ++++++++--
+ drivers/soc/thermal/SchedulerCallbacks.inc    |  6 ++-
+ drivers/soc/thermal/Sm8750Thermal.cpp         | 37 +++++++++----------
+ drivers/soc/thermal/ThermalEnvelope.h         | 21 +++++++++++
+ .../soc/thermal/tests/envelope_governor.cpp   | 22 +++++++++++
+ .../thermal/tests/registered_callbacks.inc    | 33 +++++++++++++++++
+ 6 files changed, 115 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
+index a84ce5c6..29d3dede 100644
+--- a/drivers/soc/thermal/Governor.h
++++ b/drivers/soc/thermal/Governor.h
+@@ -157,6 +157,16 @@ class Tracker {
+   uint64_t base = 0;       // a timestamp before the first switch
+   uint64_t inputBoostUntilAbs = 0;
+   bool storageBusy = false;
++  bool missingTsens[2]{};
++
++  void setTsensAvailable(unsigned domain, bool available)
++  {
++    __atomic_store_n(&missingTsens[domain], !available, __ATOMIC_RELEASE);
++  }
++  bool allowBoost(unsigned domain) const
++  {
++    return !__atomic_load_n(&missingTsens[domain], __ATOMIC_ACQUIRE);
++  }
+   CoreLoad cores[kCores]{};
+ 
+   void boostInput(uint64_t now, uint64_t durationAbs)
+@@ -358,7 +368,7 @@ class Tracker {
+   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
+   // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
+   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
++                           uint32_t thermalCapKhz = 0, unsigned domain = 0, bool *usedFloor = nullptr) const
+   {
+     uint32_t peak = 0;
+     for (uint64_t m = coreMask; m; m &= m - 1) {
+@@ -366,10 +376,13 @@ class Tracker {
+       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
+       if (req > peak) peak = req;
+     }
+-    const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+-    const uint32_t boostFloor = boostFloorKhz(domain, now);
++    // A missing cluster reading suppresses optional floors, never actual workload demand.
++    const bool boost = allowBoost(domain);
++    const uint32_t burstFloor = boost ? domainInteractiveFloorKhz(coreMask, now) : 0;
++    const uint32_t boostFloor = boost ? boostFloorKhz(domain, now) : 0;
+     const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
+     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
++    if (usedFloor) *usedFloor = floorKhz > peak;
+     return effectiveTargetKhz(cap, peak, floorKhz);
+   }
+ };
+diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
+index dcae9c03..ec590ca7 100644
+--- a/drivers/soc/thermal/SchedulerCallbacks.inc
++++ b/drivers/soc/thermal/SchedulerCallbacks.inc
+@@ -73,8 +73,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
+     const uint32_t thermalCapKhz =
+         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
++    bool usedFloor = false;
+     const uint32_t reqKhz =
+-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
++        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d), &usedFloor);
+     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
+     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
+     target = ds.clampLevel(target);
+@@ -84,6 +85,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
+             !schedState.fcSet[d].ready()) return;
++        // The thermal poll can withdraw eligibility between calculation and the fast-channel lock.
++        if (usedFloor && !tracker.allowBoost(d)) return;
+         const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
+         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
+                                                 mach_absolute_time, request);
+@@ -135,6 +138,7 @@ void raiseToBoost(uint64_t now) {
+             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
+             !schedState.fcSet[d].ready()) return;
++        if (!tracker.allowBoost(d)) continue;
+         const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
+                                                 mach_absolute_time, governor::FastRequest::RiseOnly);
+         if (appliedTarget >= 0) {
+diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
+index 17e44cbd..253f6169 100644
+--- a/drivers/soc/thermal/Sm8750Thermal.cpp
++++ b/drivers/soc/thermal/Sm8750Thermal.cpp
+@@ -390,6 +390,7 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
+     setProperty("cpu-speed-limit", speedLimitPct, 32);
+     if (peakCpuDeciC > -2049)
+         setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
++    else removeProperty("hottest-cpu-deci-c");
+ 
+     IOPMrootDomain *root = getPMRootDomain();
+     if (root && symThermalWarning && warnLevel != publishedWarningLevel) {
+@@ -516,10 +517,9 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
+     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
+     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+-    if (hottestDeciC[d] > -2049) {
+-        snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+-        setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
+-    }
++    snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
++    if (hottestDeciC[d] > -2049) setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
++    else removeProperty(name);
+     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
+     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
+     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
+@@ -546,26 +546,14 @@ void Sm8750Thermal::poll() {
+     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
+     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
+     bool critical = false;
++    for (auto &peak : hottestDeciC) peak = -2049;
+     for (unsigned c = 0; c < 4; ++c) {
+         if (!tm[c].base) continue;
+         int peak = -2049, passivePeak = -2049;
+         unsigned hottest = 0, valid = 0;
+         for (unsigned s = 0; s < erhai::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
+-            // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
+-            // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
+-            uint32_t reads[3] = {}, raw = 0;
+-            bool got = false;
+-            for (unsigned r = 0; r < 3 && !got; ++r) {
+-                reads[r] = tm[c].read(0xa0 + 4 * s);
+-                if (reads[r] & (1u << 21)) { raw = reads[r]; got = true; }
+-            }
+-            if (!got) {
+-                if ((reads[0] & 0xfff) == (reads[1] & 0xfff)) raw = reads[1];
+-                else if ((reads[1] & 0xfff) == (reads[2] & 0xfff)) raw = reads[2];
+-                else continue;
+-            }
+-            int temp = int(raw & 0xfff);
+-            if (temp & 0x800) temp -= 4096;
++            int temp;
++            if (!envelope::readTsens([&] { return tm[c].read(0xa0 + 4 * s); }, temp)) continue;
+             if (temp > peak) { peak = temp; hottest = s; }
+             ++valid;
+             if (temp * 100 >= erhai::criticalMilliC) critical = true;
+@@ -578,6 +566,14 @@ void Sm8750Thermal::poll() {
+             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
+         }
+     }
++    if (fastSwitchReady) {
++        for (unsigned d = 0; d < 2; ++d) {
++            const bool available = hottestDeciC[d] > -2049;
++            if (tracker.allowBoost(d) == available) continue;
++            FcGuard guard(schedState.fcLock[d]);
++            tracker.setTsensAvailable(d, available);
++        }
++    }
+     if (critical) {
+         const uint64_t critNow = mach_absolute_time();
+         uint32_t speedPct = 100u;
+@@ -638,6 +634,7 @@ void Sm8750Thermal::poll() {
+     setProperty("gpu-cooling-state", gpuState, 32);
+     setProperty("gpu-ceiling-khz", gpuCap, 32);
+     if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
++    else removeProperty("gpu-temp-deci-c");
+     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
+     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+     publishThermalPressure(zones.stage(), speedPct, peakCpu);
+@@ -730,6 +727,8 @@ bool Sm8750Thermal::prepareHardware() {
+             }
+         }
+         tracker = {};  // Packed per-core stamps are relative to this registration.
++        // Callbacks are registered before the first thermal poll.
++        for (unsigned d = 0; d < 2; ++d) tracker.setTsensAvailable(d, false);
+         nanoseconds_to_absolutetime(32 * NSEC_PER_MSEC, &tracker.halfLife);   // PELT's half-life
+         tracker.base = mach_absolute_time();
+         nanoseconds_to_absolutetime(uint64_t(governor::kInputBoostDurationMs) * NSEC_PER_MSEC,
+diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
+index 48d74da5..14489b78 100644
+--- a/drivers/soc/thermal/ThermalEnvelope.h
++++ b/drivers/soc/thermal/ThermalEnvelope.h
+@@ -10,6 +10,27 @@
+ 
+ namespace sm8750thermal::envelope {
+ 
++// Linux tsens_read_temp, tsens-v2.c: prefer VALID, then adjacent equal 12-bit samples.
++template <class Read> bool readTsens(Read read, int &deciC)
++{
++    uint32_t raw = 0, prev = 0;
++    bool stable = false;
++    for (unsigned r = 0; r < 3; ++r) {
++        const uint32_t status = read();
++        const uint32_t value = status & 0xfff;
++        if (status & (1u << 21)) {
++            raw = value;
++            stable = true;
++            break;
++        }
++        if (r && prev == value) { raw = value; stable = true; }
++        prev = value;
++    }
++    if (!stable) return false;
++    deciC = int(raw) - ((raw & 0x800) ? 4096 : 0);
++    return true;
++}
++
+ // NSProcessInfoThermalState order. Fair: a cooling device is below its fastest level. Serious: a hot trip is reached,
+ // or a device is at its slowest level with a passive trip still reached. Critical: a critical trip, halting.
+ enum class Stage : uint8_t { Nominal = 0, Fair = 1, Serious = 2, Critical = 3 };
+diff --git a/drivers/soc/thermal/tests/envelope_governor.cpp b/drivers/soc/thermal/tests/envelope_governor.cpp
+index 5cd4d2b3..cfe2b900 100644
+--- a/drivers/soc/thermal/tests/envelope_governor.cpp
++++ b/drivers/soc/thermal/tests/envelope_governor.cpp
+@@ -419,6 +419,10 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
+     CHECK(tr.coreInteractiveFloorKhz(1, t1) == governor::kInteractiveFloorKhz);
+     const uint32_t boostedReq = tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz);
+     CHECK(boostedReq >= governor::kInteractiveFloorKhz);
++    tr.setTsensAvailable(0, false);
++    CHECK(tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz) == tr.liveKhz(1, t1, lowCur, maxKhz));
++    CHECK(tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz, 384000u) <= 384000u);
++    tr.setTsensAvailable(0, true);
+ 
+     // Thermal ceiling strictly dominates interactive floor!
+     CHECK(tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz, 1152000u) == 1152000u);
+@@ -643,6 +647,23 @@ extern "C" void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak)
+ 
+ int main()
+ {
++    {
++        int temp = 0;
++        auto sample = [&](uint32_t a, uint32_t b, uint32_t c) {
++            uint32_t reads[] = {a, b, c};
++            unsigned i = 0;
++            return readTsens([&] { return reads[i++]; }, temp);
++        };
++        CHECK(sample(300, 300, 1u << 21) && temp == 0);
++        CHECK(sample((1u << 21) | 0xfff, 100, 100) && temp == -1);
++        CHECK(sample(100, 200, 200) && temp == 200);
++        CHECK(sample(1200, 1200, 300) && temp == 1200);
++        auto zones = boardZones();
++        auto &sensor = zones.tsens[0][1];
++        CHECK(zones.sample(sensor, temp * 100, 0) && sensor.hotState.reached);
++        CHECK(!sample(100, 200, 100) && sensor.hotState.reached && temp == 1200);
++        CHECK(sample(300, 300, 300) && zones.sample(sensor, temp * 100, 1000) && !sensor.hotState.reached);
++    }
+     testCpuFullSpeedBelowPassiveTrip();
+     testCpuStepsAtPassiveTrip();
+     testCpuZonesShareTheCluster();
+@@ -664,6 +685,7 @@ int main()
+     registered_callbacks::testUnregister(true);
+     registered_callbacks::testUnregister(true, true);   // Secondary CPU with IPIs disabled
+     registered_callbacks::testOldDispatchAfterRestart();
++    registered_callbacks::testMissingTsens();
+     registered_callbacks::testInputBoost();
+     registered_callbacks::testStorageBoost();
+     registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
+diff --git a/drivers/soc/thermal/tests/registered_callbacks.inc b/drivers/soc/thermal/tests/registered_callbacks.inc
+index 36d1d4b7..6843e24b 100644
+--- a/drivers/soc/thermal/tests/registered_callbacks.inc
++++ b/drivers/soc/thermal/tests/registered_callbacks.inc
+@@ -39,8 +39,14 @@ bool IOSimpleLockTryLock(IOSimpleLock *lock)
+     lock->held = true;
+     return true;
+ }
++void (*beforeLock)() = nullptr;
+ IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+ {
++    if (beforeLock) {
++        auto fn = beforeLock;
++        beforeLock = nullptr;
++        fn();
++    }
+     CHECK(!lock->held);
+     lock->held = true;
+     return false;
+@@ -260,6 +266,33 @@ void testOldDispatchAfterRestart()
+     remoteCpu = nullptr;
+ }
+ 
++void testMissingTsens()
++{
++    TestDomain hw;
++    tracker.setTsensAvailable(0, false);
++    tracker.setTsensAvailable(1, false);
++    clockNow = 500000;
++    boostInputNow();
++    CHECK(!hw.mmio && !hw.mmio1);
++    tracker.setTsensAvailable(1, true);
++    clockNow += 10000;
++    boostStorage(true);
++    CHECK(!hw.mmio && hw.mmio1 && !schedState.levelChanges[0]);
++    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15]) == 0);
++    tracker.setTsensAvailable(0, true);
++    clockNow += 10000;
++    governor::ThreadLoad load{};
++    perfcontrol_thread_data idle{PERFCONTROL_CLASS_IDLE, &load};
++    beforeLock = [] { tracker.setTsensAvailable(0, false); };
++    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &idle, nullptr, nullptr);
++    CHECK(!beforeLock && !hw.mmio && !schedState.levelChanges[0]);
++    tracker.setTsensAvailable(0, true);
++    clockNow += 10000;
++    boostInputNow();
++    CHECK(hw.mmio && schedState.levelChanges[0] == 1);
++    boostStorage(false);
++}
++
+ void testInputBoost()
+ {
+     TestDomain hw;
