@@ -23,6 +23,19 @@
 
 旧测试把切换后才显示的上一段视频尾帧也算进了动画。现在逐帧追踪请求来源，只计切换后请求并在对应区间内上屏的动画帧。第 30 和第 120 次请求最早也要等到区间结束才显示，所以两列上限分别为 29 和 119。表中动画计数减少源于计数口径修正。驱动没有变化。
 
+## 30 fps 和 29.97 fps 的上屏间隔
+
+[上游 #1011](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1011) 报告 QuickTime 播放 30000/1001 fps 时画面卡顿，短时日志中解码掉帧和晚输出均为零。为区分片源本身的节奏与渲染延迟，回放对每对相邻的常规视频帧比较请求和实际上屏间隔，单位是刷新周期。`planned_5` 统计请求相隔五次刷新的次数，`changed` 统计上屏间隔与请求间隔不同的次数及可比较的间隔总数。两端都必须在采样段内请求并显示。间隔变长与随后变短各记一次。
+
+在理想 120 Hz 下，将每帧时间戳向上取整到下一次刷新。30000/1001 fps 的 250 个帧间隔对应 1001 次刷新。预热 1.5 秒，再统计 25.025 秒，覆盖三轮。使用前文相同的合成绘制负载，未运行 QuickTime 或解码器。
+
+| 片源 | 提交 | 计划相隔五次刷新 | 间隔变化 | 平均请求 | ≥967 MHz |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 30 fps | 751 | 0 | 0/750 | 607 MHz | 0% |
+| 30000/1001 fps | 750 | 3 | 0/749 | 607 MHz | 0% |
+
+两组常规帧都错过首个刷新点，间隔却保持一致。作为对照，前文每 22 帧额外绘制一次的场景有 50/599 个上屏间隔发生变化。平均帧率和首次刷新统计不能单独衡量流畅度。上游[架构说明](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/docs/ARCHITECTURE.en.md#L276)记录实际面板约 119.876 Hz。不能把理想 120 Hz 下的三次长间隔直接用于解释真机卡顿。
+
 ## 两种暂缓合入的调频改动
 
 在隔离模型中交叉组合 6 种每帧工作量（50、100、150、250、350、410 万周期）、5 种固定耗时（0、2、4、6、7.5 ms）、5 种开始偏移（0.5、2、3.5、4.5、6 ms）、每 1 或 2 次刷新请求一帧、允许 1 或 2 帧在途，共 600 组。各组预热 1.5 秒，统计 5 秒，随后观察前 250 ms。初筛比较区间内总显示帧数，再用表中最后两行单独核查新动画帧。
@@ -67,3 +80,15 @@ GitHub Actions 在应用全部补丁后运行 [tests/gpu/run-video](../tests/gpu
 - CPU 在 [SCM 操作期间](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/common/include/Sm8750ScmLock.h#L23-L26) 保持较浅的 WFI，目的是避免固件认证期间深睡后无法返回。当前没有证据显示锁长期未释放。保留该保护及嵌套持有测试。
 - [Wi-Fi](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp#L8199-L8212) 在支持重启的默认 level 8 配置下使用 sleepoff=2，系统睡眠时关闭无线电，唤醒后重启。视频播放期间通常不走这条路径。
 - [蓝牙](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/bluetooth/Sm8750Bluetooth.cpp#L1460-L1476) 在控制器就绪时暂停 UART 并保持供电，失败时停止控制器。强制断电会影响连接保持。现有主机测试没有测量真实待机电流，本轮未改供电策略。
+
+## 暂缓回移的 GPU 中断变更
+
+[上游 #1015](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1015) 的 `071f4bc8` 对运行时中断切换增加 GX 供电和恢复状态检查。它处理寄存器访问时机，未调整视频频率。用仓库锁定的 TurnipMetal `ccfdb606`、GCC 和 UBSan 跑原提案的 A830Irq 模型，3293 项检查通过。
+
+另在临时模型中将模拟中断平台的 enable 回调替换为下列交错顺序。先成功挂接，再关闭中断，随后由 setUserEnabled 请求重新开启。
+
+1. 进入 enable 回调时，确认 recoveryUsersDrained() 为假，表示仍有使用者。
+2. 在执行实际的模拟启用操作之前调用 quiesceForRecovery()，确认返回成功且模拟中断线已关闭。
+3. 完成原启用操作，等 setUserEnabled 返回，再检查模拟中断线。
+
+结果为返回成功、使用者已排空、模拟中断线仍开启。提案在 resume 前检查 allowed()，无法覆盖进入平台回调后发生的状态变化。[恢复流程](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp#L1997-L2009)会等使用者排空。该实验只说明局部模型在特定顺序下的结果，没有证明外层在真机上允许此交错，或该问题是新引入的。暂缓回移。

@@ -4,6 +4,7 @@
 #include "GpuDesk.h"
 #include "ErhaiGpuInputs.h"
 #include <deque>
+#include <string>
 #include <string_view>
 
 static const Adreno830Level levels[]=SM8750_GPU_BIN2_LEVELS;
@@ -12,6 +13,7 @@ static const A830DcvsTable table={levels, SM8750_GPU_BIN2_COUNT, kDdr, 12};
 struct Result {
     double fps, mhz, highPct, busyPct;
     unsigned firstDrag, drag, missedFirst;
+    unsigned fiveRefreshGaps=0, changedGaps=0;
 };
 
 struct Scenario {
@@ -46,6 +48,8 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
     struct Request {uint64_t refresh; Stats *stats;};
     Stats normal, added, animation;
     std::deque<Request> queued;
+    uint64_t prevRequest=0, prevShown=0;
+    unsigned fiveRefreshGaps=0, changedGaps=0;
     const auto play=[&](unsigned ms, Phase phase) {
         const auto end=gEnv.now+uint64_t(ms)*1000000;
         while(gEnv.now<end) {
@@ -64,6 +68,15 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
                 queued.pop_front();
                 // A queued video frame can be displayed after the switch. It is not a drag frame.
                 if(request.stats && (phase!=Drag || request.stats==&animation)) {
+                    if(request.stats==&normal) {
+                        if(normal.shown) {
+                            const auto planned=request.refresh-prevRequest;
+                            if(planned==5)++fiveRefreshGaps;
+                            if(refresh-prevShown!=planned)++changedGaps;
+                        }
+                        prevRequest=request.refresh;
+                        prevShown=refresh;
+                    }
                     ++request.stats->shown;
                     if(refresh>request.refresh+1)++request.stats->missedFirst;
                 }
@@ -97,6 +110,8 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
     if(scene.extraPeriod==18)
         CHECK(normal.shown==scene.expected && added.shown==scene.expectedExtra && !added.missedFirst);
     Result result{desk.fps(),desk.mhz(),100.*high/total,100.*(after.busyNs-before.busyNs)/total,0,0,normal.missedFirst};
+    result.fiveRefreshGaps=fiveRefreshGaps;
+    result.changedGaps=changedGaps;
     const auto count=dcvs.submissions()-submits;
     CHECK(count==normal.requested+added.requested);
     play(250,Drag);
@@ -107,6 +122,8 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
     std::printf("Video scene=%s cap_khz=%u submits=%u fps=%.1f avg_mhz=%.1f ge967_pct=%.1f busy_pct=%.1f video_late=%u/%u extra_late=%u/%u drag_250ms=%u drag_1s=%u drag_skipped=%u\n",
                 scene.name,ceiling,count,result.fps,result.mhz,result.highPct,result.busyPct,
                 normal.missedFirst,normal.shown,added.missedFirst,added.shown,result.firstDrag,result.drag,animation.skipped);
+    std::printf("Cadence scene=%s cap_khz=%u planned_5=%u changed=%u/%u\n",
+                scene.name,ceiling,fiveRefreshGaps,changedGaps,normal.shown-1);
     adreno830_dcvs_set_ceiling(0);
     return result;
 }
@@ -126,6 +143,15 @@ int main()
     const auto late=replay({"offset",{.kcycles=500,.fixedMs=6,.startMs=4.5},"10",300,1500,5000});
     // Nine video frames between redraws can just qualify for a relaxed deadline.
     const auto frequent=replay({"redraw18",video,"10",300,1500,5000,18,33});
+    // At ideal 120 Hz, 30000/1001 fps spans 1001 refreshes per 250 frames.
+    // Round each presentation timestamp up, not each frame duration.
+    std::string fractional(1001,'0');
+    for(unsigned i=0;i<250;++i)fractional[(i*1001+249)/250]='1';
+    const auto integerRate=replay({"30",video,"1000",751,1500,25025});
+    const auto fractionalRate=replay({"30000/1001",video,fractional,750,1500,25025});
+    CHECK(integerRate.fiveRefreshGaps==0 && fractionalRate.fiveRefreshGaps==3);
+    CHECK(integerRate.changedGaps==0 && fractionalRate.changedGaps==0);
+    CHECK(steady.changedGaps==0 && mixed.changedGaps<=50);
     CHECK(frequent.missedFirst==0);
     CHECK(steady.fps>59 && steady.fps<61 && steady.highPct==0);
     CHECK(mixed.fps>62 && mixed.fps<64);
@@ -134,7 +160,7 @@ int main()
     CHECK(alternating.missedFirst==0 && uneven.missedFirst==0);
     CHECK(mixed.missedFirst<=271);
     // The 30th and 120th requests can only appear after the measurement ends.
-    for(const auto &r:{steady,mixed,alternating,uneven,fixed,late,frequent})
+    for(const auto &r:{steady,mixed,alternating,uneven,fixed,late,frequent,integerRate,fractionalRate})
         CHECK(r.firstDrag==29 && r.drag==119);
     CHECK(capped.firstDrag<steady.firstDrag && low.firstDrag<steady.firstDrag);
 }
