@@ -144,3 +144,18 @@ sh pad-gpu --idle
 - `gpu_bursts` 统计提交间隔达到[默认 80 ms](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h#L44) 后开始的新一轮工作。它不能当作休眠唤醒次数。`gpu_busy_us_per_submit` 是区间忙时微秒数除以提交数，无提交时为 `unknown`。跨采样边界的工作会影响比值，无法据此确定某一帧的耗时。
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。
+
+## 唤醒后的手写笔与内屏模式
+
+仅供已经运行本项目 macOS 的设备使用。取下笔后，在平板终端执行下列只读命令，提示出现后在内屏上先用笔写几笔，再用手指滑动。若有条件，可在正常使用时和自然唤醒出现异常时分别对照。无需刻意反复休眠。
+
+```sh
+sh pad-thermal --pen
+```
+
+- `boot_survey_millihz` 是 DPU 启动测量，119877 表示约 119.877 Hz。它不会跟随选档实时变化。
+- `panel_nominal_hz_before/after` 是相隔约 10 秒的内屏标称档位。按 v1.0.0 的 [Timing ID](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp#L4121-L4172) 和[板级顺序](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/boards/erhai/board.toml#L125-L139) 映射。排除外屏，未识别或无法唯一确定时输出 unknown。实际扫描可因静止画面降至 30 Hz，需另看同一时段已有的 `display-scan` 两路计数。
+- `pen_in_use`、`pen_type`、`pen_scan_error` 分别记录两端的用笔标志、扫描类型和配置错误状态。`sent_delta` 是原生触控报告增量，`penframes_delta` 是笔帧增量。`penbad_delta`、`penlost_delta`、`reloads_delta` 分别是笔校验错误、丢失和触控重载计数增量。
+- 持笔且内屏选中 144 Hz 时，先查面板服务的通知和选档结果。选中 120 Hz 而同期两路实测仍约 144 Hz 时，再查驱动切换与恢复时序。手指有输入、笔帧不增长只能缩小范围。参见 [0055 的证据和限制](panel-pen.md)。
+
+各服务按顺序读取，无法还原两次采样之间的变化。计数缺失、重复、格式错误或倒退时退出 2 且不输出部分结果。脚本不读取系统日志，不输出设备标识，也不修改刷新率。

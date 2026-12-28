@@ -4,9 +4,9 @@
 set -eu
 export LC_ALL=C
 case "$#:${1-}" in
-    0:|1:--standby|1:--charge|1:--bluetooth) ;;
-    1:--help) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth]'; exit 0 ;;
-    *) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth]' >&2; exit 2 ;;
+    0:|1:--standby|1:--charge|1:--bluetooth|1:--pen) ;;
+    1:--help) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth | --pen]'; exit 0 ;;
+    *) echo 'Usage: pad-thermal [--standby | --charge | --bluetooth | --pen]' >&2; exit 2 ;;
 esac
 if [ "$(uname -s)" != Darwin ]; then
     echo 'Run this read-only check on the tablet under macOS.' >&2
@@ -119,9 +119,87 @@ snapshot() {
 }
 
 field() {
-    value=$(printf '%s' "$data" | plutil -extract "0.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
+    value=$(printf '%s' "$data" | plutil -extract "${4:-0}.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
     printf '%s %s\n' "$1" "${value:-unknown}"
 }
+
+# The survey is taken once at startup. DPTimingModeId is the selected mode,
+# not the scan rate of an idle panel. External displays reuse the same IDs.
+if [ "${1-}" = --pen ]; then
+    pen_sample() {
+        report=$(sysctl -n machdep.erhai_touch_native 2>/dev/null) || return 1
+        printf '%s\n' "$report" | awk '
+            BEGIN { n=split("sent penframes penbad penlost reloads", keys, " ") }
+            {
+                for (i=1; i<=NF; i++) {
+                    split($i, w, "=")
+                    for (j=1; j<=n; j++) if (w[1]==keys[j]) {
+                        if (++seen[j]>1 || $i !~ /^[a-z]+=[0-9]+$/ || w[2]+0>9007199254740991) bad=1
+                        v[j]=w[2]
+                    }
+                }
+            }
+            END {
+                if (NR!=1 || bad) exit 1
+                for (j=1; j<=n; j++) {
+                    if (!seen[j]) exit 1
+                    print keys[j], v[j]
+                }
+            }' || return 1
+        data=$(snapshot ErhaiTouchHID) || data=
+        field pen_in_use ErhaiPenInUse bool
+        field pen_type ErhaiPenType
+        field pen_scan_error ErhaiPenScanError bool
+        data=$(snapshot NativeGopDisplay) || data=
+        for i in 0 1; do
+            if printf '%s' "$data" | plutil -type "$i.NativeGopDisplayRole" - >/dev/null 2>&1; then continue; fi
+            case "$(field external external bool "$i")" in
+                'external false'|'external 0') field panel_mode DPTimingModeId integer "$i" ;;
+            esac
+        done
+    }
+    pen_unavailable() {
+        echo 'Touch counters missing or reset. No interval reported.' >&2
+        exit 2
+    }
+    data=$(snapshot Sm8750Dpu) || data=
+    survey=$(field survey_millihz sm8750-dpu-refresh-mhz)
+    before=$(pen_sample) || pen_unavailable
+    echo 'Use the pen and a finger on the built-in display for 10 seconds.' >&2
+    sleep 10 || pen_unavailable
+    after=$(pen_sample) || pen_unavailable
+    printf '%s\n%s\n%s\n%s\n' "$survey" "$before" next_sample "$after" | awk '
+        function scalar(v) {
+            if (v=="true") return 1
+            if (v=="false") return 0
+            return v ~ /^[0-9]+$/ && v+0<=9007199254740991 ? v : "unknown"
+        }
+        function mode(s, id) {
+            id=val[s,"panel_mode"]
+            if (count[s]!=1) return "unknown"
+            return id==1000 ? 120 : id==1001 ? 144 : id==1002 ? 90 : "unknown"
+        }
+        BEGIN { s=0; n=split("sent penframes penbad penlost reloads", keys, " ") }
+        $1=="next_sample" { s=1; next }
+        { val[s,$1]=scalar($2); if ($1=="panel_mode") count[s]++ }
+        END {
+            for (i=1; i<=n; i++) {
+                a=val[0,keys[i]]; b=val[1,keys[i]]
+                if (a=="unknown" || b=="unknown" || b+0<a+0) exit 1
+                delta[i]=b-a
+            }
+            print "boot_survey_millihz=" val[0,"survey_millihz"]
+            for (s=0; s<=1; s++) {
+                suffix=s ? "_after=" : "_before="
+                print "panel_nominal_hz" suffix mode(s)
+                print "pen_in_use" suffix val[s,"pen_in_use"]
+                print "pen_type" suffix val[s,"pen_type"]
+                print "pen_scan_error" suffix val[s,"pen_scan_error"]
+            }
+            for (i=1; i<=n; i++) printf "%s_delta=%.0f\n", keys[i], delta[i]
+        }' || pen_unavailable
+    exit 0
+fi
 
 # Values are published by the H4 worker itself, at most once per five
 # seconds. A quiet or stalled worker can leave the same snapshot in place.

@@ -25,6 +25,13 @@ echo "on; state 3; suspends 22 (aborted 0), last 123 ms by usb, total 1234 ms; w
             plutil = self.root / 'plutil'
             plutil.write_text(f'#!{sys.executable} -S\n' + '''
 import plistlib, sys
+if sys.argv[1] == '-type':
+    _, _, path, stdin = sys.argv
+    assert stdin == '-'
+    obj = plistlib.loads(sys.stdin.buffer.read())
+    for key in path.split('.'):
+        obj = obj[int(key) if isinstance(obj, list) else key]
+    sys.exit(0)
 _, extract, path, fmt, expect, kind, output, dest, stdin = sys.argv
 assert (extract, fmt, expect, output, dest, stdin) == ('-extract', 'raw', '-expect', '-o', '-', '-')
 obj = plistlib.loads(sys.stdin.buffer.read())
@@ -141,6 +148,51 @@ print(str(obj).lower())
         got = self.sample('--charge')
         self.assertEqual(got['input_w'], 'unknown')
         self.assertEqual(got['charge_cpu_assertion'], 'unknown')
+
+    native = 'uuid=PRIVATE sent=22541 penframes=1598 penbad=0 penlost=0 reloads=11'
+    panel = {'external': False, 'DPTimingModeId': 1001}
+    external = {'external': True, 'NativeGopDisplayRole': 'external', 'DPTimingModeId': 1000}
+
+    def pen(self, before, after, displays, updated=None, *, code=0):
+        self.command('sysctl', '''[ "$*" = "-n machdep.erhai_touch_native" ] || exit 1
+if [ -f second ]; then cat end; else cat start; fi''')
+        self.command('sleep', '[ "$1" = 10 ] && touch second && cp updated.plist NativeGopDisplay.plist')
+        (self.root / 'second').unlink(missing_ok=True)
+        (self.root / 'start').write_text(before)
+        (self.root / 'end').write_text(after)
+        (self.root / 'NativeGopDisplay.plist').write_bytes(plistlib.dumps(displays))
+        (self.root / 'updated.plist').write_bytes(plistlib.dumps(displays if updated is None else updated))
+        return self.sample('--pen', code=code)
+
+    def test_pen_separates_survey_panel_and_external_from_input(self):
+        self.service('Sm8750Dpu', {'sm8750-dpu-refresh-mhz': 119877})
+        self.service('ErhaiTouchHID', {'ErhaiPenInUse': True, 'ErhaiPenType': 5, 'ErhaiPenScanError': False})
+        last = self.native.replace('22541', '28798')
+        got = self.pen(self.native, last, [self.external, self.panel], [self.panel, self.external])
+        self.assertEqual(got, dict(boot_survey_millihz='119877', panel_nominal_hz_before='144',
+            panel_nominal_hz_after='144', pen_in_use_before='1', pen_in_use_after='1',
+            pen_type_before='5', pen_type_after='5', pen_scan_error_before='0', pen_scan_error_after='0',
+            sent_delta='6257', penframes_delta='0', penbad_delta='0', penlost_delta='0', reloads_delta='0'))
+
+    def test_pen_mode_change_and_traffic(self):
+        last = self.native.replace('1598', '1611').replace('reloads=11', 'reloads=12')
+        got = self.pen(self.native, last, [dict(self.panel, DPTimingModeId=1002)],
+                       [dict(self.panel, DPTimingModeId=1000)])
+        self.assertEqual((got['panel_nominal_hz_before'], got['panel_nominal_hz_after']), ('90', '120'))
+        self.assertEqual((got['penframes_delta'], got['reloads_delta']), ('13', '1'))
+        self.assertEqual((got['boot_survey_millihz'], got['pen_in_use_after']), ('unknown', 'unknown'))
+
+    def test_pen_refuses_ambiguous_and_external_modes(self):
+        got = self.pen(self.native, self.native, [self.panel, self.panel], [dict(self.external, external=False)])
+        self.assertEqual((got['panel_nominal_hz_before'], got['panel_nominal_hz_after']), ('unknown', 'unknown'))
+        got = self.pen(self.native, self.native, [self.external], [dict(self.panel, DPTimingModeId=1003)])
+        self.assertEqual((got['panel_nominal_hz_before'], got['panel_nominal_hz_after']), ('unknown', 'unknown'))
+
+    def test_pen_rejects_missing_duplicate_malformed_or_reset_counters(self):
+        for value in ('1597', 'PRIVATE', '1598 penframes=1598', '9007199254740992', '-1', '1.5'):
+            self.assertEqual(self.pen(self.native, self.native.replace('1598', value), [], code=2), {})
+        self.assertEqual(self.pen('sent=0', self.native, [], code=2), {})
+        self.assertFalse((self.root / 'second').exists())
 
     def bluetooth(self, before, after, *, code=0):
         for name in ('calls', 'seen'):
