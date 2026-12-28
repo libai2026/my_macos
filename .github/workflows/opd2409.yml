@@ -180,6 +180,9 @@ jobs:
           check_patch 0060-gpu-fence-range gpu-ring-switch
           check_patch 0061-gpu-irq gpu-irq
           check_patch 0062-video-plane-prefix video-planes
+          check_patch 0063-video-encoder-reply video-reply
+      - name: Replay guest reply deadlines and resident video power callbacks
+        run: tests/video/run-waits
       - name: Replay runtime IRQ requests and GX access refusals
         run: tests/gpu/run-irq
       - name: Replay Bluetooth worker decisions with queued replies and a parked RX tail

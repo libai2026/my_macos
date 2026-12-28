@@ -28,7 +28,7 @@ This independent community project has no affiliation with or endorsement from A
 
 **If Apple or its authorized representative informs us that this project may not remain public, we will immediately stop builds and distribution, remove releases under our control and take this public repository offline upon receipt and verification of the notice.** Rights holders may contact us via [Issues](https://github.com/libai2026/my_macos/issues/new). Please identify the material and provide a verifiable official contact without posting confidential information. We cannot recall third-party copies or independent forks.
 
-已有 macOS 日志时，可[离线统计视频解码的 CPU 拷贝](docs/thermal.md#离线统计解码拷贝)。[解码缓冲区修复](docs/video-planes.md)和 [GPU 调频对照](docs/video-cadence.md#复核四帧后退出慢帧状态的提案)均未在目标平板上验证功耗。
+已有两份内核快照时，可[逐核对照唤醒前后的空闲状态](docs/thermal.md#唤醒前后逐核对照)。已有 macOS 日志时，可[离线统计视频解码的 CPU 拷贝](docs/thermal.md#离线统计解码拷贝)。[解码缓冲区修复](docs/video-planes.md)和 [GPU 调频对照](docs/video-cadence.md#复核四帧后退出慢帧状态的提案)均未在目标平板上验证功耗。
 
 ## 不刷机时怎么验证
 
