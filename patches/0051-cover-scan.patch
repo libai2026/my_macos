@@ -1,0 +1,38 @@
+From 32431ca8a7a58c8eccc3cebdbbe6a0e86751b724 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:06:17 +0800
+Subject: [PATCH] cover: keep an earlier timeout from stopping a new scan
+
+Reattaching the keyboard or powering Bluetooth back on starts another
+scan on the same central. The first deadline could stop it before the
+cover advertises. Only let the latest scan stop the central on expiry.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ userland/cover/erhai-cover.m | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/userland/cover/erhai-cover.m b/userland/cover/erhai-cover.m
+index 07253e99..26e19ab7 100644
+--- a/userland/cover/erhai-cover.m
++++ b/userland/cover/erhai-cover.m
+@@ -29,6 +29,7 @@ static void message(void *cover, io_service_t service, natural_t type, void *arg
+     io_service_t keyboard;
+     io_object_t interest;
+     bool attached;
++    NSUInteger scanGeneration;
+ }
+ 
+ - (instancetype)init {
+@@ -63,7 +64,10 @@ static void message(void *cover, io_service_t service, natural_t type, void *arg
+ - (void)scan {
+     if (central.state != CBManagerStatePoweredOn) return;
+     [central scanForPeripheralsWithServices:nil options:nil];
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScanSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self->central stopScan]; });
++    const NSUInteger generation = ++scanGeneration;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScanSeconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++        if (generation == self->scanGeneration) [self->central stopScan];
++    });
+ }
+ 
+ - (void)centralManagerDidUpdateState:(CBCentralManager *)manager {

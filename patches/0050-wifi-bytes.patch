@@ -1,0 +1,128 @@
+From 7ca6d033602b5ac52a1b84bc3811e14593cb1788 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:39:37 +0800
+Subject: [PATCH] wifi: keep the byte counts in status reports past 4 GiB
+
+When one byte count wrapped, the driver mistook it for a restart and
+omitted both rates. A whole wrap within a window also understated the
+rate. Keep the byte totals, snapshots and deltas at 64 bits through
+the rate calculation and print both totals at full width.
+
+Cross the old limit on receive and transmit in the data path model.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp    | 18 +++++++++---------
+ drivers/soc/wifi/Sm8750Wifi/WifiDp.h          |  6 ++++--
+ drivers/soc/wifi/Sm8750Wifi/tests/dp_host.cpp |  5 +++++
+ 3 files changed, 18 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+index 6fc7f5bd..9833de90 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp
+@@ -4740,8 +4740,8 @@ VdevCounters gVdevCounters;
+ // ath12k_mac_op_sta_statistics.
+ constexpr uint64_t kCountersMs = 5000;
+ struct RateWindow {
+-  uint64_t at = 0;
+-  uint32_t rxBytes = 0, txBytes = 0, rxFrames = 0, txFrames = 0, txAcked = 0, txNotAcked = 0;
++  uint64_t at = 0, rxBytes = 0, txBytes = 0;
++  uint32_t rxFrames = 0, txFrames = 0, txAcked = 0, txNotAcked = 0;
+ };
+ RateWindow gRates;
+ 
+@@ -5768,7 +5768,7 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
+   // (a counter below its last value: the data path began again, a new association or a restart's pass: the window too)
+   const bool reset = st.rxBytes < gRates.rxBytes || st.txBytes < gRates.txBytes || st.rxFrames < gRates.rxFrames;
+   const uint64_t ms = !reset && gRates.at && now > gRates.at ? now - gRates.at : 0;
+-  auto kbps = [ms](uint32_t bytes) -> uint32_t { return ms ? uint32_t(uint64_t(bytes) * 8 / ms) : 0; };
++  auto kbps = [ms](uint64_t bytes) -> uint32_t { return ms ? uint32_t(bytes * 8 / ms) : 0; };
+   if (ms)
+     note("level 8 %s: over the last %llu ms: in %u kbit/s (%u frames), out %u kbit/s (%u frames, %u acked, %u not); power "
+          "save %s (%u change(s))",
+@@ -5919,10 +5919,10 @@ void level8Status(uint64_t now, const char *why)
+   IOLockLock(gPortLock);
+   const uint32_t unit = gCtlUnit, connects = gCtlConnects, bad = gCtlBadMessages;
+   IOLockUnlock(gPortLock);
+-  note("level 8 %s (%llu ms after the association): received %u entries, %u frames (%u bytes), %u EAPOL (to the port %u, "
++  note("level 8 %s (%llu ms after the association): received %u entries, %u frames (%llu bytes), %u EAPOL (to the port %u, "
+        "no client %u), to en0 %u (%u dropped, link down)",
+-       why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), st.rxEntries, st.rxFrames, st.rxBytes,
+-       st.rxEapol, gL8.eapolToPort, gL8.eapolDropped, gL8.toEn0, gL8.en0Dropped);
++       why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), st.rxEntries, st.rxFrames,
++       (unsigned long long)st.rxBytes, st.rxEapol, gL8.eapolToPort, gL8.eapolDropped, gL8.toEn0, gL8.en0Dropped);
+   note("level 8 %s: not delivered: not done %u, errors %u (last %#x), null data %u, multi-buffer %u, not Ethernet %u, "
+        "bad cookie %u, link descriptors %u",
+        why, st.rxNotDone, st.rxErrors, st.lastErrors, st.rxNullData, st.rxMulti, st.rxNotEthernet, st.rxBadCookie, st.rxLinkDesc);
+@@ -5934,10 +5934,10 @@ void level8Status(uint64_t now, const char *why)
+        "buffers posted again %u, not ours %u",
+        why, st.excEntries, st.excLinks, st.excLinksReturned, st.excLinkReturnFull, st.excLinkForeign, st.excBufRecycled,
+        st.excBufOther);
+-  note("level 8 %s: sent %u frames (%u bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
++  note("level 8 %s: sent %u frames (%llu bytes, %u EAPOL); completions %u (acked %u, not %u, last reason %u, firmware %u, "
+        "other %u, bad cookie %u)",
+-       why, st.txFrames, st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked, st.lastTxReason, st.txFwReleased,
+-       st.txOtherRelease, st.txBadCookie);
++       why, st.txFrames, (unsigned long long)st.txBytes, st.txEapol, st.txCompletions, st.txAcked, st.txNotAcked,
++       st.lastTxReason, st.txFwReleased, st.txOtherRelease, st.txBadCookie);
+   note("level 8 %s: held back: not ready %u, no buffer %u, ring full %u; queue %u waiting, %u sent, %u dropped, %u full",
+        why, st.txNotReady, st.txNoBuffer, st.txRingFull, queued, sent, dropped, full);
+   note("level 8 %s: en0's sends: %u queued, refused %u (link down), %u (queue full), %u (size)", why,
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+index 3f49666e..58340c89 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
+@@ -127,7 +127,8 @@ constexpr unsigned kDpRelRecords = 16;
+ 
+ struct DpStats {
+   // receive
+-  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
++  uint64_t rxBytes = 0;
++  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
+            rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
+   uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
+   uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
+@@ -142,7 +143,8 @@ struct DpStats {
+   uint32_t groupRead = 0, groupMissed = 0, groupMissedKey = 0;   // the access point's group frames; the last missed one's key index
+   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
+   // transmit
+-  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
++  uint64_t txBytes = 0;
++  uint32_t txFrames = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
+            txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+   uint32_t lastTxReason = 0, lastTxSource = 0;
+ };
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/dp_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/dp_host.cpp
+index f87d37b8..e5b009da 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/dp_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/dp_host.cpp
+@@ -249,6 +249,8 @@ int main()
+   auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+     got.push_back({kind, length, csumValid, std::vector<uint8_t>(frame, frame + length)});
+   };
++  constexpr uint64_t nearWrap = (1ull << 32) - 100;
++  dp.st.rxBytes = nearWrap;
+   CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t csumValid) {
+     CHECK(rx.refillPosted == postedBefore && *refill.head == refillBefore * refill.entryWords);
+     deliver(kind, frame, length, csumValid);
+@@ -257,6 +259,7 @@ int main()
+   CHECK(got[0].kind == kDpRxEapol && got[0].length == 99 && got[0].bytes == eapol);
+   CHECK(got[1].kind == kDpRxEthernet && got[1].length == ip.size() && got[1].bytes == ip);
+   CHECK(dp.st.rxEapol == 1 && dp.st.rxFrames == 2 && dp.st.lastEapolLength == 99 && dp.st.rxRecycled == 2);
++  CHECK(dp.st.rxBytes == nearWrap + eapol.size() + ip.size());
+   CHECK(chip.regs[kDpReo2Sw1R2 + 4] == 2 * 8);          // our tail, in words
+   CHECK(refill.ours == (refillBefore + 2) % refill.entries);
+   CHECK(*refill.head == refill.ours * refill.entryWords);
+@@ -846,9 +849,11 @@ int main()
+     const uint32_t c0 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_TCP4;
+     const uint32_t c1 = SM8750_WIFI_CSUM_IP4 | SM8750_WIFI_CSUM_UDP4;
+     const uint32_t c2 = SM8750_WIFI_CSUM_TCP6;
++    dp.st.txBytes = nearWrap;
+     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c0));
+     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c1));
+     CHECK(dpStageTx(dp, ip.data(), uint32_t(ip.size()), c2));
++    CHECK(dp.st.txBytes == nearWrap + 3 * ip.size());
+     CHECK(chip.writes.size() == writesBefore);  // strictly zero MMIO while staging
+     CHECK(get32(dp.tcl.va + ((slotStart + 0) % dp.tcl.entries) * 32 + 16) ==
+           (uint32_t(ip.size()) | kDpTclCksumIp4 | kDpTclCksumTcp4));
