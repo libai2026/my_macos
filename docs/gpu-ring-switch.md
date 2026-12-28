@@ -19,7 +19,7 @@
 核对上游 main、dev 的 4c19514f、198 个开放标题、全部换环写入调用者及板级默认配置。上游发布版吸收修复后分别核对并移除对应补丁。
 
 - [#1031](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1031) 的 144 Hz 高换环数包含正常交接，无法计算其中有多少次是作业中途抢占。[Linux](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/drivers/gpu/drm/msm/adreno/a8xx_preempt.c#L244-L251) 在没有特定分析请求时保留计数器清理，[KGSL](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/cc463675855a/vendor/qcom/opensource/graphics-kernel/adreno_gen8_preempt.c#L485-L501) 在未开启计数器时构造清理指令。保留原有清理和桌面优先级，另加[分组采样](thermal.md#查看命令环切换)。
-- [#1039](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1039) 暂缓。上游另一版测试固件在 OPD2413 的 Chrome 120 Hz 滚动中四对样本平均节省 1.35 W。Safari 在 90 和 120 Hz 合并 24 对样本，开启后平均多耗 0.26 W，区间跨零。视频、阅读和频繁唤醒的数据仍不足。[#1015 模型中的中断恢复竞争](video-cadence.md)能否在真机触发仍未确认。后续需同机同负载对照耗电、慢切换、失败任务及恢复次数。
+- [#1039](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1039) 暂缓。上游另一版测试固件在 OPD2413 的 Chrome 120 Hz 滚动中四对样本平均节省 1.35 W。Safari 在 90 和 120 Hz 合并 24 对样本，开启后平均多耗 0.26 W，区间跨零。视频、阅读和频繁唤醒的数据仍不足。[#1015 的后续复核](gpu-irq.md)确认早先模型绕过了外层访问保护，0061 已适配中断切换。后续需同机同负载对照耗电、慢切换、失败任务及恢复次数。
 
 ## 验证 / Validation
 

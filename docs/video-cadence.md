@@ -81,7 +81,7 @@ GitHub Actions 在应用全部补丁后运行 [tests/gpu/run-video](../tests/gpu
 - [Wi-Fi](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp#L8199-L8212) 在支持重启的默认 level 8 配置下使用 sleepoff=2，系统睡眠时关闭无线电，唤醒后重启。视频播放期间通常不走这条路径。
 - [蓝牙](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/bluetooth/Sm8750Bluetooth.cpp#L1460-L1476) 在控制器就绪时暂停 UART 并保持供电，失败时停止控制器。强制断电会影响连接保持。现有主机测试没有测量真实待机电流，本轮未改供电策略。
 
-## 暂缓回移的 GPU 中断变更
+## GPU 中断变更的复核
 
 [上游 #1015](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1015) 的 `071f4bc8` 对运行时中断切换增加 GX 供电和恢复状态检查。它处理寄存器访问时机，未调整视频频率。用仓库锁定的 TurnipMetal `ccfdb606`、GCC 和 UBSan 跑原提案的 A830Irq 模型，3293 项检查通过。
 
@@ -91,4 +91,6 @@ GitHub Actions 在应用全部补丁后运行 [tests/gpu/run-video](../tests/gpu
 2. 在执行实际的模拟启用操作之前调用 quiesceForRecovery()，确认返回成功且模拟中断线已关闭。
 3. 完成原启用操作，等 setUserEnabled 返回，再检查模拟中断线。
 
-结果为返回成功、使用者已排空、模拟中断线仍开启。提案在 resume 前检查 allowed()，无法覆盖进入平台回调后发生的状态变化。[恢复流程](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp#L1997-L2009)会等使用者排空。该实验只说明局部模型在特定顺序下的结果，没有证明外层在真机上允许此交错，或该问题是新引入的。暂缓回移。
+结果为返回成功、使用者已排空、模拟中断线仍开启。提案在 resume 前检查 allowed()，无法覆盖进入平台回调后发生的状态变化。[恢复流程](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp#L1997-L2009)会等使用者排空。该实验只说明局部模型在特定顺序下的结果，没有证明外层在真机上允许此交错，或该问题是新引入的。
+
+后续核对到 DCVS 在整个回调期间持有寄存器访问权。即使恢复等待超时，只要还有访问者，冷恢复就会在关闭中断之前退出。[0061](gpu-irq.md) 已对两处约束加入可反向验证的测试并适配回移。局部模拟仍可直接注入上述调用，不能用它推断正常冷恢复路径。

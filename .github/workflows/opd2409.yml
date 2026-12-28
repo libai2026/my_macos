@@ -164,6 +164,9 @@ jobs:
           check_patch 0058-bluetooth-tx bluetooth-waits
           check_patch 0059-gpu-fenced-write gpu-ring-switch
           check_patch 0060-gpu-fence-range gpu-ring-switch
+          check_patch 0061-gpu-irq gpu-irq
+      - name: Replay runtime IRQ requests and GX access refusals
+        run: tests/gpu/run-irq
       - name: Replay Bluetooth worker decisions with queued replies and a parked RX tail
         run: tests/bluetooth/run-worker
       - name: Replay video cadence and the transition to animation under ASan and UBSan
