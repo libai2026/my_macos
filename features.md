@@ -13,6 +13,7 @@
 | 功能与状态 | 做法与位置 | 验证范围和下一步 |
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
+| GPU 主机测试交接 · implemented | Linux 检查引入 [TurnipMetal #20](docs/idle-and-display-review.md#gpu-主机测试交接)，等待在途回调完成并保留排队任务。 | 100 次回放只覆盖主机调度模型。依赖升级时检查是否可移除测试补丁。 |
 | 1.0.1 开发快照回移 · implemented | [0064–0079](docs/upstream-1.0.1-review.md) 修正安装与恢复提示、外设、显示、编码和无线网络。 | 保持 v1.0.0 基线。正式迁移时去重，复核低电量保护和图形驱动。 |
 | v1.0.0 基线迁移 · implemented | [迁移记录](docs/upstream-1.0.0.md)列出已吸收的六份补丁和保留的 26 份差异。 | GitHub 使用同版清单和锁定的 TurnipMetal 源码。实际升级和回退未验证。 |
 | 上游版本对齐 · implemented | [源码标签](CONTRIBUTING.md#源码标签)在上游版本号后追加 `-opd2409.N`，附注记录补丁和完整构建 | 同基线发布时递增修订号，升级基线后重新从 1 开始。 |
