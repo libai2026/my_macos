@@ -1,0 +1,136 @@
+From f888addbfba6d19c95e3e5cd258d4f50576fcb93 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:58:50 +0800
+Subject: [PATCH] keyboard: deduplicate only accepted reports on each cover HID
+
+If allocation or HID delivery fails on a release, recording it anyway
+suppresses the next identical release and leaves the key held. Advance
+the keyboard and consumer snapshots independently on success. Keep
+them on the HID child so a failed final release cannot suppress the
+first press on a replacement device.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ .../board/erhai/keyboard/ErhaiKeyboard.cpp    | 12 +++----
+ drivers/board/erhai/keyboard/KeyState.h       | 15 +++++++++
+ .../board/erhai/keyboard/tests/key-layout.cpp | 32 +++++++++++++++++++
+ 3 files changed, 53 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp b/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
+index 7895439c..2e2e2252 100644
+--- a/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
++++ b/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
+@@ -70,7 +70,6 @@ struct Session {
+     uint64_t touchEpoch, lastTouchRx;
+     erhaimt::FrameClock touchClock;
+     unsigned featureGets, featureSets, featureFailures;
+-    uint8_t lastKeys[9],lastMedia[5];
+     Pending pending;
+     bool synced,heartbeat,restarted,online,capsSeen,inUse;
+     unsigned frames,syncs,heartbeats,keyPackets,touchPackets,reports,echoes,replies,attachments;
+@@ -347,6 +346,7 @@ public:
+     uint64_t generation = 0;
+     IOLock *featureLock = nullptr;
+     IOBufferMemoryDescriptor *input = nullptr;
++    erhaiwire::KeyDelivery delivered{};
+     erhaimt::Trackpad pad{};
+     bool closed = false;
+     unsigned modeGeneration = 0, observedGeneration = 0;
+@@ -546,14 +546,15 @@ void counts() {
+         session.owner->setProperty(key,line);
+     }
+ }
+-void deliverKey(const uint8_t *data,unsigned length) {
+-    if(!devices[0]) return;
++bool deliverKey(const uint8_t *data,unsigned length) {
+     sm8750_cpu_input_boost();
+     sm8750_gpu_input_boost();
+     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
+-    if(r && devices[0]->handleReport(r)==kIOReturnSuccess) ++session.reports;
++    bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
++    if(sent) ++session.reports;
+     else ++session.failedReports;
+     if(r)r->release();
++    return sent;
+ }
+ 
+ // The UART worker owns both snapshots and the preallocated input descriptor.
+@@ -605,8 +606,7 @@ bool touchEnabled() {
+ }
+ void sendKeys() {
+     uint8_t k[9],m[5];session.keys.reports(k,m);
+-    if(memcmp(k,session.lastKeys,sizeof(k))){deliverKey(k,sizeof(k));memcpy(session.lastKeys,k,sizeof(k));}
+-    if(memcmp(m,session.lastMedia,sizeof(m))){deliverKey(m,sizeof(m));memcpy(session.lastMedia,m,sizeof(m));}
++    if(auto *h=devices[0]) h->delivered.publish(k,m,deliverKey);
+     if(gInjectLock){
+         IOLockLock(gInjectLock);
+         memcpy(gInjectKeys,k,sizeof(k));
+diff --git a/drivers/board/erhai/keyboard/KeyState.h b/drivers/board/erhai/keyboard/KeyState.h
+index d435716c..72b3f175 100644
+--- a/drivers/board/erhai/keyboard/KeyState.h
++++ b/drivers/board/erhai/keyboard/KeyState.h
+@@ -80,6 +80,21 @@ struct KeyState {
+         for(unsigned i=0;i<2;++i){usage[1+2*i]=uint8_t(mediaAsConsumer[i]);usage[2+2*i]=mediaAsConsumer[i]>>8;}
+     }
+ };
++
++// Each HID child has its own last accepted reports. A release can fail for
++// one report while the other has already reached the device.
++struct KeyDelivery {
++    uint8_t keys[9], media[5];
++
++    template<class Send>
++    void publish(const uint8_t (&k)[9], const uint8_t (&m)[5], Send send) {
++        if (__builtin_memcmp(k, keys, sizeof(k)) && send(k, sizeof(k)))
++            __builtin_memcpy(keys, k, sizeof(k));
++        if (__builtin_memcmp(m, media, sizeof(m)) && send(m, sizeof(m)))
++            __builtin_memcpy(media, m, sizeof(m));
++    }
++};
++
+ // Parse a hex byte sequence "<cmd> <payload...>" for dev-only cover report injection:
+ // cmd 1 (8-byte boot keyboard report), cmd 2 (4-byte consumer report) or cmd 3 (the detached cover's touch report, 30 bytes with its ID).
+ inline bool parseInjectReport(const char *s, size_t n, uint8_t (&raw)[30]) {
+diff --git a/drivers/board/erhai/keyboard/tests/key-layout.cpp b/drivers/board/erhai/keyboard/tests/key-layout.cpp
+index 43571c7b..c8931522 100644
+--- a/drivers/board/erhai/keyboard/tests/key-layout.cpp
++++ b/drivers/board/erhai/keyboard/tests/key-layout.cpp
+@@ -186,6 +186,38 @@ int main() {
+         s.reports(o.keys,o.usage);
+         assert(keys(o,0x08,{0x04}));
+     }
++    // A failed release must not suppress the next identical report or
++    // force an already accepted report to be delivered again.
++    for (unsigned fail : {1u, 2u, 3u}) {
++        KeyState s{};
++        boot(s,0,{0x39});
++        Out down=media(s,0xe9);
++        s.release();
++        Out up; s.reports(up.keys,up.usage);
++        erhaiwire::KeyDelivery child{};
++        unsigned received=0;
++        auto publish=[&](const Out &now, unsigned reject=0) {
++            unsigned attempts=0;
++            child.publish(now.keys,now.usage,[&](const uint8_t *data, unsigned n) {
++                assert((data[0]==5 && n==9) || (data[0]==6 && n==5));
++                unsigned bit=1u<<(data[0]-5);
++                assert(!(attempts&bit));
++                attempts|=bit;
++                if (reject&bit) return false;
++                if (data[data[0]==5 ? 3 : 1]) received|=bit;
++                else received&=~bit;
++                return true;
++            });
++            return attempts;
++        };
++        assert(publish(down)==3 && received==3);
++        assert(publish(up,fail)==3 && received==fail);
++        assert(publish(up)==fail && !received);
++        assert(!publish(up));
++        // A rejected press which is no longer held must not be replayed.
++        assert(publish(down,fail)==3 && received==(3u^fail));
++        assert(publish(up)==(3u^fail) && !received);
++    }
+     // Detached BLE cover: reports 1 and 2 take the attached path's layout.
+     // The magnifier and magnifier + microphone reports are captures from 22d9:3869;
+     // the others follow the same report 1 and report 2 layouts of the BLE map.

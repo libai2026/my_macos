@@ -1,0 +1,172 @@
+From eb92e70ef22b46dfae3e7e89e967851d2fb401f2 Mon Sep 17 00:00:00 2001
+From: matytan <matytan920@gmail.com>
+Date: Mon, 28 Dec 2026 11:32:16 +0800
+Subject: [PATCH] osk: check Assistive Control process state when reconciling
+ keyboard
+
+UAVirtualKeyboardIsEnabled() reads only the virtualKeyboardOnOff preference in com.apple.universalaccess and not whether Assistive Control is running (_UniversalAccessAssistiveControlIsRunning). When virtualKeyboardOnOff is already true (as seeded in com.apple.universalaccess.plist or after Assistive Control exits without clearing the preference), erhai_osk_switches() returned false on ERHAI_OSK_ON and never launched Assistive Control; conversely, a lingering process with virtualKeyboardOnOff already false was skipped on ERHAI_OSK_OFF.
+
+Require _UniversalAccessAssistiveControlIsRunning and UADwellIsEnabled in loadUaBackend(), pass running into erhai_osk_switches(), pass the explicit target boolean and UADwellIsEnabled() to UAVirtualKeyboardSetEnabled() on both on and off transitions so UniversalAccessCore starts or stops Assistive Control via UAStartStopAssistiveControlProcessAsNeeded without rewriting unchanged preferences or clobbering Dwell, and report running= in --probe.
+
+[yzddmr6: the setter's dwell argument stays false; shorter comments]
+
+Co-Authored-By: Gemini 3.1 Pro <noreply@google.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ userland/osk/OskPolicy.h          |  9 +++---
+ userland/osk/erhai-osk.m          | 20 ++++++++-----
+ userland/osk/tests/osk_policy.cpp | 50 +++++++++++++++++++++++--------
+ 3 files changed, 55 insertions(+), 24 deletions(-)
+
+diff --git a/userland/osk/OskPolicy.h b/userland/osk/OskPolicy.h
+index 53406e17..569e8b81 100644
+--- a/userland/osk/OskPolicy.h
++++ b/userland/osk/OskPolicy.h
+@@ -119,12 +119,13 @@ static inline ErhaiOskTarget erhai_osk_target(ErhaiOskFacts now) {
+     return target;
+ }
+ 
+-// Whether the system's keyboard has to be switched. Where it is the only way to type it comes back whenever it is closed;
+-// otherwise it is closed once and is then the user's to open. LAST is what was wanted before.
+-static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled) {
++// Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the
++// other. Where it is the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the
++// user's to open. LAST is what was wanted before.
++static inline bool erhai_osk_switches(enum ErhaiOskState *last, enum ErhaiOskState wanted, bool enabled, bool running) {
+     const bool changed = wanted != *last;
+     *last = wanted;
+-    return wanted == ERHAI_OSK_ON ? !enabled : wanted == ERHAI_OSK_OFF && enabled && changed;
++    return wanted == ERHAI_OSK_ON ? !(enabled && running) : wanted == ERHAI_OSK_OFF && (enabled || running) && changed;
+ }
+ 
+ #ifdef __cplusplus
+diff --git a/userland/osk/erhai-osk.m b/userland/osk/erhai-osk.m
+index 7900d718..152a9461 100644
+--- a/userland/osk/erhai-osk.m
++++ b/userland/osk/erhai-osk.m
+@@ -59,6 +59,7 @@ typedef struct {
+     const char *library;
+     UABoolGetFn isEnabled;
+     UAVirtualKeyboardSetFn setEnabled;
++    UABoolGetFn isRunning;
+     UABoolGetFn switchControlEnabled;
+     char error[160];
+ } UaBackend;
+@@ -119,16 +120,18 @@ static bool loadUaBackend(void) {
+         if (!handle) continue;
+         UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
+         UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
+-        if (!isEn || !setEn) continue;
++        UABoolGetFn isRun = (UABoolGetFn)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
++        if (!isEn || !setEn || !isRun) continue;
+         gUa.ready = true;
+         gUa.library = kLibs[i];
+         gUa.isEnabled = isEn;
+         gUa.setEnabled = setEn;
++        gUa.isRunning = isRun;
+         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
+         return true;
+     }
+     snprintf(gUa.error, sizeof(gUa.error),
+-             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled unavailable");
++             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled/_UniversalAccessAssistiveControlIsRunning unavailable");
+     return false;
+ }
+ 
+@@ -356,10 +359,12 @@ static void reconcile(const char *trigger) {
+     const ErhaiOskFacts now = facts();
+     const ErhaiOskTarget target = erhai_osk_target(now);
+     const bool enabled = gUa.isEnabled();
+-    if (!erhai_osk_switches(&gSystemWanted, target.system, enabled)) return;
+-    gUa.setEnabled(!enabled, false, true, true);
+-    note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d", trigger, now.keyboard,
+-         now.loginOrLocked, now.touchKeyboard == ERHAI_TOUCH_THERE, stateName(target.system), enabled, gUa.isEnabled());
++    const bool running = gUa.isRunning();
++    if (!erhai_osk_switches(&gSystemWanted, target.system, enabled, running)) return;
++    gUa.setEnabled(target.system == ERHAI_OSK_ON, false, true, true);
++    note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d running=%d->%d",
++         trigger, now.keyboard, now.loginOrLocked, now.touchKeyboard == ERHAI_TOUCH_THERE,
++         stateName(target.system), enabled, gUa.isEnabled(), running, gUa.isRunning());
+ }
+ 
+ static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
+@@ -517,8 +522,9 @@ static void scanSnapshot(bool verboseProbe) {
+         printf("  session: %s\n", atLoginWindow() ? "loginwindow" : "aqua");
+         printf("  backend: %s\n", gUa.ready ? gUa.library : gUa.error);
+         if (gUa.ready) {
+-            printf("  osk: enabled=%d switch-control=%d\n",
++            printf("  osk: enabled=%d running=%d switch-control=%d\n",
+                    gUa.isEnabled() ? 1 : 0,
++                   gUa.isRunning() ? 1 : 0,
+                    (gUa.switchControlEnabled && gUa.switchControlEnabled()) ? 1 : 0);
+         }
+         printf("  cover: %s %s=%d\n", coverFound ? "found" : "absent", COVER_IN_USE_KEY, gCoverInUse ? 1 : 0);
+diff --git a/userland/osk/tests/osk_policy.cpp b/userland/osk/tests/osk_policy.cpp
+index b709e495..7e676ac1 100644
+--- a/userland/osk/tests/osk_policy.cpp
++++ b/userland/osk/tests/osk_policy.cpp
+@@ -124,27 +124,51 @@ static void testTouchApp() {
+     }
+ }
+ 
+-// The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether it has to be switched.
++// The system's keyboard through SEQUENCE: what is wanted, whether the preference is on, whether Assistive Control is
++// running, and whether UAVirtualKeyboardSetEnabled has to be called.
+ struct Step {
+     ErhaiOskState wanted;
+-    bool enabled, switches;
++    bool enabled, running, switches;
+ };
+ 
+ static void testSystemKeyboard() {
+     const Step sequence[] = {
+-        {ERHAI_OSK_OFF, true, true},      // at startup with a keyboard attached, still on from the last session
+-        {ERHAI_OSK_OFF, true, false},     // the user opened it
+-        {ERHAI_OSK_OFF, false, false},    // and closed it
+-        {ERHAI_OSK_ON, false, true},      // the only way to type
+-        {ERHAI_OSK_ON, true, false},
+-        {ERHAI_OSK_ON, false, true},      // the user closed it: it comes back
+-        {ERHAI_OSK_OFF, true, true},      // the touch keyboard or a real one is there
+-        {ERHAI_OSK_LEAVE, false, false},  // Switch Control is on
+-        {ERHAI_OSK_LEAVE, true, false},
+-        {ERHAI_OSK_ON, false, true},
++        {ERHAI_OSK_OFF, true, true, true},     // at startup with a keyboard attached, still on from the last session
++        {ERHAI_OSK_OFF, true, true, false},    // the user opened it
++        {ERHAI_OSK_OFF, false, false, false},  // and closed it
++        {ERHAI_OSK_ON, false, false, true},    // the only way to type: neither preference nor process is on
++        {ERHAI_OSK_ON, true, true, false},     // both preference and Assistive Control are now on
++        {ERHAI_OSK_ON, true, false, true},     // virtualKeyboardOnOff is true (seeded or process exited), Assistive Control not running
++        {ERHAI_OSK_ON, false, true, true},     // preference cleared while process still lingers
++        {ERHAI_OSK_ON, false, false, true},    // the user closed it: it comes back
++        {ERHAI_OSK_OFF, true, false, true},    // touch or physical keyboard arrives while preference is true and process not running
++        {ERHAI_OSK_ON, true, true, false},     // back to system keyboard already running
++        {ERHAI_OSK_OFF, false, true, true},    // touch or physical keyboard arrives while process lingers with preference already false
++        {ERHAI_OSK_LEAVE, false, false, false},// Switch Control is on
++        {ERHAI_OSK_LEAVE, true, false, false},
++        {ERHAI_OSK_LEAVE, false, true, false},
++        {ERHAI_OSK_LEAVE, true, true, false},
++        {ERHAI_OSK_ON, false, false, true},
+     };
+     ErhaiOskState last = ERHAI_OSK_LEAVE;
+-    for (const Step &step : sequence) assert(erhai_osk_switches(&last, step.wanted, step.enabled) == step.switches);
++    for (const Step &step : sequence)
++        assert(erhai_osk_switches(&last, step.wanted, step.enabled, step.running) == step.switches);
++
++    // Exhaustive truth table across all 3 x 3 x 2 x 2 = 36 (prev, wanted, enabled, running) combinations.
++    for (const auto prev : {ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF}) {
++        for (const auto wanted : {ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF}) {
++            for (const bool enabled : {false, true}) {
++                for (const bool running : {false, true}) {
++                    ErhaiOskState st = prev;
++                    const bool wantSwitch = wanted == ERHAI_OSK_ON
++                                                ? !(enabled && running)
++                                                : (wanted == ERHAI_OSK_OFF && prev != ERHAI_OSK_OFF && (enabled || running));
++                    assert(erhai_osk_switches(&st, wanted, enabled, running) == wantSwitch);
++                    assert(st == wanted);
++                }
++            }
++        }
++    }
+ }
+ 
+ int main() {

@@ -1,0 +1,99 @@
+From a54ec2d0c250957e15e0bed96059c15c5976b6dd Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:39:06 +0800
+Subject: [PATCH] dp: offer 4K at 120 Hz advertised in a CTA video data block
+
+A display can give 4K120 as VIC 118 or 120 without a detailed timing.
+The EDID parser recorded both codes but left the mode list without
+the timing that the DSC path needs.
+
+Use the common raster from drm_edid.c (VICs 118 and 120) and leave
+room for both codes until matching timings are merged. Exercise the
+selection and the compressed stream in the handoff model.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/dp/DpEdid.h                     |  3 ++-
+ drivers/soc/dp/tests/dp_d0_host.cpp         |  4 ++--
+ drivers/soc/dp/tests/dp_d6_handoff_host.cpp | 25 +++++++++++++++++++++
+ 3 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/dp/DpEdid.h b/drivers/soc/dp/DpEdid.h
+index 1d741da3..25196b35 100644
+--- a/drivers/soc/dp/DpEdid.h
++++ b/drivers/soc/dp/DpEdid.h
+@@ -87,7 +87,7 @@ struct EdidTile {
+ 
+ struct EdidInfo {
+   // Four base DTDs, up to six per extension, and one entry per supported VIC.
+-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
++  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 10;
+   char manufacturer[4]{};
+   uint16_t productCode = 0;
+   uint32_t serial = 0;
+@@ -177,6 +177,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
+     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
++    case 118: case 120: return {1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+     default: return {};
+   }
+ }
+diff --git a/drivers/soc/dp/tests/dp_d0_host.cpp b/drivers/soc/dp/tests/dp_d0_host.cpp
+index 9d23d234..f1126c72 100644
+--- a/drivers/soc/dp/tests/dp_d0_host.cpp
++++ b/drivers/soc/dp/tests/dp_d0_host.cpp
+@@ -158,8 +158,8 @@ static void testEdidTimings()
+   auto fullBase = baseBlock(k1080p60, 3);
+   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
+   seal(fullBase.data());
+-  Block fullCta{2, 3, 13, 2, 0x48, 16, 93, 94, 95, 97, 98, 105, 107};
+-  for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
++  Block fullCta{2, 3, 15, 2, 0x4a, 16, 93, 94, 95, 97, 98, 105, 107, 118, 120};
++  for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
+   seal(fullCta.data());
+   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
+   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
+diff --git a/drivers/soc/dp/tests/dp_d6_handoff_host.cpp b/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
+index 821749de..8dec42b2 100644
+--- a/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
++++ b/drivers/soc/dp/tests/dp_d6_handoff_host.cpp
+@@ -180,6 +180,30 @@ void testUncompressedStays()
+   }
+ }
+ 
++// Both CTA picture aspects describe one 4K120 raster. A YCbCr 4:2:0-only block does not offer it in RGB.
++void testCta4k120()
++{
++  constexpr Block y420{2, 3, 7, 0, 0xe2, 0x0e, 118};
++  for (const auto &cta : {Block{2, 3, 6, 0, 0x41, 118}, Block{2, 3, 6, 0, 0x41, 120}, Block{2, 3, 7, 0, 0x42, 118, 120}, y420}) {
++    for (bool dsc : {false, true}) {
++      Rig r;
++      r.m.edid = makeEdid(kUhd60, {cta});
++      if (dsc) r.m.dsc = kDsc12;
++      r.port(true, false, 3);   // four lanes carry 4K60 uncompressed
++      CHECK(r.run() == kUp && !r.m.shown.current && r.m.scanned.pixelKhz == 594000 && !r.m.scannedDsc.slices);
++      if (!dsc || cta == y420) {
++        CHECK(r.m.shown.count == 1);
++        continue;
++      }
++      CHECK(r.m.shown.count == 2 && r.m.shown.modes[1].refresh == 120u << 16);
++      r.d.mode = r.m.shown.modes[1].timing;
++      r.run();
++      constexpr Sm8750DpuTiming uhd120{3840, 176, 88, 296, 2160, 8, 10, 72, 1188000, false, false};
++      CHECK(r.m.scanned == uhd120 && r.m.scannedDsc.slices == 4 && r.m.fecReady && r.m.dscOn);
++    }
++  }
++}
++
+ void testCompressed()
+ {
+   Rig r;
+@@ -811,6 +835,7 @@ int main()
+   testPlug();
+   testWide();
+   testUncompressedStays();
++  testCta4k120();
+   testCompressed();
+   testSidesAndLanes();
+   testModes();

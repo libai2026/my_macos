@@ -1,0 +1,96 @@
+From e1ad35443b6234bd78d5ea07d64d05ac82c5ff5e Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:54:11 +0800
+Subject: [PATCH] backlight: restore the shared pins before releasing the
+ hardware lock
+
+The brightness worker's LampArrayIo could outlive hwLock and restore SDA and SCL during a synchronous sleep read. End the burst in applyLamps on every return, including before startup publishes the service. Keep the existing release before each sleep.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/board/erhai/backlight/Backlight.cpp       | 1 -
+ drivers/board/erhai/backlight/BacklightLogic.h    | 5 +++++
+ drivers/board/erhai/backlight/tests/backlight.cpp | 8 ++++++++
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/board/erhai/backlight/Backlight.cpp b/drivers/board/erhai/backlight/Backlight.cpp
+index 1a87d074..511c4dbd 100644
+--- a/drivers/board/erhai/backlight/Backlight.cpp
++++ b/drivers/board/erhai/backlight/Backlight.cpp
+@@ -126,7 +126,6 @@ struct Lamp {
+ 
+ struct LampArrayIo {
+     Lamp *lamps;
+-    ~LampArrayIo() { finishBurst(); }
+     void finishBurst() {
+         lamps[0].finishBurst();
+         lamps[1].finishBurst();
+diff --git a/drivers/board/erhai/backlight/BacklightLogic.h b/drivers/board/erhai/backlight/BacklightLogic.h
+index d2235453..9e81c6af 100644
+--- a/drivers/board/erhai/backlight/BacklightLogic.h
++++ b/drivers/board/erhai/backlight/BacklightLogic.h
+@@ -67,6 +67,11 @@ inline bool readLampState(Io &io, unsigned i, LampState &s)
+ template <class Io, class SleepMs>
+ inline bool applyLamps(Io &io, SleepMs &&sleepMs, unsigned code, bool on, uint8_t kSinks, LampState out[2])
+ {
++    // The caller's Io can outlive the hardware lock. Restore the shared pins before returning, even on a failed transfer.
++    struct Burst {
++        Io &io;
++        ~Burst() { io.finishBurst(); }
++    } burst{io};
+     LampState initial[2]{};
+     if (!readLampState(io, 0u, initial[0]) || !readLampState(io, 1u, initial[1])) {
+         return false;
+diff --git a/drivers/board/erhai/backlight/tests/backlight.cpp b/drivers/board/erhai/backlight/tests/backlight.cpp
+index 3b48b086..35162407 100644
+--- a/drivers/board/erhai/backlight/tests/backlight.cpp
++++ b/drivers/board/erhai/backlight/tests/backlight.cpp
+@@ -30,6 +30,9 @@ struct FakeKtz8868 {
+   unsigned failRemainingWrites = 0;
+   unsigned failAllReadsForLamp = 2; // 0 or 1 to simulate permanent NACK
+ 
++  bool muxed = false;
++  void finishBurst() { muxed = false; }
++
+   void seedOn(unsigned code, uint8_t sinks = 0x77u) {
+     for (unsigned i = 0; i < 2; ++i) {
+       regs[i][0x01] = 1u;
+@@ -44,12 +47,14 @@ struct FakeKtz8868 {
+   }
+ 
+   bool read(unsigned i, uint8_t reg, uint8_t &val) {
++    muxed = true;
+     if (i >= 2 || reg >= 0x16 || i == failAllReadsForLamp) return false;
+     val = regs[i][reg];
+     return true;
+   }
+ 
+   bool write(unsigned i, uint8_t reg, uint8_t val) {
++    muxed = true;
+     if (i >= 2 || reg >= 0x16) return false;
+     if (failRemainingWrites > 0) {
+       --failRemainingWrites;
+@@ -114,6 +119,7 @@ static void testDarkWakeStaysOffThenDisplayOnRestores()
+   // Apply off for sleep first
+   LampState rb[2]{};
+   CHECK(applyLamps(hw, [&](unsigned) {}, 0u, false, 0x37u, rb));
++  CHECK(!hw.muxed);
+   CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+ 
+   // 1. System wakes up dark (systemAwake=true, displayPower=false) -> lamps MUST remain off.
+@@ -179,6 +185,7 @@ static void testRetryAndFailureReporting()
+         [&](uint64_t, bool, unsigned, bool, const LampState[2]) {},
+         rb);
+     CHECK(ok);
++    CHECK(!hw.muxed);
+     CHECK(rb[0].fullyOff() && rb[1].fullyOff());
+   }
+ 
+@@ -317,6 +324,7 @@ static void testRequestDeduplication()
+           seq = e2e.seq;
+         },
+         [&](uint64_t seq, bool appliedOk, unsigned, bool, const LampState[2]) {
++          CHECK(!hw.muxed);  // both on a failed read and on the successful request that follows
+           e2e.appliedSeq = seq;
+           e2e.appliedOk = appliedOk;
+         },
