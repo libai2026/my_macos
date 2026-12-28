@@ -1,0 +1,133 @@
+From ff9173a51c3a1ab0c9816cd89d36c794b64809ba Mon Sep 17 00:00:00 2001
+From: John962-65 <73239766+John962-65@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:05:07 +0800
+Subject: [PATCH] bluetooth: let the worker wait for translated HCI replies
+
+A host FIFO can have bytes while pullFrame must wait for a scan or
+advertising reply. Use the same eligibility check for the worker's
+idle decision so that it can arm the RX interrupt during that wait.
+Keep internal follow-ups runnable and drain accounting unchanged.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/bluetooth/ErhaiBtHciShim.h    | 11 +++++++----
+ drivers/soc/bluetooth/Sm8750Bluetooth.cpp |  7 +++----
+ drivers/soc/bluetooth/tests/hci_shim.cpp  |  7 +++++++
+ 3 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/soc/bluetooth/ErhaiBtHciShim.h b/drivers/soc/bluetooth/ErhaiBtHciShim.h
+index 76b903d5..988bf897 100644
+--- a/drivers/soc/bluetooth/ErhaiBtHciShim.h
++++ b/drivers/soc/bluetooth/ErhaiBtHciShim.h
+@@ -243,12 +243,15 @@ struct ErhaiBtHciShim {
+ 
+   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
+ 
++  bool translating() const { return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle; }
+   bool txPending() const
+   {
+-    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 ||
+-           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle;
++    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 || translating();
++  }
++  bool hasTxWork(bool hostQueued = false) const
++  {
++    return txReady || synthTxLen != 0 || (hostQueued && !translating());
+   }
+-  bool hasTxWork() const { return txReady || synthTxLen != 0; }
+   bool hasDrainableRx() const
+   {
+     return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+@@ -1176,7 +1179,7 @@ struct ErhaiBtHciShim {
+       txReady = true;
+       return 1;
+     }
+-    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle) return 0;
++    if (translating()) return 0;
+     for (;;) {
+       while (txDiscard > 0) {
+         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
+diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+index 35e36b7a..0f6e82e4 100644
+--- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
++++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+@@ -1389,17 +1389,16 @@ void Sm8750Bluetooth::run()
+       const bool rxPending = !fBootError && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
+       const bool attached = qbt_transport_active();
+-      const bool txWork = attached && fShim->hasTxWork();
++      const bool txWork = attached && fShim->hasTxWork(qbt_transport_tx_pending() != 0);
+       const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
+                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
+-                        !gB.port.rawHave && !qbt_transport_tx_pending() &&
+-                        !txWork && !fShim->hasDrainableRx() && !drainPending;
++                        !gB.port.rawHave && !txWork && !fShim->hasDrainableRx() && !drainPending;
+       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
+       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
+                          portCanPoll(gB.port, decodeRxStatus(detail::seRd(gB.port, kRxFifoStatus)));
+       // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
+       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
+-                             fShimRxDelivered != shimBefore || txWork ||
++                             fShimRxDelivered != shimBefore || (attached && fShim->hasTxWork()) ||
+                              fWant || fPowerRequest || fSuspended ||
+                              fUartIrq.wake.load() != obs || rxNow);
+     }
+diff --git a/drivers/soc/bluetooth/tests/hci_shim.cpp b/drivers/soc/bluetooth/tests/hci_shim.cpp
+index 47336370..b14a7ca5 100644
+--- a/drivers/soc/bluetooth/tests/hci_shim.cpp
++++ b/drivers/soc/bluetooth/tests/hci_shim.cpp
+@@ -873,6 +873,7 @@ static void testSrsAtomicScanTranslation()
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00}));
+   assert(shim.txPending());
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Feed an interleaved unrelated Command Complete (0x0c01), an Extended Adv Report (0x3e/0x0d),
+   // an ACL packet, AND the 0x2041 Command Complete — split 1 byte at a time with 1-byte deliver backpressure!
+@@ -903,12 +904,14 @@ static void testSrsAtomicScanTranslation()
+   assert(rxOut.size() == 7u + 8u + 7u);  // all 3 unrelated packets intact, 0x2041 CC suppressed
+   assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
+   assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork());
+ 
+   // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1), STILL holding queued 0x1001!
+   drainAllTx(shim, txIn, toCtrl, toHost);
+   assert(toCtrl.size() == 1u);
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
+   const uint8_t cc2042AndAdv[] = {
+@@ -929,6 +932,7 @@ static void testSrsAtomicScanTranslation()
+     return n;
+   });
+   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
+   // Trailing ExtAdvReport passes cleanly afterward
+   rxOut.clear();
+   assert(shim.forwardRealRx(cc2042AndAdv + c1, sizeof(cc2042AndAdv) - c1, [&](const uint8_t *p, size_t n) {
+@@ -1114,6 +1118,7 @@ static void testExtAdvSetRandDeferredReplay()
+   assert(shim.txPending());
+   toHost.clear();
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Interleaved ExtAdvReport + 0x207f Command Complete (Selected_Tx_Power=0x04), 1 byte at a time
+   // with 1-byte backpressure.
+@@ -1146,6 +1151,7 @@ static void testExtAdvSetRandDeferredReplay()
+   assert(toCtrl.size() == 1u);
+   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02}));
+   toCtrl.clear();
++  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
+ 
+   // Controller completes 0x2035 (ncmd=3) -> shim releases original 0x207f reply with ncmd=3 and tx_power=0x04.
+   const uint8_t cc2035[7] = {0x04, 0x0e, 0x04, 0x03, 0x35, 0x20, 0x00};
+@@ -1164,6 +1170,7 @@ static void testExtAdvSetRandDeferredReplay()
+   }
+   assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x03, 0x7f, 0x20, 0x00, 0x04}));
+   toHost.clear();
++  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
+ 
+   // Queued 0x2039 now flows cleanly, and subsequent 0x2035 rotation on created handle 2 forwards directly!
+   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
