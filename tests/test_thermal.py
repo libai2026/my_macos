@@ -106,12 +106,13 @@ print(str(obj).lower())
             'PMICChannelUp': True, 'TelemetryValid': True, 'ExternalOnline': 1,
             'AdapterContractKnown': True, 'ContractMillivolts': 9000, 'ContractMilliamps': 3000,
             'UCSIStatusUptimeMS': 5600, 'LastRefreshUptimeMS': 5789, 'UCSIError': 2**32 - 110,
-            'ChargeModel': {'Path': 2, 'UCSIQuarantined': False, 'InputSuspended': False}})
+            'ChargeCpuAssertion': True, 'ChargeModel': {'Held': False, 'Path': 2, 'UCSIQuarantined': False, 'InputSuspended': False}})
         self.service('AppleSmartBattery', {
             'AppleRawExternalConnected': True, 'AdapterDetails': {'Watts': 5, 'Name': 'PRIVATE'},
             'PowerTelemetryData': {'SystemVoltageIn': 8900, 'SystemCurrentIn': 1400,
                                    'SystemPowerIn': 12460, 'SystemLoad': 99999}})
         got = self.sample('--charge')
+        self.assertEqual((got['charge_cpu_assertion'], got['held']), ('1', '0'))
         self.assertEqual((got['adapter_w'], got['input_w'], got['input_mv'], got['input_ma']),
                          ('5', '12.460', '8900', '1400'))
         self.assertEqual((got['contract_mv'], got['contract_ma'], got['path']), ('9000', '3000', '2'))
@@ -123,12 +124,13 @@ print(str(obj).lower())
             'PMICChannelUp': True, 'TelemetryValid': False, 'AdapterContractKnown': False,
             'ContractMillivolts': 9000, 'ContractMilliamps': 2000, 'UCSIError': -5,
             'UCSIStatusUptimeMS': 1001, 'LastRefreshUptimeMS': 1000,
-            'ChargeModel': {'UCSIQuarantined': True, 'Path': 'PRIVATE'}})
+            'ChargeCpuAssertion': False, 'ChargeModel': {'Held': True, 'UCSIQuarantined': True, 'Path': 'PRIVATE'}})
         self.service('AppleSmartBattery', {'AppleRawExternalConnected': True,
             'PowerTelemetryData': {'SystemVoltageIn': 5000, 'SystemCurrentIn': 1000, 'SystemPowerIn': 5000}})
         got = self.sample('--charge')
         for key in ('contract_mv', 'contract_ma', 'ucsi_age_at_refresh_ms', 'path', 'input_w'):
             self.assertEqual(got[key], 'unknown')
+        self.assertEqual((got['charge_cpu_assertion'], got['held']), ('0', '1'))
         self.assertEqual((got['ucsi_error'], got['ucsi_quarantined']), ('-5', '1'))
 
     def test_charge_missing_or_zero_current(self):
@@ -136,7 +138,9 @@ print(str(obj).lower())
         self.service('ErhaiPower', {'PMICChannelUp': True, 'TelemetryValid': True})
         self.service('AppleSmartBattery', {'AppleRawExternalConnected': True,
             'PowerTelemetryData': {'SystemVoltageIn': 5000, 'SystemCurrentIn': 0, 'SystemPowerIn': 0}})
-        self.assertEqual(self.sample('--charge')['input_w'], 'unknown')
+        got = self.sample('--charge')
+        self.assertEqual(got['input_w'], 'unknown')
+        self.assertEqual(got['charge_cpu_assertion'], 'unknown')
 
     def standby(self, before, after, *, code=0, key='\n'):
         self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_sleep" ] || exit 1

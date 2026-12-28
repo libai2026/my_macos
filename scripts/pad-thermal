@@ -138,6 +138,7 @@ if [ "${1-}" = --charge ]; then
         field path_reason ChargeModel.PathReason
         field suspended ChargeModel.InputSuspended bool
         field held ChargeModel.Held bool
+        field charge_cpu_assertion ChargeCpuAssertion bool
         field contract_known AdapterContractKnown bool
         field contract_mv ContractMillivolts
         field contract_ma ContractMilliamps

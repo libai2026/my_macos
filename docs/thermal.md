@@ -44,6 +44,7 @@ sh pad-thermal --charge
 | path、path_reason、usb_adapter_type | 驱动路径 0 为基础供电，1 为固定 9 V，2 为电荷泵，3 为 PPS，4 为 QC 9 V。后两项是策略原因和固件类型原始编号。路径 0 不能单独证明协商失败。 |
 | contract_known、contract_mv、contract_ma、connector_known | 已知的协议值是协商参数。未知时不沿用旧值。私有闪充可能没有可用的 PD 合约。 |
 | ucsi_age_at_refresh_ms、ucsi_error、ucsi_timeouts、ucsi_quarantined、ucsi_relinks | 状态时间距驱动上次刷新相差多少毫秒、带符号错误码、累计超时、隔离状态和重连次数。时间差不代表距现在的时间，重启会重置计数。 |
+| charge_cpu_assertion | 0049 起，1 表示充电驱动持有阻止 CPU 深睡的请求，便于监控电池温度和充满状态。0 仅表示它自己未持有，其他服务仍可能阻止休眠。旧驱动或属性缺失时显示 `unknown`。 |
 | held、suspended、charging | 分清策略保持、暂停输入和实际充电状态。电池接近充电上限时，低输入可能符合预期。 |
 
 脚本顺次各读一次 ErhaiPower 和 AppleSmartBattery。两组数据可能跨越一次状态切换。缺值显示 unknown，两项服务均缺关键字段时返回 2。诊断不会提高电流、重置协议或改变温控。数据来源见 [ErhaiPower.cpp](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/ErhaiPower.cpp#L382-L448) 和 [PowerSourceMap.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/PowerSourceMap.h#L78-L104)。
