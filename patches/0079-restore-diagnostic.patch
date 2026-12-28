@@ -1,0 +1,67 @@
+From 3721ac80c265b2cfd72c2a43c3d1880598828b0c Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:59:54 +0800
+Subject: [PATCH] installer: explain protected partition type and flag changes
+
+Adapt upstream 75c4e56e (#970) to the shared backup check after
+the disk geometry comparison. Type or flag changes can follow an
+Android update or slot change but cannot prove one. Keep exact
+partition equality and check a flags-only change in the fixture.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 20 ++++++++++++++++++++
+ tools/installer/main.py        |  8 +++++++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 7f351158..3f0b2cf2 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1566,6 +1566,26 @@ class TabletFlows(unittest.TestCase):
+                 self.run_installer(self.installer(t, 'restore-android'))
+                 self.assertEqual(t.table, before)
+ 
++    def test_restore_android_refuses_a_backup_from_before_an_android_update(self):
++        """The old boot images do not start the updated system, and macOS would be gone (#970)."""
++        def updated(parts):  # the active slot changed: the pair has its type GUIDs the other way round
++            parts[5], parts[6] = replace(parts[5], kind=parts[6].kind), replace(parts[6], kind=parts[5].kind)
++
++        def other(parts):
++            parts[13] = replace(parts[13], guid='00000000-0000-4000-8000-000000000000')
++
++        def flags(parts):
++            parts[5] = replace(parts[5], flags=f'{int(parts[5].flags, 16) ^ 1:016X}')
++        reason = 'Protected partition types or flags differ from backup.*Android update or slot change'
++        for change, expected in ((updated, reason), (flags, reason), (other, 'Protected partitions differ')):
++            with self.subTest(change.__name__):
++                t, _ = self.install('android-macos', self.tablet(name=change.__name__))
++                change(t.table.parts)
++                t.events.clear()
++                with self.assertRaisesRegex(ValueError, expected):
++                    self.run_installer(self.installer(t, 'restore-android'))
++                self.assertEqual(t.events, [])
++
+     def test_restore_android_stopped_after_the_triplet_runs_again(self):
+         t, _ = self.install('macos')
+         app = self.installer(t, 'restore-android')
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index a43ecdbc..6b262bb5 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -1456,7 +1456,13 @@ class Installer:
+         kind = validate(saved)
+         need((saved.guid, saved.sectors, saved.last) == (self.table.guid, self.table.sectors, self.table.last),
+              'Backup disk identity or geometry differs')
+-        need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
++
++        def placement(table):
++            return [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
++
++        need(placement(saved) == placement(self.table), 'Protected partitions differ from backup')
++        need(saved.parts[:14] == self.table.parts[:14], 'Protected partition types or flags differ from backup. '
++             'An Android update or slot change may have made the backup incompatible.')
+         source = record.get('android_source')
+         need(source in ('current-stock-layout', 'host-archive', 'erhai-switch-android-archive'),
+              'The backup holds no original Android boot from a known source')

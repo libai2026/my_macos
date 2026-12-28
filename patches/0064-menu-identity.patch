@@ -1,0 +1,76 @@
+From e2f159b0596e0db9ce8c9ccd5bb8715eef48cb99 Mon Sep 17 00:00:00 2001
+From: Erenche <121038637+shaklow@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:46:23 +0000
+Subject: [PATCH] installer: allow missing oplusboot.prjname on menu boots
+
+On ColorOS 15 Android v4 boot_a, ABL places oplusboot.prjname in
+vendor_boot bootconfig rather than /chosen/bootargs, so
+/chosen/erhai,abl-bootargs copied by UniXNU only carries
+androidboot.serialno. When started from the UniXNU menu without
+oplusboot.prjname, verify the serial number and return None so
+main.py's read_tablet() falls back to GPT variant identification.
+Keep strict oplusboot.prjname checks for fastboot boot and whenever
+present.
+
+Fixes #994
+
+[yzddmr6: say in the comment what is known of ABL]
+
+Co-Authored-By: Gemini 4neon <noreply@google.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/installer/test_tablet.py | 19 +++++++++++++++++++
+ tools/installer/tablet.py      | 10 ++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 212d4778..2ab3d0cc 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1215,6 +1215,25 @@ class TabletFlows(unittest.TestCase):
+         self.run_installer(app)
+         self.assertEqual(app.model['name'], 'opd2413')
+ 
++    def test_started_from_menu_without_prjname_falls_back_to_gpt(self):
++        t, _ = self.install('macos')
++        (t.root / 'proc/cmdline').write_text(UEFI + '\n')
++        (t.root / 'run/erhai/abl-cmdline').write_text('androidboot.serialno=FIXTURE\n')
++        app = self.installer(t, 'update')
++        self.run_installer(app)
++        self.assertEqual(app.model['name'], 'opd2413')
++
++        # A mismatched oplusboot.prjname on a menu boot is still rejected.
++        (t.root / 'run/erhai/abl-cmdline').write_text('androidboot.serialno=FIXTURE oplusboot.prjname=99999\n')
++        with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
++            self.installer(t, 'update').connect()
++
++        # fastboot boot (androidboot.* on /proc/cmdline) still requires oplusboot.prjname.
++        (t.root / 'proc/cmdline').write_text(OWN + ' androidboot.serialno=FIXTURE\n')
++        (t.root / 'run/erhai/abl-cmdline').write_text(OWN + ' androidboot.serialno=FIXTURE\n')
++        with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
++            self.installer(t, 'update').connect()
++
+     def test_abl_s_word_on_the_unlock_is_not_asked(self):
+         # This environment is not the OEM's, so ABL starts it only on an unlocked bootloader (12-20: the update stopped).
+         t, _ = self.install('macos')
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 209c6fd6..22a53427 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -179,6 +179,16 @@ class TabletInstaller(main.Installer):
+ 
+     # The local backend in place of the host's link and bundle.
+ 
++    def boot_identity(self, words):
++        """Started from the boot menu, some versions of ABL leave oplusboot.prjname out of /chosen/bootargs. The serial number
++        is still there, and the model is the GPT's."""
++        projects = [w.removeprefix('oplusboot.prjname=') for w in words if w.startswith('oplusboot.prjname=')]
++        if projects or 'androidboot.' in self.path('/proc/cmdline').read_text():
++            return super().boot_identity(words)
++        need(any(s in words for s in ('oplusboot.serialno=' + self.args.serial, 'androidboot.serialno=' + self.args.serial)),
++             'Serial port belongs to a different tablet')
++        return None
++
+     def connect(self, timeout=None):
+         need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
+         # This kernel's own arguments and ABL's identity arguments, which a boot menu start has only in a copy.

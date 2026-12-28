@@ -110,6 +110,39 @@ class StockRecovery(unittest.TestCase):
         self.assertEqual(self.pad.table, self.stock)
         self.assertEqual(self.triplet(), self.original)
 
+    def test_menu_without_project_checks_serial_and_opd2409_gpt(self):
+        (self.pad.root / 'proc/cmdline').write_text(sim.UEFI + '\n')
+        identity = self.pad.root / 'run/erhai/abl-cmdline'
+        identity.write_text('androidboot.serialno=FIXTURE\n')
+        app = self.flow.installer(self.pad, 'update')
+        with contextlib.redirect_stdout(self.flow.log):
+            app.connect()
+            self.assertEqual(app.model['name'], 'opd2409')
+            # Change the copied identity after the local backend selected its serial.
+            identity.write_text('androidboot.serialno=OTHER\n')
+            with self.assertRaisesRegex(ValueError, 'different tablet'):
+                app.connect()
+            identity.write_text('androidboot.serialno=FIXTURE oplusboot.prjname=24926\n')
+            # 24926 is shared across variants. GPT must still select this model.
+            app.connect()
+            self.assertEqual(app.model['name'], 'opd2409')
+            identity.write_text('androidboot.serialno=FIXTURE oplusboot.prjname=99999\n')
+            with self.assertRaisesRegex(ValueError, 'Wrong board project ID'):
+                app.connect()
+        self.assertEqual(self.pad.events, [])
+
+    def test_backup_after_slot_metadata_change_is_refused_on_both_routes(self):
+        parts = self.pad.table.parts
+        swapped = list(parts)
+        swapped[5] = replace(parts[5], kind=parts[6].kind)
+        swapped[6] = replace(parts[6], kind=parts[5].kind)
+        flags = list(parts)
+        flags[5] = replace(parts[5], flags=f'{int(parts[5].flags, 16) ^ 1:016X}')
+        for field, changed in [('type', swapped), ('flags', flags)]:
+            with self.subTest(field=field), patch.object(self.pad.table, 'parts', changed):
+                self.reject_both_restores('types or flags differ.*Android update or slot change may')
+        self.check_restored()
+
     def test_first_backup_and_restore(self):
         record = json.loads(self.record.read_bytes())
         self.assertEqual(record['serial'], 'FIXTURE')

@@ -1,0 +1,108 @@
+From 0b860d3a6c2854904583360677c0b757bf83ca1a Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:54:30 +0800
+Subject: [PATCH] installer: keep the crash log where a tablet with 8 GB has
+ memory
+
+ABL starts installer.img with the device tree of the image, which had the
+ramoops region of the Linux release at 0xafff00000. A tablet with 8 GB has
+no memory there, so fastboot boot did not get as far as the installer. The
+boot menu moves the region for the Linux it starts; the image now has it
+at the board's address from the start.
+
+The cause and the function come from tzy66666's report.
+
+Fixes #975, #1003
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tests/boot/test_boot_compose.py | 10 ++++++++++
+ tools/boot-hook.py              | 24 ++++++++++++++++++++++++
+ tools/installer-build           |  4 +++-
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/tests/boot/test_boot_compose.py b/tests/boot/test_boot_compose.py
+index c006bade..16c5a14f 100644
+--- a/tests/boot/test_boot_compose.py
++++ b/tests/boot/test_boot_compose.py
+@@ -6,6 +6,7 @@ from pathlib import Path
+ import runpy
+ import struct
+ import tempfile
++import tomllib
+ import unittest
+ import zlib
+ 
+@@ -226,6 +227,15 @@ class Compose(unittest.TestCase):
+         with self.assertRaisesRegex(ValueError, 'names no SoC'):
+             H['list_socs'](fdt())
+ 
++    def test_the_crash_log_of_the_board(self):
++        """A tablet with 8 GB has no memory where the Linux release keeps its crash log (#975)."""
++        base, size = tomllib.loads(H['DEFAULT_BOARD'].read_text())['boot']['firmware']['ramoops_base'], 0x200000
++        tree = lambda at: fdt(('other@81000000', {'reg': struct.pack('>QQ', 0x81000000, size)}),
++                              ('ramoops@afff00000', {'reg': struct.pack('>QQ', at, size), 'record-size': b'\0\2\0\0'}))
++        self.assertEqual(H['place_ramoops'](tree(0xafff00000), base), tree(base))
++        with self.assertRaisesRegex(ValueError, 'reserves no ramoops'):
++            H['place_ramoops'](fdt(), base)
++
+     def test_unused_reservations(self):
+         """The board's list is disabled in the bootloader's tree, which then grants that memory (#642)."""
+         tool = runpy.run_path(str(REPO / 'tools/erhai-memory.py'))
+diff --git a/tools/boot-hook.py b/tools/boot-hook.py
+index 9f7749a4..c65952bb 100755
+--- a/tools/boot-hook.py
++++ b/tools/boot-hook.py
+@@ -549,6 +549,30 @@ def list_socs(dtb):
+         pos = end
+ 
+ 
++def place_ramoops(dtb, base):
++    """The Linux release's device tree with its ramoops region at BASE. The boot menu moves it for the Linux it starts
++    (LinuxFdtTransplant.h, linux_fdt_set_ramoops); `fastboot boot installer.img` does not pass the menu."""
++    off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)
++    pos, end, path = off_struct, off_struct + struct.unpack_from('>I', dtb, 36)[0], []
++    while pos < end:
++        tag = struct.unpack_from('>I', dtb, pos)[0]
++        pos += 4
++        if tag == 1:
++            stop = dtb.index(b'\0', pos)
++            path.append(dtb[pos:stop].decode())
++            pos = align(stop + 1, 4)
++        elif tag == 2:
++            path.pop()
++        elif tag == 3:
++            length, name = struct.unpack_from('>2I', dtb, pos)
++            if path[:2] == ['', 'reserved-memory'] and len(path) == 3 and path[2].startswith('ramoops@') and \
++                    dtb.startswith(b'reg\0', off_strings + name):
++                need(length == 16, 'the ramoops region has no 64-bit address and size')
++                return dtb[:pos + 8] + struct.pack('>Q', base) + dtb[pos + 16:]
++            pos = align(pos + 8 + length, 4)
++    fail('the device tree reserves no ramoops region')
++
++
+ def disable_reservations(dtb, names):
+     """The device tree with status = "disabled" on the named children of /reserved-memory."""
+     off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)
+diff --git a/tools/installer-build b/tools/installer-build
+index 9b3530c7..9802ae7c 100755
+--- a/tools/installer-build
++++ b/tools/installer-build
+@@ -453,7 +453,8 @@ def native(work):
+         f'SDAM_OF_SUFFIX={stage0["sdam_of_suffix"]}\nSDAM_HEADER_OFFSET={stage0["sdam_header_offset"]}\n'
+         f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={stage0["sdam_offset"]}\nSESSION_SECONDS={seconds}\n')
+     kernel = (work / 'Image').read_bytes()
+-    dtb = hook['list_socs']((work / 'linux.dtb').read_bytes())
++    dtb = hook['place_ramoops'](hook['list_socs']((work / 'linux.dtb').read_bytes()),
++                                BOARD['CONFIG']['boot']['firmware']['ramoops_base'])
+     # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
+     kernel_gz = gzip.compress(kernel, 9, mtime=0)
+     version = (REPO / 'VERSION').read_text().strip()
+@@ -523,6 +524,7 @@ def installer_version(session_seconds, prebuilt_sums=None, release_base=None):
+         'installer': board['installer'],
+         'stage0': board['boot']['stage0'],
+         'socs': board['boot']['socs'],
++        'ramoops_base': board['boot']['firmware']['ramoops_base'],
+         'prebuilt': hashlib.sha256(Path(prebuilt_sums).read_bytes()).hexdigest() if prebuilt_sums else None,
+         'apfsprogs': tools['apfsprogs'],
+         'release_base': release_base,
