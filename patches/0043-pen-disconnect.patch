@@ -1,0 +1,75 @@
+From 3dd1f1cc0a4f8ab94969d92dacf1f651a85a16a3 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:29:33 +0800
+Subject: [PATCH] stylus: clear the pen-in-use signal when the link drops
+
+If a pen disconnects in hand, no rest report follows. Publish the unlinked state while waiting for a connection and when Bluetooth goes away so the panel rate service can release its temporary setting. Keep the scan type for the next connection.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ userland/stylus/ErhaiPen.m            | 4 ++--
+ userland/stylus/PenSession.h          | 7 +++++++
+ userland/stylus/tests/pen_session.cpp | 5 ++++-
+ 3 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/userland/stylus/ErhaiPen.m b/userland/stylus/ErhaiPen.m
+index 6c83aa37..c62a31ba 100644
+--- a/userland/stylus/ErhaiPen.m
++++ b/userland/stylus/ErhaiPen.m
+@@ -139,7 +139,7 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
+ - (void)connect:(CBPeripheral *)p {
+     if (peer && peer != p) [central cancelPeripheralConnection:peer];
+     peer = p;
+-    session.linked = false;
++    if (penUnlink(&session)) [self send:(PenFrames){0}];
+     [central connectPeripheral:p options:nil];
+     [self record:@"waiting for the pen to answer" error:nil];
+ }
+@@ -148,7 +148,7 @@ static void chargerMessage(void *pen, io_service_t service, natural_t type, void
+     // Every peripheral of before is invalid once the radio went off.
+     if (manager.state != CBManagerStatePoweredOn) {
+         peer = nil;
+-        session.linked = false;
++        if (penUnlink(&session)) [self send:(PenFrames){0}];
+     }
+     [self record:manager.state == CBManagerStatePoweredOn ? @"no pen yet" : @"Bluetooth is not available" error:nil];
+     [self seek];
+diff --git a/userland/stylus/PenSession.h b/userland/stylus/PenSession.h
+index 72f57e22..fc88e9cd 100644
+--- a/userland/stylus/PenSession.h
++++ b/userland/stylus/PenSession.h
+@@ -84,6 +84,13 @@ static inline void penLinked(PenSession *s, int remembered) {
+     s->firmware[0] = '\0';
+ }
+ 
++// A link going away changes the screen's in-use signal even if the pen never reports being put down.
++static inline bool penUnlink(PenSession *s) {
++    const bool linked = s->linked;
++    s->linked = false;
++    return linked;
++}
++
+ static inline void penTakeFirmware(PenSession *s, const char *version) {
+     const int type = penTypeForFirmware(version);
+     if (!type) return;
+diff --git a/userland/stylus/tests/pen_session.cpp b/userland/stylus/tests/pen_session.cpp
+index 52a0f724..9b6bcb60 100644
+--- a/userland/stylus/tests/pen_session.cpp
++++ b/userland/stylus/tests/pen_session.cpp
+@@ -56,12 +56,15 @@ int main() {
+     assert(penScanType(s.docked, -1, s.type) == 3 && penScanType(s.docked, 5, s.type) == 5 && penScanType(s.docked, 0, s.type) == 0);
+ 
+     // The link drops: nothing is sent, and the pen keeps its type for when it comes back.
+-    s.linked = false;
++    assert(penInUse(&s, 3));
++    assert(penUnlink(&s) && !penInUse(&s, 3));
++    assert(!penUnlink(&s));
+     assert(hex(penActivate(&s)).empty() && hex(penDock(&s, true)).empty() && hex(penDock(&s, false)).empty());
+     assert(penScanType(s.docked, -1, s.type) == 3);
+ 
+     // The same pen with no readable version keeps the remembered type and is asked over its own service.
+     penLinked(&s, 3);
++    assert(penInUse(&s, 3));
+     assert(hex(penFirmwareRead(&s, nullptr)) == "2c90010101 2c390101 2c060105" && s.type == 3 && !s.firmware[0]);
+ 
+     // Another pen must not inherit that type; its own reply sets it.
