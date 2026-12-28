@@ -92,6 +92,8 @@ sh pad-thermal --standby
 
 ## 已核对的代码和证据
 
+[上游在 #1022 的回复](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1022#issuecomment-8156294212)确认 CPU 118 °C 和 GPU 105 °C 是芯片降频点，机身读数来自靠近外壳的主板热敏电阻，目前只用于显示。降频档位大于零表示控制器已请求降频。维护者尚未在真机上触发 125 °C 临界保护，不能把它作为可安全运行的目标温度。
+
 - [#534](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/534) 是 OPD2409 16+512 的 v0.14.1 报告。CPU 峰值 103°C，某次面板同时显示 CPU 98°C、机身测点 55°C、电池 35°C、整机 18.8 W。缺少同条件对照，不能据此认定充电、刷新率或某个驱动是主因。
 - [#1022](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1022) 是 OPD2413 16+512 的单次面板读数。未充电时 CPU 106°C、GPU 104°C、机身测点 70°C、电池 46°C、整机约 18 W。缺少前后档位、XO 温度和频率记录，无法确认是否已降频。测试用相同温度配两组模拟控制值，验证脚本能区分两种状态。
 - [v1.0.0 板级定义](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/thermal/ErhaiThermalBoard.h#L10-L24)中，CPU 热点取 TSENS0 的 1–12 和 TSENS1 的 1–4，GPU 取 TSENS2 的 1–8。被动降频点分别为 118°C 和 105°C。XO 的 88°C 和 90°C 两级保护及温度回落时的滞后也会影响档位。[机身热敏电阻](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/thermal/ErhaiThermalBoard.h#L59-L61)只做遥测。芯片阈值不能用作安全接触温度。
@@ -118,6 +120,17 @@ sh pad-thermal --standby
 [补丁 0041](video-queued-peak.md) 处理大包归还后仍按历史峰值选档的问题。模拟 60 次提交，仅第一包较大且每包及时归还时，高于 240 MHz 的目标从 60 次降到 1 次。若大小包交替，目标变化会从 1 次增至 60 次，实际切档也会消耗时间和电量。评估时需要同时看档位驻留时间、掉帧和整机功耗。暂停后没有新输入时，这项改动不会主动降档。
 
 排查时先记录播放器与版本、视频编码、分辨率、帧率，以及应用是否报告硬解。比较相同片段时保持亮度、刷新率和供电一致。`pad-gpu` 只能观察 GPU，无法判断解码器是否重试或读取 VPU 档位。
+
+## 离线统计解码拷贝
+
+有现成的单次开机纯文本日志时，在仓库根目录运行 `python3 scripts/video-copy.py 日志文件`。也可用 `-` 读取标准输入。无需连接设备或上传日志。脚本只输出汇总数字，遇到重复会话编号、残缺的统计行、未知拒绝原因或没有完整记录时以状态 2 退出。请勿拼接多次开机的日志，编号没有冲突时无法识别混入的会话。
+
+[驱动](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/video/vt/Sm8750VideoVTHost.cpp#L701-L706)在工作线程结束时记录 `copy stats`。实时回退消息会合并相同原因，未结束或异常中断的会话可能没有汇总。比较相同内容、相同窗口内已结束的会话时，分别看以下指标。
+
+- `copied_frames` 包括瓦片拷贝等路径，`copy_total_us`、`copy_max_us` 和 `copy_mean_us` 分别为总耗时、单次峰值和总耗时除以拷贝次数。没有拷贝时峰值与均值为 null。
+- `zero_copy_frames` 和 `zero_copy_refusals` 是直写帧数和拒绝次数。每个会话只保留最后一次拒绝原因。`sessions_last_refusal_partial` 统计最后一次因末页不完整被拒绝的会话数。
+
+[#1021](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1021) 正文唯一完整汇总记录了 12 次拷贝，共 5032 微秒，平均 419.33 微秒，峰值 554 微秒。直写 0 帧，拒绝 12 次，最后一次为末页不完整。不能将全部 12 次归因于末页，也不能据此判断重启原因或节电效果。
 
 ## 播放视频时 GPU 长时间处于高频档
 
