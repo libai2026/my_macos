@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.0。当前三十七份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.0。当前四十一份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031 和 0032 的 `tools/installer/main.py` 为 [GPL-2.0-only](../LICENSE)。0038 和 0039 中的 `adreno830/` 源码和测试及 `hang-recovery.cpp` 保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -41,6 +41,10 @@
 | 0046 | 本仓 · [视频空闲](../docs/idle-and-thermal.md) | 最后一路编解码释放后延时断电，保留忙时供电和按需恢复。 |
 | 0047 | Kkverse404 · [#992](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/992) · 22896abd · 下游改编 | 触控跟随键盘盖，验证旧通知、失去订阅、开盖和唤醒。 |
 | 0048 | 本仓 · [温度失读](../docs/idle-and-thermal.md) | 无当前温度时跳过该 CPU 簇的额外加速，保留真实负载需求与热限制。 |
+| 0049 | 本仓 · [睡眠计时](../docs/wake-and-relink.md) | 忽略累计睡眠回退，区分充电线程的 CPU 电源请求和充电上限。 |
+| 0050 | percyHu1997 · [#938](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/938) · `b87963a0` | Wi-Fi 收发字节统计越过 4 GiB 后仍可计算速率。 |
+| 0051 | percyHu1997 · [#943](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/943) · `49297485` | 键盘重附或蓝牙恢复时旧回调不再中断新扫描。 |
+| 0052 | 本仓 · [UCSI 唤醒恢复](../docs/wake-and-relink.md) | 连接重建时清除旧期限，保留退避间隔直至状态恢复。 |
 
 [0042–0045 的审查与回归](../docs/upstream-0042-0045.md)记录每份补丁的适用范围和移除条件。
 
@@ -67,8 +71,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0049-installer-ui.patch
-git add patches/0049-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0053-installer-ui.patch
+git add patches/0053-installer-ui.patch
 git diff --cached --stat
 ```
 

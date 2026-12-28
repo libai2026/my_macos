@@ -34,13 +34,25 @@ jobs:
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
-      - name: Compile the battery telemetry and pen callbacks for arm64e
+      - name: Replay cover scan expiry before and after the fix without Bluetooth
+        working-directory: upstream
+        run: |
+          replay_cover() {
+            xcrun clang -fobjc-arc -fblocks -framework Foundation -framework CoreBluetooth -framework IOKit \
+              -Iuserland/cover -DEXPECT_OLD="$1" ../tests/cover-scan.m -o "$RUNNER_TEMP/cover"
+            "$RUNNER_TEMP/cover"
+          }
+          replay_cover 1
+          git apply ../patches/0051-cover-scan.patch
+          replay_cover 0
+      - name: Compile the battery telemetry, pen and cover callbacks for arm64e
         working-directory: upstream
         run: |
           git apply ../patches/0042-bench-temperature.patch ../patches/0043-pen-disconnect.patch
           flags=(-target arm64e-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -O2 -Wall -Wextra -Werror)
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/bench/erhai-bench.c -o "$RUNNER_TEMP/bench.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
+          xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -123,6 +135,10 @@ jobs:
           check_patch 0046-video-autosuspend idle-and-thermal
           check_patch 0047-touch-cover idle-and-thermal
           check_patch 0048-thermal-boost idle-and-thermal
+          check_patch 0049-power-sleep wake-and-relink
+          check_patch 0050-wifi-bytes wake-and-relink
+          check_patch 0051-cover-scan wake-and-relink
+          check_patch 0052-ucsi-relink wake-and-relink
       - name: Replay video cadence and the transition to animation under ASan and UBSan
         run: tests/gpu/run-video
       - name: Compile-check the S10 service binding with the macOS host fixtures
