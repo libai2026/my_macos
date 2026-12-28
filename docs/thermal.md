@@ -90,6 +90,22 @@ sh pad-thermal --standby
 
 上游 v1.0.0 的 [XNU 休眠入口和报告](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0062-k27-sm8750-sleep-1-macOS-s-system-sleep-as-suspend-to.patch#L1031-L1037)分别维护尝试次数和累计时长。[取消路径](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-harden-s2idle-pon-kbd-wake-and-lid-reopen-cancel.patch#L162-L173)在次数增加之后执行。脚本读取唤醒结果中的 `cancelled`，不重复加上驱动的取消请求或被拒次数。[RPMh 统计](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L328-L371)已由内核换算为秒和毫秒。
 
+## 唤醒前后逐核对照
+
+[离线工具](../scripts/cpu-idle.py)读取同一台 OPD2409 在同一次开机内的两份 `sysctl -n machdep.sm8750_cpuidle` 纯文本输出。仅适用于已有项目版 macOS 的设备，不能分析 ColorOS。在电脑上运行以下命令。
+
+```sh
+python3 scripts/cpu-idle.py before.txt after.txt
+```
+
+要判断唤醒后空闲行为是否改变，可在睡眠前、唤醒后分别留出等长的静置窗口，各用一对快照。保持屏幕、外设与供电一致。跨锁屏的一对快照还包含系统睡眠和解锁操作，不能单独说明唤醒后的状态。用 [待机前后对照](#待机前后对照)另查实际睡眠时长。
+
+- `entries` 列出每个核心进入 wfi、ret、cl5、ss3 的次数增量。cl5 和 ss3 涉及整个簇或系统。某一级只在第二份报告中出现时标为 null。内核报告的驻留百分比经过取整，工具不对两个百分比相减。
+- `denied` 表示更深的请求被拒后回到单核请求，`rejected` 表示最终请求失败，`newly_disabled` 只列本次新增的停用档位。[当前内核策略](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch)只在参数无效时停用该档。通过复位向量恢复的次数 `reset_resumes` 不代表整机重启次数。
+- `levels` 和 `latency_limits_us` 分别列出前后两次的空闲级别和退出延迟上限。4294967295 表示没有额外的延迟约束。存储、充电和安全固件调用都可短暂限制深睡，仅凭两个端点无法判断哪个驱动持续持有请求。
+
+[内核输出格式](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L640-L713)使用累积计数。缺核、计数回退、工作模式或最高配置不一致时工具退出，不输出部分结果。快照没有开机标识，计数没有回退也不能保证来自同一次开机。已验证合成输入，未验证实机格式、功耗或真实驻留时间。
+
 ## 已核对的代码和证据
 
 [上游在 #1022 的回复](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1022#issuecomment-8156294212)确认 CPU 118 °C 和 GPU 105 °C 是芯片降频点，机身读数来自靠近外壳的主板热敏电阻，目前只用于显示。降频档位大于零表示控制器已请求降频。维护者尚未在真机上触发 125 °C 临界保护，不能把它作为可安全运行的目标温度。
@@ -120,6 +136,8 @@ sh pad-thermal --standby
 [补丁 0041](video-queued-peak.md) 处理大包归还后仍按历史峰值选档的问题。模拟 60 次提交，仅第一包较大且每包及时归还时，高于 240 MHz 的目标从 60 次降到 1 次。若大小包交替，目标变化会从 1 次增至 60 次，实际切档也会消耗时间和电量。评估时需要同时看档位驻留时间、掉帧和整机功耗。暂停后没有新输入时，这项改动不会主动降档。
 
 排查时先记录播放器与版本、视频编码、分辨率、帧率，以及应用是否报告硬解。比较相同片段时保持亮度、刷新率和供电一致。`pad-gpu` 只能观察 GPU，无法判断解码器是否重试或读取 VPU 档位。
+
+[0063 编码回执与视频处理器空闲](video-reply.md)说明发送阻塞如何延迟编码会话退出，并记录最后一路释放、忙时重排和唤醒的回放。只播放视频不一定经过编码器。
 
 ## 离线统计解码拷贝
 
