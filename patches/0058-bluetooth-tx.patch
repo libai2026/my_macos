@@ -1,0 +1,459 @@
+From 1d16526e5881c8a42f8dbc91f2283667d1d1fed3 Mon Sep 17 00:00:00 2001
+From: lester2pastm <25032501+lester2pastm@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:02:59 +0800
+Subject: [PATCH] bluetooth: wait for GENI UART transmit progress
+
+The attached H4 UART worker busy-polls FIFO room and command completion.
+Use the existing interrupt wake gate for the steady-state TX waits and
+retain the owner lock and original deadline. Reuse the RX snapshot capacity
+check when deciding whether the RX FIFO can make progress.
+
+Related to #1005; this removes a source-proven busy wait but device-side
+causal attribution is pending. Host supplemental checks are described in
+the pull request.
+
+Downstream: retain the existing RX capacity check and tests from 0053
+and the translated-reply logic from 0057. Use that same capacity check
+for the TX interrupt wait.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+Co-Authored-By: OpenAI ChatGPT Dot (model version not exposed) <noreply@openai.com>
+Co-Authored-By: GPT-6.2 Astra <noreply@openai.com>
+---
+ drivers/soc/bluetooth/BtBringup.h             |  20 +++-
+ drivers/soc/bluetooth/ErhaiBtUartIrq.h        | 102 ++++++++++++++++-
+ drivers/soc/bluetooth/Sm8750Bluetooth.cpp     |   2 +-
+ .../soc/bluetooth/tests/bt_bringup_host.cpp   |  72 ++++++++++++
+ drivers/soc/bluetooth/tests/uart_irq.cpp      | 104 ++++++++++++++++++
+ 5 files changed, 292 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/soc/bluetooth/BtBringup.h b/drivers/soc/bluetooth/BtBringup.h
+index 13d124af..bb68fc20 100644
+--- a/drivers/soc/bluetooth/BtBringup.h
++++ b/drivers/soc/bluetooth/BtBringup.h
+@@ -310,7 +310,8 @@ inline void portStopTx(Port &p)
+ }
+ 
+ // Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled (nothing was sent).
+-inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
++template <class Wait>
++inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs, Wait wait)
+ {
+   using namespace detail;
+   if (!n) return kBtOk;
+@@ -336,7 +337,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+       return kBtTx;
+     }
+     if (p.rxOn) (void)portPoll(p);
+-    hw.udelay(hw.ctx, 5);
++    wait(false, deadline);
+   }
+   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
+     if (hw.nowUs(hw.ctx) >= deadline) {
+@@ -345,13 +346,26 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
+       return kBtTx;
+     }
+     if (p.rxOn) (void)portPoll(p);
+-    hw.udelay(hw.ctx, 5);
++    wait(true, deadline);
+   }
+   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
+   p.txBytes += n;
+   return kBtOk;
+ }
+ 
++// Bring-up and an unattached IRQ retain portSend's 5 us polling interval (commit 4c19514f, BtBringup.h).
++inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
++{
++  return portSend(p, b, n, timeoutMs, [&](bool, uint64_t) { p.hw->udelay(p.hw->ctx, 5); });
++}
++
++template <class Irq>
++inline int portSendRuntime(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs, Irq &irq)
++{
++  if (!irq.attached) return portSend(p, b, n, timeoutMs);
++  return portSend(p, b, n, timeoutMs, [&](bool done, uint64_t deadline) { irq.waitTx(p, done, deadline); });
++}
++
+ // The next HCI event: its length, 0 at the timeout, negative when cancelled.
+ inline int portEvent(Port &p, uint8_t *out, size_t cap, unsigned timeoutMs)
+ {
+diff --git a/drivers/soc/bluetooth/ErhaiBtUartIrq.h b/drivers/soc/bluetooth/ErhaiBtUartIrq.h
+index cde622b8..a4180fd4 100644
+--- a/drivers/soc/bluetooth/ErhaiBtUartIrq.h
++++ b/drivers/soc/bluetooth/ErhaiBtUartIrq.h
+@@ -4,7 +4,10 @@
+ #pragma once
+ #include <stddef.h>
+ #include <stdint.h>
++#include "../../common/geni/GeniSerial.h"
+ #ifdef KERNEL
++#include <kern/clock.h>
++#include "BtBringup.h"
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOService.h>
+ #include <kern/sched_prim.h>
+@@ -78,6 +81,60 @@ struct ErhaiBtGeniIrqOps {
+     hasSaved = false;
+   }
+ 
++  struct TxState {
++    uint32_t mEn, sEn, watermark;
++    bool done, rx;
++  };
++
++  template <class Rd, class Wr>
++  static TxState armTx(Rd rd, Wr wr, bool done, bool rx)
++  {
++    using namespace geni;
++    const TxState saved{rd(kMIrqEn), rd(kSIrqEn), rd(kTxWatermark), done, rx};
++    if (!done) {
++      // qcom_geni_serial.c DEF_TX_WM and handle_tx_fifo: level-triggered, latched watermark.
++      wr(kTxWatermark, 2u);
++      wr(kMIrqClear, kMTxFifoWatermark);
++    }
++    wr(kMIrqEn, done ? kMCmdDone : kMTxFifoWatermark);
++    if (rx) {
++      wr(kSIrqEn, kBitRxIrqs);
++      if (!(rd(kRxFifoStatus) & kBitRxWords)) wr(kSIrqClear, kBitRxIrqs);
++    }
++    wr(kSeIrqEn, rx ? kSeIrqGeni : kSeIrqGeni & ~kBitSeSIrqOut);
++    (void)rd(kSeIrqEn);
++    return saved;
++  }
++
++  template <class Rd, class Wr>
++  static void disarmTx(Rd rd, Wr wr, const TxState &saved)
++  {
++    using namespace geni;
++    maskInIsr(rd, wr);
++    wr(kMIrqEn, saved.mEn);
++    if (saved.rx) wr(kSIrqEn, saved.sEn);
++    if (!saved.done) wr(kTxWatermark, saved.watermark);
++  }
++
++  template <class Rd, class Fits, class Arm, class Assert, class Block, class Clear, class Disarm>
++  static bool waitTx(ErhaiBtWakeGate &wake, bool done, uint32_t depth, bool rxOn, bool rxSpace,
++                     uint64_t deadlineUs, Rd rd, Fits fits, Arm arm, Assert assertWait, Block block,
++                     Clear clear, Disarm disarm)
++  {
++    using namespace geni;
++    const uint32_t obs = wake.load();
++    auto ready = [&] {
++      if (done ? (rd(kMIrqStatus) & kMCmdDone) != 0 : (rd(kTxFifoStatus) & kTxWordsMask) < depth) return true;
++      if (!rxOn) return false;
++      const RxStatus rs = decodeRxStatus(rd(kRxFifoStatus));
++      return rs.words && fits(rs);
++    };
++    // An already backpressured RX FIFO must not wake every TX wait.
++    const bool rx = rxOn && rxSpace && !(rd(kRxFifoStatus) & kRxWordsMask);
++    return wake.waitIfIdle(true, obs, ready(), [&] { return arm(done, rx); }, ready,
++                           [&] { return assertWait(deadlineUs); }, [] {}, block, [] {}, clear, disarm);
++  }
++
+   template <class Rd, class Wr>
+   static bool arm(Rd rd, Wr wr, uint32_t &savedEn, bool &hasSaved)
+   {
+@@ -114,8 +171,9 @@ struct ErhaiBtUartIrq {
+   IOLock *wakeLock = nullptr;
+   void *wakeEvent = nullptr;
+   uintptr_t seVa = 0;
+-  bool attached = false, hasSavedSIrqEn = false;
++  bool attached = false, hasSavedSIrqEn = false, hasSavedTx = false;
+   uint32_t savedSIrqEn = 0;
++  ErhaiBtGeniIrqOps::TxState savedTx{};
+   uint64_t irqCount = 0;
+   ErhaiBtWakeGate wake;
+ 
+@@ -171,13 +229,19 @@ struct ErhaiBtUartIrq {
+     if (!lock) return;
+     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+     if (seVa) {
+-      ErhaiBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(seVa + r); },
+-                                [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
+-                                savedSIrqEn, hasSavedSIrqEn);
++      auto rd = [&](uint32_t r) { return mmioRd(seVa + r); };
++      auto wr = [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); };
++      if (hasSavedTx) {
++        ErhaiBtGeniIrqOps::disarmTx(rd, wr, savedTx);
++        hasSavedTx = false;
++      } else {
++        ErhaiBtGeniIrqOps::disarm(rd, wr, savedSIrqEn, hasSavedSIrqEn);
++      }
+     }
+     if (clearVa) {
+       seVa = 0;
+       hasSavedSIrqEn = false;
++      hasSavedTx = false;
+     }
+     IOSimpleLockUnlockEnableInterrupt(lock, s);
+   }
+@@ -188,6 +252,7 @@ struct ErhaiBtUartIrq {
+     const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
+     seVa = va;
+     hasSavedSIrqEn = false;
++    hasSavedTx = false;
+     IOSimpleLockUnlockEnableInterrupt(lock, s);
+     if (attached) return kIOReturnSuccess;
+     uint64_t router = 0;
+@@ -219,6 +284,35 @@ struct ErhaiBtUartIrq {
+         [&] { mask(false); });
+   }
+ 
++  void waitTx(Port &p, bool done, uint64_t deadlineUs)
++  {
++    // Unlike idle sleep, retain fLock so suspend cannot truncate an in-flight H4 frame.
++    ErhaiBtGeniIrqOps::waitTx(
++        wake, done, p.txDepth, p.rxOn, !p.raw || p.rawHave < p.rawCap, deadlineUs,
++        [&](uint32_t r) { return detail::seRd(p, r); },
++        [&](const RxStatus &rs) { return portCanPoll(p, rs); },
++        [&](bool finish, bool rx) {
++          if (!lock || !attached) return false;
++          const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
++          const bool ok = seVa != 0;
++          if (ok) {
++            savedTx = ErhaiBtGeniIrqOps::armTx([&](uint32_t r) { return mmioRd(seVa + r); },
++                                               [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); }, finish, rx);
++            hasSavedTx = true;
++          }
++          IOSimpleLockUnlockEnableInterrupt(lock, s);
++          return ok;
++        },
++        [&](uint64_t us) {
++          uint64_t deadline = 0;
++          nanoseconds_to_absolutetime(us * 1000, &deadline);
++          return assert_wait_deadline(static_cast<event_t>(wakeEvent), THREAD_UNINT, deadline) == THREAD_WAITING;
++        },
++        [&] { thread_block(THREAD_CONTINUE_NULL); },
++        [&] { clear_wait(current_thread(), THREAD_AWAKENED); },
++        [&] { mask(false); });
++  }
++
+   void publish(IOService *svc) const
+   {
+     svc->setProperty("sm8750-bt-irq-active", attached);
+diff --git a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+index 0f6e82e4..87434556 100644
+--- a/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
++++ b/drivers/soc/bluetooth/Sm8750Bluetooth.cpp
+@@ -1163,7 +1163,7 @@ void Sm8750Bluetooth::pump()
+         note("bt-lemask1: LE event mask %016llx -> %016llx", (unsigned long long)fShim->lastLeMaskFrom,
+              (unsigned long long)fShim->lastLeMaskTo);
+       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
+-      const int rc = portSend(p, fShim->txBuf, n, 1000);
++      const int rc = portSendRuntime(p, fShim->txBuf, n, 1000, fUartIrq);
+       if (rc == kBtCancelled) break;                   // the frame goes after the sleep
+       if (rc) {
+         note("bt-path1: H4 TX failed (%d); endpoint unavailable", rc);
+diff --git a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+index 05cdd205..995c7c92 100644
+--- a/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
++++ b/drivers/soc/bluetooth/tests/bt_bringup_host.cpp
+@@ -753,6 +753,77 @@ static void testRawBackpressure()
+   safeOff(gB, hw, options(3));
+ }
+ 
++static void testRuntimeTxWait()
++{
++  Board b;
++  const Hw hw = hwFor(b);
++  CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
++  Port &p = gB.port;
++  uint8_t capture[64] = {};
++  p.raw = capture;
++  p.rawCap = sizeof capture;
++  p.txDepth = 1;
++  const uint8_t frame[] = {2, 1, 0x20, 3, 0, 0xaa, 0xbb, 0xcc};
++  const uint8_t rx[] = {4, 0x10, 1};
++  const uint64_t sent = p.txBytes, firstDeadline = b.us + 1000000;
++  const unsigned onWire = b.toChip;
++  unsigned waits = 0;
++  auto send = [&](const uint8_t *bytes, size_t count, unsigned timeout, auto wait, bool attached = true) {
++    struct Irq {
++      bool attached;
++      decltype(wait) callback;
++      void waitTx(Port &, bool done, uint64_t deadline) { callback(done, deadline); }
++    } irq{attached, wait};
++    return portSendRuntime(p, bytes, count, timeout, irq);
++  };
++  b.rtsStuck = true;
++  b.cancelAtToChip = onWire + 1;
++  CHECK(send(frame, sizeof frame, 1000, [&](bool done, uint64_t deadline) {
++    CHECK(!done && deadline == firstDeadline);
++    if (++waits == 1) {
++      // RX alone wakes the blocked sender; CTS remains deasserted.
++      for (uint8_t byte : rx) b.rxFifo.push_back(byte);
++      return;
++    }
++    CHECK(p.rawHave == sizeof rx && !memcmp(capture, rx, sizeof rx));
++    b.rtsStuck = false;
++    b.tick();
++  }) == kBtOk);
++  CHECK(waits == 2 && p.txBytes == sent + sizeof frame && b.toChip == onWire + sizeof frame);
++  // Cancellation during the first frame must not truncate it; the next frame is refused.
++  CHECK(send(frame, sizeof frame, 1000, [&](bool, uint64_t) { ++waits; }) == kBtCancelled && waits == 2);
++  b.cancelAtToChip = 0;
++
++  const uint8_t cmd[] = {1, 3, 12, 0};
++  b.rtsStuck = true;
++  const uint64_t doneDeadline = b.us + 1000000;
++  waits = 0;
++  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
++    CHECK(done && deadline == doneDeadline);
++    ++waits;
++    b.rtsStuck = false;
++    b.tick();
++  }) == kBtOk && waits == 1);
++
++  b.rtsStuck = true;
++  const uint64_t before = p.txBytes;
++  const unsigned timeouts = p.txTimeouts, cancels = p.cancels;
++  waits = 0;
++  CHECK(send(cmd, sizeof cmd, 1000, [&](bool done, uint64_t deadline) {
++    CHECK(done);
++    ++waits;
++    b.us = deadline;
++  }) == kBtTx);
++  CHECK(waits == 1 && p.txBytes == before && p.txTimeouts == timeouts + 1 && p.cancels == cancels + 1);
++  // No registered IRQ: the same runtime entry uses the pre-existing polled timeout, without calling a waiter.
++  waits = 0;
++  CHECK(send(cmd, sizeof cmd, 1, [&](bool, uint64_t) { ++waits; }, false) == kBtTx);
++  CHECK(waits == 0 && p.txTimeouts == timeouts + 2 && p.cancels == cancels + 2);
++  p.raw = nullptr;
++  p.rawHave = 0;
++  safeOff(gB, hw, options(3));
++}
++
+ static void testAddress()
+ {
+   const uint8_t seed[8] = {1, 2, 3, 4, 5, 6, 7, 8}, zeros[8] = {};
+@@ -855,6 +926,7 @@ int main()
+   testFaults();
+   testRsc();
+   testRawBackpressure();
++  testRuntimeTxWait();
+   testAddress();
+   if (failures) {
+     std::printf("bt_bringup_host: %d failure(s)\n", failures);
+diff --git a/drivers/soc/bluetooth/tests/uart_irq.cpp b/drivers/soc/bluetooth/tests/uart_irq.cpp
+index 6081c991..26ad4a95 100644
+--- a/drivers/soc/bluetooth/tests/uart_irq.cpp
++++ b/drivers/soc/bluetooth/tests/uart_irq.cpp
+@@ -90,6 +90,109 @@ static void testGeniSIrqNarrowAndFlush()
+   assert(!hasSaved && se.seIrqEn == 0u && se.sIrqEn == kPolledSIrqEn);
+ }
+ 
++static void testTxIrqs()
++{
++  using namespace geni;
++  uint32_t mEn = kMCommonIrqs | kMCmdDone, sEn = kSCommonIrqs | kSRxFifoLast | kSRxFifoWatermark;
++  const uint32_t originalM = mEn, originalS = sEn;
++  const uint32_t originalWm = 7;
++  uint32_t watermark = originalWm, outputs = 0, mStatus = kMCmdDone | kMTxFifoWatermark, sStatus = kSRxFifoLast;
++  uint32_t rxStatus = 0, txStatus = 16;
++  auto rd = [&](uint32_t r) -> uint32_t {
++    switch (r) {
++    case kMIrqEn: return mEn;
++    case kSIrqEn: return sEn;
++    case kTxWatermark: return watermark;
++    case kMIrqStatus: return mStatus;
++    case kTxFifoStatus: return txStatus;
++    case kRxFifoStatus: return rxStatus;
++    case kSeIrqEn: return outputs;
++    default: assert(false); return 0;
++    }
++  };
++  bool room = false;
++  auto wr = [&](uint32_t r, uint32_t v) {
++    switch (r) {
++    case kMIrqEn: mEn = v; break;
++    case kSIrqEn: sEn = v; break;
++    case kTxWatermark: watermark = v; break;
++    case kSeIrqEn: outputs = v; break;
++    case kMIrqClear: mStatus &= ~v; if (room) txStatus = 15; break;
++    case kSIrqClear: sStatus &= ~v; break;
++    default: assert(false);
++    }
++  };
++  auto saved = ErhaiBtGeniIrqOps::armTx(rd, wr, false, true);
++  // Only the watermark is cleared; DONE remains latched for the port owner.
++  assert(mEn == kMTxFifoWatermark && watermark == 2 && mStatus == kMCmdDone);
++  assert(sEn == ErhaiBtGeniIrqOps::kBitRxIrqs && sStatus == 0 && outputs == kSeIrqGeni);
++  ErhaiBtGeniIrqOps::maskInIsr(rd, wr);
++  assert(outputs == 0);
++  ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved);
++  assert(mEn == originalM && sEn == originalS && watermark == originalWm && outputs == 0);
++
++  // A full raw owner excludes secondary output; a pending DONE is never cleared when arming.
++  rxStatus = 1;
++  sStatus = kSRxFifoLast;
++  saved = ErhaiBtGeniIrqOps::armTx(rd, wr, true, false);
++  assert(mEn == kMCmdDone && mStatus == kMCmdDone && outputs == (kSeIrqGeni & ~ErhaiBtGeniIrqOps::kBitSeSIrqOut));
++  assert(sEn == originalS && sStatus == kSRxFifoLast && watermark == originalWm);
++  ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved);
++  assert(mEn == originalM && sEn == originalS && outputs == 0);
++
++  ErhaiBtWakeGate gate;
++  const uint64_t deadline = 123456;
++  unsigned armed = 0, asserted = 0, blocked = 0, cleared = 0;
++  unsigned capacity = 1;
++  bool doneAtAssert = false, rxArmed = false;
++  auto run = [&](bool done, bool space) {
++    return ErhaiBtGeniIrqOps::waitTx(
++        gate, done, 16, true, space, deadline, rd,
++        [&](const RxStatus &rs) { return rxBytes(rs) <= capacity; },
++        [&](bool finish, bool rx) {
++          ++armed;
++          rxArmed = rx;
++          saved = ErhaiBtGeniIrqOps::armTx(rd, wr, finish, rx);
++          return true;
++        },
++        [&](uint64_t us) {
++          assert(us == deadline);
++          ++asserted;
++          if (doneAtAssert) mStatus |= kMCmdDone;
++          return true;
++        },
++        [&] { ++blocked; }, [&] { ++cleared; }, [&] { ErhaiBtGeniIrqOps::disarmTx(rd, wr, saved); });
++  };
++
++  // A stale watermark clears while room appears; production FIFO readiness recheck prevents sleep.
++  room = true;
++  txStatus = 16;
++  rxStatus = 0;
++  mStatus = kMTxFifoWatermark;
++  assert(!run(false, true) && armed == 1 && asserted == 0 && blocked == 0 && txStatus == 15);
++  assert(mEn == originalM && sEn == originalS && watermark == originalWm && outputs == 0);
++
++  // Existing full word with only one byte of raw capacity: arm TX only and genuinely wait.
++  room = false;
++  txStatus = 16;
++  rxStatus = 1;
++  mStatus = 0;
++  assert(run(false, true) && armed == 2 && !rxArmed && asserted == 1 && blocked == 1);
++
++  // LAST with exactly one valid byte fits; a partial final word is ready without blocking.
++  rxStatus = 1 | kRxLast | (1u << kRxLastValidShift);
++  assert(!run(false, true) && armed == 2 && blocked == 1);
++
++  // DONE before arm, and DONE during assert, both avoid blocking; clear the registered wait only in the latter case.
++  rxStatus = 0;
++  mStatus = kMCmdDone;
++  assert(!run(true, true) && armed == 2);
++  mStatus = 0;
++  doneAtAssert = true;
++  assert(!run(true, true) && armed == 3 && rxArmed && asserted == 2 && blocked == 1 && cleared == 1);
++  assert(mStatus == kMCmdDone && mEn == originalM && sEn == originalS && outputs == 0);
++}
++
+ static void testWakeGateRaceFree()
+ {
+   ErhaiBtWakeGate gate;
+@@ -172,6 +275,7 @@ static void testWakeGateRaceFree()
+ int main()
+ {
+   testGeniSIrqNarrowAndFlush();
++  testTxIrqs();
+   testWakeGateRaceFree();
+   std::puts("uart_irq: GENI S_IRQ narrowing and race-free wake gate PASS");
+   return 0;
