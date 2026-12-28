@@ -1,1 +1,3 @@
 patches/*.patch whitespace=-blank-at-eol
+# Unified diffs prefix tab-indented context lines with one space.
+patches/0047-touch-cover.patch whitespace=-blank-at-eol,-space-before-tab
