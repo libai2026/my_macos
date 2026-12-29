@@ -67,6 +67,43 @@ void translations() {
     queued = 0;
 }
 
+// Drive the shim with two direct scans followed by an unrelated host command.
+void directScans() {
+    const uint8_t bytes[] = {1, 0x42, 0x20, 6, 1, 0, 0, 0, 0, 0,
+                             1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0,
+                             1, 1, 0x10, 0};
+    queued = sizeof(bytes);
+    auto take = [&](uint8_t *out, uint32_t max) {
+        const uint32_t n = queued < max ? queued : max;
+        for (uint32_t i = 0; i < n; ++i) out[i] = bytes[sizeof(bytes) - queued + i];
+        queued -= n;
+        return n;
+    };
+    assert(shim.pullFrame(take) == 1 && shim.txBuf[4] == 1);
+    shim.consumeForwarded();
+    assert(decide() == PacedRetry);  // The next frame has not been read yet.
+    assert(shim.pullFrame(take) == 0 && queued == 4 && shim.txPending());
+    for (unsigned i = 0; i < 100; ++i) {
+        assert(decide() == InterruptWait);
+        assert(shim.pullFrame(take) == 0 && queued == 4);
+    }
+    qbt_transport_drain_waiters = 1;
+    assert(decide() == PacedRetry);
+    qbt_transport_drain_waiters = 0;
+    const uint8_t complete[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+    for (uint8_t b : complete) {
+        assert(decide() == InterruptWait);
+        assert(shim.forwardRealRx(&b, 1, [](const uint8_t *, size_t n) { return n; }) == 1);
+    }
+    assert(shim.pullFrame(take) == 1 && shim.txBuf[1] == 0x42 && shim.txBuf[4] == 0 && queued == 4);
+    assert(decide() == Immediate);
+    shim.consumeForwarded();
+    assert(shim.pullFrame(take) == 1 && shim.txBuf[1] == 1 && queued == 0);
+    shim.consumeForwarded();
+    shim.resetController();
+    assert(decide() == InterruptWait);
+}
+
 // With an outstanding TX completion, RX can end the wait only for a whole snapshot.
 bool waitsForTx(const Port &p) {
     ErhaiBtWakeGate gate;
@@ -107,6 +144,7 @@ int main() {
     gB.port.hw = &hw;
     gB.uart.clocked = true;
     translations();
+    directScans();
     parkedTail();
-    std::puts("bluetooth-worker: 5 reply phases, drain, 4 RX capacities passed");
+    std::puts("bluetooth-worker: 5 reply phases, 100 direct scan waits, drain, 4 RX capacities passed");
 }
