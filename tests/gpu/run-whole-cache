@@ -29,14 +29,24 @@ for name, rev in [('stock', '20f51840c8c2849e208c6e60def9065c5ec51d14'),
         helpers += cut(memory, 'void trim(', 'Purgeable setPurgeable')
     # Only run the whole-allocation path. Fail if the suballocator is reached.
     body = cut(memory, 'bool allocate(Device', '    Pool &pool = allocation.block')
-    root = Path(out) / name
-    root.mkdir()
-    (root / 'types.inc').write_text(structures + constants)
-    (root / 'backend.inc').write_text(helpers + body + '    std::abort();\n}\n')
+    def write_variant(label, impl):
+        root = Path(out) / label
+        root.mkdir()
+        (root / 'types.inc').write_text(structures + constants)
+        (root / 'backend.inc').write_text(impl + body + '    std::abort();\n}\n')
+
+    write_variant(name, helpers)
+    if name == 'candidate':
+        # A local counterfactual for page-aligned requests only. Leave the PR intact.
+        rule = 'const VkDeviceSize capacity = std::bit_ceil(std::max(bytes, smallestWhole));'
+        if helpers.count(rule) != 1:
+            raise ValueError('unexpected whole allocation rule')
+        write_variant('exact', helpers.replace(rule, 'const VkDeviceSize capacity = bytes;'))
 PY
-for variant in stock candidate; do
+for variant in stock candidate exact; do
     flags=()
-    if [[ $variant == candidate ]]; then flags=(-DCANDIDATE); fi
+    if [[ $variant != stock ]]; then flags=(-DCANDIDATE); fi
+    if [[ $variant == exact ]]; then flags+=(-DEXACT); fi
     c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
         "${flags[@]}" -I"$out/$variant" "$here/whole-cache.cpp" -o "$out/$variant/test"
     "$out/$variant/test"

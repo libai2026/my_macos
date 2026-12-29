@@ -58,10 +58,10 @@ constexpr unsigned GpuBoNew = 1, GpuBoSparse = 2, KERN_SUCCESS = 0;
 static unsigned create(Device *, Request, void *, Allocation *) { std::abort(); }
 #include "backend.inc"
 
-static Allocation take(Device &d)
+constexpr uint64_t example = 16842752; // #36, private 2048 x 2048 UBWC example
+static Allocation take(Device &d, uint64_t bytes = example)
 {
     Allocation a{};
-    constexpr uint64_t bytes = 16842752; // #36, private 2048 x 2048 UBWC example
 #ifdef CANDIDATE
     assert(allocate(&d, bytes, 4096, Storage::Private, &a, true));
 #else
@@ -73,23 +73,30 @@ static Allocation take(Device &d)
 
 int main()
 {
-    for (unsigned width : {1u, 3u}) {
+    // Four nearby sizes cycle through a cache that fits only three exact blocks.
+    struct Case { unsigned width; bool mixed; };
+    for (auto [width, mixed] : {Case{1, false}, Case{3, false}, Case{1, true}}) {
         Device d;
         for (unsigned frame = 0; frame < 20; ++frame) {
             Allocation batch[3];
-            for (unsigned i = 0; i < width; ++i) batch[i] = take(d);
+            for (unsigned i = 0; i < width; ++i) batch[i] = take(d, example + (mixed ? frame % 4 * 4096 : 0));
             for (unsigned i = 0; i < width; ++i) free(&d, batch[i]);
         }
-#ifdef CANDIDATE
+#ifdef EXACT
+        const char *label = "exact";
+        assert(d.calls == (mixed ? 20 : width));
+        assert(d.peak == (mixed ? 4 * example + 6 * 4096 : width * example));
+        assert(d.bytes == (mixed ? 3 * example + 6 * 4096 : width * example));
+#elif defined(CANDIDATE)
         const char *label = "candidate";
         assert(d.calls == (width == 1 ? 1u : 22u));
         assert(d.peak == width * (32ull << 20));
         assert(d.bytes == (width == 1 ? 32ull : 64ull) << 20);
 #else
         const char *label = "stock";
-        assert(d.calls == 20 * width && d.peak == width * 16842752ull && !d.bytes);
+        assert(d.calls == 20 * width && d.peak == width * example + (mixed ? 3 * 4096 : 0) && !d.bytes);
 #endif
-        std::printf("whole-cache: %s width=%u calls=%u peak=%llu retained=%llu\n", label, width,
+        std::printf("whole-cache: %s width=%u mixed=%d calls=%u peak=%llu retained=%llu\n", label, width, mixed,
                     d.calls, (unsigned long long)d.peak, (unsigned long long)d.bytes);
 #ifdef CANDIDATE
         trim(&d, std::chrono::steady_clock::now() + WholeCache::idle);
@@ -105,7 +112,12 @@ int main()
     assert(second.memory != first.memory);
     free(&d, second);
     drain(&d);
-    assert(d.live.size() == 2 && d.wholeCache.pendingBytes == WholeCache::budget);
+    assert(d.live.size() == 2 && d.wholeCache.pendingBytes == d.bytes);
+#ifdef EXACT
+    assert(d.bytes == 2 * example);
+#else
+    assert(d.bytes == WholeCache::budget);
+#endif
     d.jobs.completed = 1;
     drain(&d);
     assert(!d.bytes && d.live.empty());
