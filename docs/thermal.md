@@ -158,6 +158,7 @@ python3 scripts/sleep-wakes.py sleep.log
 | --- | --- |
 | `completed`、`wake_reasons`、`wake_irqs` | 每条完成记录计一次。仅在最终原因为中断时按编号汇总，不能单凭编号认定某个外设有故障。 |
 | `sleep_ms_by_wake_reason` | 每个最终唤醒原因对应的最短（`shortest`）、最长（`longest`）和累计（`total`）休眠时长，单位毫秒。所有中断归在 `irq` 下，编号另见 `wake_irqs`。 |
+| `usb_wakes_by_pre_sleep_notice` | 只对 USB 唤醒分组。按同序号入睡前最后一条已识别的 Sm8750Dwc3 通知，分为 `detach`、`override_set` 和 `unknown`。缺入睡行、序号不匹配或没有通知都归入未知。每次唤醒或取消后重新统计。 |
 | `sleep_activity` | 分列轮询、处理器间中断、伪中断和 IPCC 活动。[RTC 看门狗维护](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch#L153-L165)可以计入轮询。内核处理 IPCC 信号后可继续休眠。 |
 | `by_level_limit` | 按本次休眠上限分组。`sleep_ms` 是该组完整休眠时长之和。`entries`、`denied`、`rejected` 仅统计引导核对应档位。`cycles_without_entry` 记录该档进入次数为零的周期，其他较浅档仍可能生效。 |
 | `sequence_gaps` | 相邻完成记录之间跳过的序号数。中止、取消或缺日志都能造成间隔。不能补推缺失的原因和时长。 |
@@ -165,6 +166,10 @@ python3 scripts/sleep-wakes.py sleep.log
 例如两条合成记录分别由 USB 和中断 274 唤醒，各记录 4 次 IPCC 活动。结果为 2 次唤醒和 8 次 IPCC 活动。无法识别的唤醒行、重复或倒序的序号会导致退出码 2，不输出部分统计。日志不包含可靠的开机标识，也无法检测首尾丢失。
 
 例如合成日志中三次休眠分别在 1.160 秒、26,039.351 秒和 5.320 秒后由键盘唤醒。工具给出的最短时长为 1,160 毫秒，最长为 26,039,351 毫秒，累计为 26,045,831 毫秒。这里统计的是唤醒前整个休眠周期，不能据此判断是否为误触，也不能将整段耗电归给键盘。
+
+[上游 #787 的 OPD2409 摘录](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787#issuecomment-8177453367)显示入睡前有 `USB-C detach 2 (UCSI)`，第 12 次休眠持续 10793 ms，最终原因为 USB。工具归入 `detach` 一次。该通知来自[设备模式对端口的观察](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h#L383-L401)，未记录通知距入睡的时长。`override_set` 包含端口状态未知时重新启用覆盖的情况。两者都不能用来确认有人插拔线缆。
+
+[内核策略回放](../tests/power/usb-wake.c)使用实际补丁序列生成的头文件，覆盖 65536 对端口状态字节、首次读取失败和中途读取失败。两次都未置连接位的 16384 对均未唤醒。开始接收外部供电、停止向外供电均能产生同一唤醒原因。该报告缺失休眠中相邻两次 PMIC 读数，不能判断触发路径，暂不改变唤醒策略。
 
 ## 唤醒前后逐核对照
 
@@ -270,6 +275,14 @@ sh pad-gpu --idle
 - `gpu_bursts` 统计提交间隔达到[默认 80 ms](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h#L44) 后开始的新一轮工作。它不能当作休眠唤醒次数。`gpu_busy_us_per_submit` 是区间忙时微秒数除以提交数，无提交时为 `unknown`。跨采样边界的工作会影响比值，无法据此确定某一帧的耗时。
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。
+
+## GPU 内存和页面请求
+
+已运行项目版 macOS 时，在同一场景下执行 `sh pad-gpu --memory`，对照随后 10 秒内的变化。它与 `--rings` 读取相同的[驱动报告](https://github.com/yzddmr6/TurnipMetal/blob/20f51840/kernel/GpuDevice.cpp#L606-L643)，每次读取会重置近期最大延迟。脚本不显示进程名称、PID 或客户端明细。
+
+- `gpu_wired_mib` 是 GPU 持有的内存，`gpu_budget_mib` 是预算，`gpu_surface_mib` 是其中用于图形表面的部分，单位 MiB。`gpu_tables_kib` 是页表占用，单位 KiB。`gpu_surfaces` 和 `gpu_wired_surfaces` 分别为表面总数与已锁页数量。以上各项均用 `_start` 和 `_end` 标记起止值，允许回落。驱动按整单位向下取整。
+- `gpu_surface_page_requests` 是区间内已完成处理的[表面页面请求](https://github.com/yzddmr6/TurnipMetal/blob/20f51840/kernel/GpuResidency.cpp#L267-L302)次数，包含失败。`gpu_surface_page_*_us` 按小于 50、50–199、200–999、1000–4999、至少 5000 微秒分档。耗时包含排队。任一档计数倒退、预算变化、设备报告 LOST 或关键行不完整时，退出 2 且不输出部分结果。
+- 起止占用相同仍可能发生分配和释放。表面页面请求不同于 TurnipMetal #36 的整块缓冲区分配，无法由此推断其缓存命中率、泄漏或功耗。对照时保持应用、画面、亮度和刷新率一致。
 
 ## 查看命令环切换
 

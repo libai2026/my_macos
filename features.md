@@ -14,6 +14,8 @@
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
 | 安装器重试与关机 · implemented | [0081–0082](docs/gpu-and-installer-review.md) 在启动安装线程前裁剪历史，Wi-Fi 与确认页按状态显示返回。重启与关机按键立即反馈。 | 模拟下载中断、查询超时、换网续装及双语按键。未做设备断电测试。 |
+| GPU 内存对照 · implemented | [pad-gpu --memory](docs/thermal.md#gpu-内存和页面请求) 比较两次锁页与页表占用，分档统计表面页面请求。 | 读取会清除近期延迟峰值。无法计数整块显存分配或区分页面请求成败。 |
+| 解码超时诊断 · implemented | [0085](docs/video-deadline.md) 仅在选中原生期限且符合原有条件时记录中断超时。 | 模拟入队、同步回复、固件期限和中断到达。未实测播放。 |
 | GPU 故障与进程负载 · implemented | [0080](docs/gpu-and-installer-review.md) 保留中断时的命令环和围栏。[热快照](docs/thermal.md#远控时的-cpu-占用)单列编译服务和登录进程。 | 日志不能锁定故障作业，进程样本不能证明温升原因。 |
 | GPU 主机测试交接 · implemented | Linux 检查引入 [TurnipMetal #20](docs/idle-and-display-review.md#gpu-主机测试交接)，等待在途回调完成并保留排队任务。 | 100 次回放只覆盖主机调度模型。依赖升级时检查是否可移除测试补丁。 |
 | v1.0.1 基线迁移 · implemented | [迁移记录](docs/upstream-1.0.1-review.md)列出移除的 17 份补丁、保留的 51 份补丁和新版图形依赖。 | 独立验证原版及下游弱供电策略。模拟恢复不代表真机可回退。 |
@@ -33,9 +35,9 @@
 | GPU 运行时中断 · implemented | [0061](docs/gpu-irq.md) 在需要切换时请求 GX 访问，关闭失败保留原状态，唤醒后按轮询设置屏蔽中断源。 | 中断、恢复、供电模型与[服务回放](tests/gpu/run-irq)覆盖失败及同态请求。未验证硬件时序。 |
 | GPU 休眠等待 · implemented | 上游 v1.0.0 在访问失败时复用正常退出通知，避免计数已归零仍等到超时。 | 模拟电源状态切换。请求 GX 失败的并发时序与真机耗时待测。 |
 | 手写笔休眠供电 · implemented | 上游 v1.0.0 在升压请求未完成时排队释放，沿用原有超时。 | 主机模拟串行应答，未测实际供电和待机电流。 |
-| 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 报告机型是 OPD2413。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
+| 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 首报机型为 OPD2413，后有 OPD2409 的 v1.0.1 拔线唤醒记录。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
 | 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源、LLCC 条件和 RPMh 次数与时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
-| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列各唤醒原因对应的最短、最长与累计休眠时长。 | 仅核对 v1.0.0、v1.0.1 格式和合成日志，无法确定缺失记录的原因或实际驻留时间。 |
+| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列各唤醒原因对应的最短、最长与累计休眠时长。 | 核对 #787 摘录和合成日志，按休眠前 UCSI 通知分组。通知不代表休眠途中端口状态。 |
 | 温控降频对照 · implemented | [pad-thermal](docs/thermal.md) 分列 CPU 两簇和 GPU 的降频档位、温控与策略上限，临界时隐藏阈值占位和旧读数。 | 合成读数验证解析。一次采样无法证明硬件已执行限频。 |
 | 温控与省电回归 · implemented | GitHub 在 Linux 运行传感器通道、调频、GPU 档位、节能策略和通知测试。在 macOS 使用系统 plutil 解析合成样本。 | 验证逻辑与解析，不测量真实温度、功耗或睡眠时长。 |
 | 电源状态回归 · implemented | 在 GitHub 上用 ASan 与 UBSan 运行上游 power-source 测试 | 验证合成事件下的发布频率和状态转换，未调整驱动或充电参数。 |
@@ -99,6 +101,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-29 修正解码超时误报，新增 GPU 内存和空闲请求对照。按入睡前 USB 通知汇总唤醒，回放全部端口状态字节组合。
 
 - 2026-12-29 修复 USB 设备重复恢复，增加主机端口及音频回归。分列 GPU 非零档时间和忙时，支持离线核对息屏播放时间线。
 

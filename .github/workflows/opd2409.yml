@@ -173,6 +173,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mtools gdisk
+      - name: Distinguish held decoder replies from native IRQ timeouts
+        run: tests/video/run-decoder
       - name: Replay guest reply deadlines and resident video power callbacks
         run: tests/video/run-waits
       - name: Replay runtime IRQ requests and GX access refusals
@@ -395,6 +397,7 @@ jobs:
           check_patch 0080-gpu-fault-ring gpu-and-installer-review
           check_patch 0083-bluetooth-scan bluetooth-scan
           check_patch 0084-usb-wake usb-wake
+          check_patch 0085-video-deadline video-deadline
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

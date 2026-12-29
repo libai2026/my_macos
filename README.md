@@ -10,11 +10,11 @@
 
 [一台 OPD2409 12+256 的记录](https://github.com/cescqh-cloud/pad4pro-macos/issues/3#issuecomment-8152663863)显示，ColorOS 16.0.10.600(CN01) C.35 在 B 槽解锁后能停留在引导程序 fastboot，重装同版完整包并自动切到 A 槽后只能稳定进入 fastbootd。缺少更新后两槽的引导程序对照，无法确定原因，也不能外推到 16.0.2.400(CN01)。版本或槽位变化后需重新核对恢复条件，勿据此尝试切槽。
 
-**启动与唤醒仍需实测。** 上游 v1.0.0 已列出 OPD2409，包含 USB 空口唤醒、静止降刷、GPU 等待和手写笔供电修复。上游公布的待机和亮屏功耗数据来自一加平板 2 Pro 16 GB 版。详见[迁移和回归记录](docs/upstream-1.0.0.md)。
+**启动与唤醒仍需实测。** 上游 v1.0.0 已列出 OPD2409，包含 USB 空口唤醒、静止降刷、GPU 等待和手写笔供电修复。[OPD2409 的 v1.0.1 反馈](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787#issuecomment-8177453367)仍有拔线后自动唤醒的记录。上游公布的待机和亮屏功耗数据来自一加平板 2 Pro 16 GB 版。详见[迁移和回归记录](docs/upstream-1.0.0.md)。
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.1](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c19de4b5e850b762a1ce3d471b4d2b8133ddfad8)，保留完整来源和许可。
 
-开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 56 份下游补丁。近期改动包括[USB 设备重复恢复修复](docs/usb-wake.md)、[GPU 空闲负载和息屏日志对照](docs/thermal.md#息屏播放日志)、[蓝牙扫描应答与线程等待](docs/bluetooth-scan.md)、[安装中断后的返回路径、重启提示和 GPU 故障记录](docs/gpu-and-installer-review.md)。安装环境构建不会重编归档中的驱动。
+开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 57 份下游补丁。近期改动包括[解码超时诊断修正](docs/video-deadline.md)、[USB 设备重复恢复修复](docs/usb-wake.md)、[GPU 空闲负载和息屏日志对照](docs/thermal.md#息屏播放日志)、[蓝牙扫描应答与线程等待](docs/bluetooth-scan.md)、[安装中断后的返回路径、重启提示和 GPU 故障记录](docs/gpu-and-installer-review.md)。安装环境构建不会重编归档中的驱动。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
@@ -72,7 +72,7 @@ Linux 组合测试和两组逐项补丁检查并行运行。预览与安装环�
 
 ## 发热与待机耗电
 
-见[发热与待机耗电排查](docs/thermal.md)。已经安装项目版 macOS 的设备可以用 [pad-thermal](scripts/pad-thermal) 只读查看各测点温度、功耗、低电量模式和 USB 唤醒次数。用 `sh pad-thermal --standby` 对照锁屏前后的休眠时长、取消次数和唤醒来源。已有内核日志可用 [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 区分最终唤醒和休眠期间的中断活动。用 [pad-gpu](scripts/pad-gpu) 对比播放和暂停后的 GPU 忙时，`--idle` 会先静置 5 秒。无需为了排查而刷机。
+见[发热与待机耗电排查](docs/thermal.md)。已经安装项目版 macOS 的设备可以用 [pad-thermal](scripts/pad-thermal) 只读查看各测点温度、功耗、低电量模式和 USB 唤醒次数。用 `sh pad-thermal --standby` 对照锁屏前后的休眠时长、取消次数和唤醒来源。已有内核日志可用 [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 区分最终唤醒和休眠期间的中断活动。用 [pad-gpu](scripts/pad-gpu) 对比播放和暂停后的 GPU 忙时，`--idle` 会先静置 5 秒。[`--memory`](docs/thermal.md#gpu-内存和页面请求) 对照内存占用和页面请求耗时，读取会重置近期延迟峰值。无需为了排查而刷机。
 
 ## 已安装 macOS 后核对版本
 
