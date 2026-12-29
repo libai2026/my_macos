@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+cd "$here/../../upstream"
+kbd=drivers/board/erhai/keyboard
+python3 "$kbd/board-header.py" boards/erhai/board.toml "$out/KeyboardBoard.h"
+python3 - "$kbd/ErhaiKeyboard.cpp" >"$out/deliver.inc" <<'PY'
+from pathlib import Path
+import sys
+signature = 'bool deliverKey(const uint8_t *data,unsigned length) {'
+_, body = Path(sys.argv[1]).read_text().split(signature)
+print(signature + body.split('\n}', 1)[0] + '\n}')
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$kbd" "$here/boost.cpp" -o "$out/test"
+"$out/test"
