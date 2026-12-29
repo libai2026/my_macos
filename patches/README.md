@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前五十四份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060 和 0080 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前五十五份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060 和 0080 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -58,6 +58,7 @@
 | 0080 | stmtc233 · [#809](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/809) · `97f4c928` | GPU 故障日志保留中断时的软件环和两项围栏读数。 |
 | 0081 | percyHu1997 · [#922](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/922) · `c761a702`，本仓适配 | 安装前可从 Wi-Fi 返回，确认后隔离旧布局，网络检查超时后仍可重试。 |
 | 0082 | matytan · [#990](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/990) · `beba1579` | 重启和关机显示忙碌，倒计时只更新文本。 |
+| 0083 | percyHu1997 · [#928](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/928) · `e9aecf0b`，本仓适配 | [标准扫描收到成功回包后才改变状态](../docs/bluetooth-scan.md)，等待时后续排队数据不再单独阻止工作线程等待中断。 |
 
 [0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 
@@ -114,8 +115,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0083-installer-ui.patch
-git add patches/0083-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0084-installer-ui.patch
+git add patches/0084-installer-ui.patch
 git diff --cached --stat
 ```
 

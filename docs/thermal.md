@@ -94,6 +94,8 @@ sh pad-thermal --bluetooth
 
 [蓝牙线程](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/bluetooth/Sm8750Bluetooth.cpp#L1185-L1209)在处理工作时最多每 5 秒发布一组统计。各项可能异步变化，休眠、空闲或卡住时也可能沿用旧值。全零只表示两次读取没有看到增量。收发增长而中断不变也可能是持续处理数据，不能据此认定线程空转。背压计数统计读取尝试，同一批数据可能重复计数。详见 [0053 的复现条件](bluetooth-and-reserve.md)。
 
+[0083 的回放](bluetooth-scan.md)确认，第二条扫描命令有时必须等前一条命令的应答。这时即使主机队列里还有数据，线程也可以等待中断。现有计数没有单独记录这种等待，不能用收发字节数或中断次数计算节电量。
+
 ## GPU 空闲时的定时检查
 
 [补丁 0038 的模拟测试](gpu-slumber.md)中，GPU 入睡后发生一次限频变化，五秒内定时调用服务线程的次数从 9 次降到 5 次。启用屏幕休眠规则时仍按原时序检查亮屏。这里统计的是线程调度，不能据此推算平板深睡次数、温度或续航，也没有验证播放视频时的高频问题。
@@ -135,16 +137,19 @@ sh pad-thermal --standby
 python3 scripts/sleep-wakes.py sleep.log
 ```
 
-只汇总 [v1.0.0 的完整唤醒行](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch#L187-L209)。不回显原文、时间戳、路径或休眠序号。
+只汇总 [v1.0.0 与 v1.0.1 格式相同的完整唤醒行](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.patch#L187-L209)。不回显原文、时间戳、路径或休眠序号。
 
 | 字段 | 如何解读 |
 | --- | --- |
 | `completed`、`wake_reasons`、`wake_irqs` | 每条完成记录计一次。仅在最终原因为中断时按编号汇总，不能单凭编号认定某个外设有故障。 |
+| `sleep_ms_by_wake_reason` | 每个最终唤醒原因对应的最短（`shortest`）、最长（`longest`）和累计（`total`）休眠时长，单位毫秒。所有中断归在 `irq` 下，编号另见 `wake_irqs`。 |
 | `sleep_activity` | 分列轮询、处理器间中断、伪中断和 IPCC 活动。[RTC 看门狗维护](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-feed-the-s2idle-watchdog-from-the-PMIC-RTC-alarm.patch#L153-L165)可以计入轮询。内核处理 IPCC 信号后可继续休眠。 |
 | `by_level_limit` | 按本次休眠上限分组。`sleep_ms` 是该组完整休眠时长之和。`entries`、`denied`、`rejected` 仅统计引导核对应档位。`cycles_without_entry` 记录该档进入次数为零的周期，其他较浅档仍可能生效。 |
 | `sequence_gaps` | 相邻完成记录之间跳过的序号数。中止、取消或缺日志都能造成间隔。不能补推缺失的原因和时长。 |
 
 例如两条合成记录分别由 USB 和中断 274 唤醒，各记录 4 次 IPCC 活动。结果为 2 次唤醒和 8 次 IPCC 活动。无法识别的唤醒行、重复或倒序的序号会导致退出码 2，不输出部分统计。日志不包含可靠的开机标识，也无法检测首尾丢失。
+
+例如合成日志中三次休眠分别在 1.160 秒、26,039.351 秒和 5.320 秒后由键盘唤醒。工具给出的最短时长为 1,160 毫秒，最长为 26,039,351 毫秒，累计为 26,045,831 毫秒。这里统计的是唤醒前整个休眠周期，不能据此判断是否为误触，也不能将整段耗电归给键盘。
 
 ## 唤醒前后逐核对照
 

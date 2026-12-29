@@ -35,7 +35,7 @@
 | 手写笔休眠供电 · implemented | 上游 v1.0.0 在升压请求未完成时排队释放，沿用原有超时。 | 主机模拟串行应答，未测实际供电和待机电流。 |
 | 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 报告机型是 OPD2413。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
 | 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源、LLCC 条件和 RPMh 次数与时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
-| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列休眠期间的活动和引导核选档计数。 | 仅核对 v1.0.0 格式和合成日志，无法确定缺失记录的原因或实际驻留时间。 |
+| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列各唤醒原因对应的最短、最长与累计休眠时长。 | 仅核对 v1.0.0、v1.0.1 格式和合成日志，无法确定缺失记录的原因或实际驻留时间。 |
 | 温控降频对照 · implemented | [pad-thermal](docs/thermal.md) 分列 CPU 两簇和 GPU 的降频档位、温控与策略上限，临界时隐藏阈值占位和旧读数。 | 合成读数验证解析。一次采样无法证明硬件已执行限频。 |
 | 温控与省电回归 · implemented | GitHub 在 Linux 运行传感器通道、调频、GPU 档位、节能策略和通知测试。在 macOS 使用系统 plutil 解析合成样本。 | 验证逻辑与解析，不测量真实温度、功耗或睡眠时长。 |
 | 电源状态回归 · implemented | 在 GitHub 上用 ASan 与 UBSan 运行上游 power-source 测试 | 验证合成事件下的发布频率和状态转换，未调整驱动或充电参数。 |
@@ -76,6 +76,7 @@
 | 温度失读和供电诊断 · implemented | [0048](docs/idle-and-thermal.md) 按簇检查加速条件。[pad-thermal --charge](docs/thermal.md#带线重启后显示-usb-5-w) 对照适配器、协议和输入遥测。 | 模拟失读和带线重启后的可疑状态。未修改快充协商。 |
 | 充电监督与重连 · implemented | [0049、0052](docs/wake-and-relink.md) 过滤休眠读数回退，报告充电线程的 CPU 电源请求，重建连接时清除旧的重试期限。 | 验证合成时钟和 USB-C 协议模型。带线重启后实际输入功率仍待测。 |
 | 无线诊断与键盘扫描 · implemented | [0050 与上游已吸收的 0051](docs/wake-and-relink.md) 保留跨 4 GiB 的无线字节统计，避免键盘扫描被旧回调截断。 | 模拟收发和扫描回调，未测射频功耗和真实配对。 |
+| 蓝牙扫描回包 · implemented | [0083](docs/bluetooth-scan.md) 等控制器确认后更新扫描状态，完整扫描受阻时忽略后方排队数据。 | 回放覆盖拒绝、逐字节收包、队列为空时续发、会话关闭和复位。未验证实际功耗或丢包恢复。 |
 | 蓝牙接收等待 · implemented | [0053](docs/bluetooth-and-reserve.md) 仅在整批接收数据能放下时因待收数据立即重试。[只读对照](docs/thermal.md#蓝牙收发与线程空转)列出收发、中断、背压和重新同步增量。 | 主机模拟，未确认 #1005 的现场成因或真实耗电。 |
 | 蓝牙休眠与收发等待 · implemented | [0056–0058](docs/bluetooth-waits.md) 在停止接收时暂存尾包，等待控制器应答和串口发送进度时利用已有中断。 | [工作线程回放](tests/bluetooth/worker.cpp)覆盖五个应答阶段和四种接收容量。真机唤醒、音频延迟和功耗仍待验证。 |
 | USB 唤醒低电量保护 · implemented | [0054](docs/bluetooth-and-reserve.md) 仅在识别 USB 供电变化后重算弱电源持续放电时长。 | 模拟 2% 电量、重复遥测失联和恢复充电，未测真机。 |
@@ -96,6 +97,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-29 适配 #928 并核对后续命令的发送条件，逐笔检查增至 10 + 14 项。离线休眠工具按最终唤醒原因汇总时长。
 
 - 2026-12-29 新增 0080–0082，修复安装重试后返回旧布局的问题，增加 GPU 故障日志、重启反馈和编译服务内存快照。逐笔检查扩至 10 + 13 项。
 

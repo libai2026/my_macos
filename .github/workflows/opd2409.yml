@@ -389,6 +389,7 @@ jobs:
           check_patch 0062-video-plane-prefix video-planes
           check_patch 0063-video-encoder-reply video-reply
           check_patch 0080-gpu-fault-ring gpu-and-installer-review
+          check_patch 0083-bluetooth-scan bluetooth-scan
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
