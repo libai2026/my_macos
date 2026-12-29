@@ -1,52 +1,65 @@
-From e661e0759529628832eb24fa6b4965cec23e5a0f Mon Sep 17 00:00:00 2001
+From a1521ce7c82fd2b51bbae7d727249a87adfc8110 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
-Date: Tue, 29 Dec 2026 19:33:11 +0800
-Subject: [PATCH] thermal: pair fast-channel feedback with the sampled CPU
- target
+Date: Tue, 29 Dec 2026 23:17:00 +0800
+Subject: [PATCH] thermal: pair fast feedback with its target under the
+ existing SET lock
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-调度器可能在反馈读取后、目标读取前提交新档位。用同一域的锁配对
-两次读取，解锁后再查表，保留真实反馈滞后和邮箱路径。
+Read the key after the poll's own SET decision, before a scheduler
+commit can replace the target. Resolve the GET key and wait for mailbox
+replies outside the lock. Skip feedback during the critical clamp.
 
-A scheduler commit between the level read and the target load could
-pair old feedback with a new request and skew boost sample counts.
-Use the domain writer lock for the fast read and target only. Look up
-the key outside the lock. Preserve firmware lag and mailbox semantics.
+快速反馈和目标复用已有域锁，反馈键查表与邮箱等待留在锁外。
+保留紧急降频路径和固件反馈滞后，未测量连续关中断时长。
 
 Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
 ---
- drivers/soc/thermal/Sm8750Thermal.cpp | 20 +++++++++++++++-----
- 1 file changed, 15 insertions(+), 5 deletions(-)
+ drivers/soc/thermal/Sm8750Thermal.cpp | 21 ++++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
-index 253f6169..d808d765 100644
+index 253f6169..9912b7f5 100644
 --- a/drivers/soc/thermal/Sm8750Thermal.cpp
 +++ b/drivers/soc/thermal/Sm8750Thermal.cpp
-@@ -497,18 +497,28 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+@@ -452,7 +452,11 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+         : 0;
+ 
+     int status = 0;
+-    if (schedState.fcSet[d].ready()) {
++    const bool fastSet = schedState.fcSet[d].ready();
++    const bool fastGet = !critical && fcGet[d].ready();
++    unsigned publishedTarget = ceiling;
++    uint32_t key = 0;
++    if (fastSet) {
+         FcGuard guard(schedState.fcLock[d]);
+         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
+         if (dom.canSet) {
+@@ -476,6 +480,11 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+                 applied[d] = int(current);
+             }
+         }
++        if (fastGet) {
++            // A scheduler commit after this read belongs to the next sample.
++            key = fcGet[d].readKey();
++            if (dom.canSet) publishedTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
++        }
+     } else {
+         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
+         if (dom.canSet && (critical || applied[d] < 0 || int(ceiling) != applied[d])) {
+@@ -497,18 +506,16 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
  
      int current = -1;
      int readStatus = 0;
-+    const auto target = [&] {
-+        return (schedState.fcSet[d].ready() && dom.canSet)
-+            ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED) : ceiling;
-+    };
-+    unsigned publishedTarget;
-     if (fcGet[d].ready()) {
+-    if (fcGet[d].ready()) {
 -        if (!scmi::fastLevelGet(fcGet[d], dom, current)) readStatus = -2;
-+        uint32_t key;
-+        {
-+            // A scheduler commit after the feedback read belongs to the next sample.
-+            FcGuard guard(schedState.fcLock[d]);
-+            key = fcGet[d].readKey();
-+            publishedTarget = target();
-+        }
-+        current = scmi::indexOfKey(dom, key);
++    if (fastGet) {
++        current = scmi::indexOfKey(dom, fastSet ? key : fcGet[d].readKey());
      } else {
          readStatus = scmi::levelGet(channel, dom, d, current);
 -        if (!readStatus && current < 0) readStatus = -2;
-+        publishedTarget = target();
++        if (fastSet && dom.canSet) publishedTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
      }
 +    if (!readStatus && current < 0) readStatus = -2;
      if (!status) status = readStatus;

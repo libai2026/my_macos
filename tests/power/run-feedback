@@ -16,7 +16,7 @@ scale, _ = scale.split('void Sm8750Thermal::poll()')
 sample, _ = scale.split('    char name[48];')
 # Make the original implicit conversion explicit for GCC -Wsign-compare.
 sample = sample.replace('publishedTarget == dom.count - 1)', 'publishedTarget == unsigned(dom.count - 1))')
-(out / 'sample.inc').write_text(sample[sample.index('    int current = -1;'):])
+(out / 'sample.inc').write_text(sample[sample.index('    int status = 0;'):])
 _, guard = Path('SchedulerCallbacks.inc').read_text().split('struct FcGuard {')
 (out / 'guard.inc').write_text('struct FcGuard {' + guard.split('\n};', 1)[0] + '\n};\n')
 scmi = Path('Scmi.h').read_text()
