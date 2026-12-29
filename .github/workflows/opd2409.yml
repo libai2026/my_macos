@@ -34,31 +34,37 @@ jobs:
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
+      - name: Extract the original v1.0.0 decoder and cover controls
+        working-directory: upstream
+        run: |
+          old=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+          git fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$old"
+          test "$(git rev-parse FETCH_HEAD)" = "$old"
+          mkdir "$RUNNER_TEMP/control"
+          git archive "$old" drivers/soc/video userland/cover | tar -x -C "$RUNNER_TEMP/control"
       - name: Check decoder allocations with native CoreVideo before and after the prefix reservation
         working-directory: upstream
         run: |
           video=drivers/soc/video
           python3 "$video/video-pin.py" boards/erhai/board.toml pins/vendor-firmware.lock.toml "$RUNNER_TEMP/ErhaiVideoBoard.h"
           measure_surface() {
-            xcrun clang++ -std=c++17 -DEXPECT_PREFIX="$1" -I"$RUNNER_TEMP" -I"$video" -I"$video/vt" \
+            xcrun clang++ -std=c++17 -DEXPECT_PREFIX="$1" -I"$RUNNER_TEMP" -I"$2" -I"$2/vt" \
               -framework CoreFoundation -framework CoreVideo -framework IOSurface \
               ../tests/video/corevideo.cpp -o "$RUNNER_TEMP/video-surface"
             "$RUNNER_TEMP/video-surface"
           }
-          measure_surface 0
-          git apply ../patches/0062-video-plane-prefix.patch
-          measure_surface 1
+          measure_surface 0 "$RUNNER_TEMP/control/$video"
+          measure_surface 1 "$video"
       - name: Replay cover scan expiry before and after the fix without Bluetooth
         working-directory: upstream
         run: |
           replay_cover() {
             xcrun clang -fobjc-arc -fblocks -framework Foundation -framework CoreBluetooth -framework IOKit \
-              -Iuserland/cover -DEXPECT_OLD="$1" ../tests/cover-scan.m -o "$RUNNER_TEMP/cover"
+              -I"$2" -DEXPECT_OLD="$1" ../tests/cover-scan.m -o "$RUNNER_TEMP/cover"
             "$RUNNER_TEMP/cover"
           }
-          replay_cover 1
-          git apply ../patches/0051-cover-scan.patch
-          replay_cover 0
+          replay_cover 1 "$RUNNER_TEMP/control/userland/cover"
+          replay_cover 0 userland/cover
       - name: Replay pen notifications during display reconfiguration without changing display settings
         working-directory: upstream
         run: |
@@ -73,7 +79,7 @@ jobs:
       - name: Compile the battery telemetry, pen, panel and cover callbacks for arm64e
         working-directory: upstream
         run: |
-          git apply ../patches/0042-bench-temperature.patch ../patches/0043-pen-disconnect.patch
+          git apply ../patches/0042-bench-temperature.patch
           flags=(-target arm64e-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -O2 -Wall -Wextra -Werror)
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/bench/erhai-bench.c -o "$RUNNER_TEMP/bench.o"
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/panel-rate/erhai-panel-rate.c -o "$RUNNER_TEMP/panel-rate.o"
@@ -82,7 +88,6 @@ jobs:
       - name: Compile the screen keyboard agent without launching it
         working-directory: upstream
         run: |
-          git apply ../patches/0074-osk-state.patch
           python3 - <<'PY'
           import os, runpy, subprocess
           build = runpy.run_path('userland/osk/build.py')
@@ -112,6 +117,15 @@ jobs:
           mode=$(scripts/ci-scope "$GITHUB_EVENT_NAME" "$MODE" "$BEFORE")
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Selected mode: $mode" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test upstream power source events before applying the USB policy
+        working-directory: upstream
+        run: &power-source |
+          power=drivers/soc/power
+          python3 "$power/compile.py" --header boards/erhai/board.toml "$RUNNER_TEMP/ErhaiPowerBoard.h"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$power/tests/power-source" -I"$RUNNER_TEMP" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" \
+            "$power/tests/power-source/power_source.cpp" -o "$RUNNER_TEMP/power-source"
+          "$RUNNER_TEMP/power-source"
       - name: Apply local source patches
         run: scripts/apply-patches
       - name: Test project scripts and the 256 GB layout
@@ -128,15 +142,9 @@ jobs:
           python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse MemberDownload
           python3 tests/build/test_build_cache.py -v \
             ScopedKeysAndInputVerificationTest.test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity
-      - name: Test power source events with ASan and UBSan
+      - name: Test downstream USB-only reset and repeated telemetry loss
         working-directory: upstream
-        run: |
-          power=drivers/soc/power
-          python3 "$power/compile.py" --header boards/erhai/board.toml "$RUNNER_TEMP/ErhaiPowerBoard.h"
-          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$power/tests/power-source" -I"$RUNNER_TEMP" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" \
-            "$power/tests/power-source/power_source.cpp" -o "$RUNNER_TEMP/power-source"
-          "$RUNNER_TEMP/power-source"
+        run: *power-source
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
       - &fetch-turnipmetal
@@ -151,7 +159,7 @@ jobs:
           git -C "$src" checkout -q --detach "$pin"
           test "$(git -C "$src" rev-parse HEAD)" = "$pin"
           # TurnipMetal PR #20 only affects the host scheduler. Recheck on pin changes.
-          test "$pin" = ccfdb6065efaf92800ea349ca9f4d16937202f92
+          test "$pin" = 20f51840c8c2849e208c6e60def9065c5ec51d14
           git -C "$src" apply --index "$GITHUB_WORKSPACE/tests/gpu/turnipmetal-0020.patch"
           git -C "$src" diff --cached --check
           git -C "$src" diff --cached --name-only | diff -u <(printf '%s\n' \
@@ -222,8 +230,9 @@ jobs:
                        'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
                        'gpu-opp-policy', 'gpu-idle', 'gpu-ceiling', 'video-irq', 'power-pen-link',
                        'erhai-pen-charger', 'thermald-notify-map', 'display',
-                       'keyboard-layout', 'keyboard-native-trackpad', 'osk-policy', 'erhai-backlight',
-                       'dp-d0', 'dp-d6-handoff', 'dp-edid-aux-stress', 'video-encode',
+                       'keyboard-layout', 'keyboard-native-trackpad', 'keyboard-cover-state',
+                       'touch-stylus', 'touch-pen-events', 'pen-session', 'osk-policy', 'erhai-backlight',
+                       'dp-d0', 'dp-d6-handoff', 'dp-edid-aux-stress', 'video-encode', 'video-zerocopy',
                        'wifi-datapath', 'wifi-awdl-abi', 'wifi-airlink'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
@@ -360,7 +369,6 @@ jobs:
           check_patch 0040-video-input-demand video-input-demand
           check_patch 0041-video-queued-peak video-queued-peak
           check_patch 0042-bench-temperature upstream-0042-0045
-          check_patch 0043-pen-disconnect upstream-0042-0045
           check_patch 0046-video-autosuspend idle-and-thermal
           check_patch 0047-touch-cover idle-and-thermal
           check_patch 0048-thermal-boost idle-and-thermal
@@ -368,7 +376,6 @@ jobs:
           check_patch 0050-wifi-bytes wake-and-relink
           if [[ "$BATCH" == first ]]; then exit 0; fi
           batch=second
-          check_patch 0051-cover-scan wake-and-relink
           check_patch 0052-ucsi-relink wake-and-relink
           check_patch 0053-bluetooth-rx bluetooth-and-reserve
           check_patch 0054-usb-reserve bluetooth-and-reserve

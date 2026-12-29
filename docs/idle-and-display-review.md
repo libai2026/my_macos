@@ -29,7 +29,7 @@
 
 审查并原样采用 John962-65 的 [TurnipMetal #20](https://github.com/yzddmr6/TurnipMetal/pull/20)（[afdb5f18](https://github.com/yzddmr6/TurnipMetal/commit/afdb5f189a1f305a2d17631d859e8c9eefb7e430)，审查时尚未合并，[MIT](../tests/gpu/TurnipMetal-MIT.txt)）。等待队列达到目标时，工作线程可能还没退出回调。手动接管先阻止新任务启动，用条件变量释放锁，等所有在途回调退出，再由手动执行器处理排队任务。接管必须由测试控制线程发起，在回调内调用会等待自身。
 
-Linux 检查在临时副本核对锁定提交 `ccfdb606`，只允许修改 `tests/kernel` 下的 `HostSched.cpp`、`HostSched.h` 和 `sparse-memory.cpp`。保留 ASan、UBSan 和 0060 全部检查。安装环境不使用该副本。更新依赖时需复核接管逻辑，若已包含等价修复，就移除[测试补丁](../tests/gpu/turnipmetal-0020.patch)和应用步骤，保留行为回归。
+Linux 检查在临时副本核对锁定提交（v1.0.0 为 `ccfdb606`，v1.0.1 为 `20f51840`），只允许修改 `tests/kernel` 下的 `HostSched.cpp`、`HostSched.h` 和 `sparse-memory.cpp`。保留 ASan、UBSan 和 0060 全部检查。安装环境不使用该副本。更新依赖时需复核接管逻辑，若已包含等价修复，就移除[测试补丁](../tests/gpu/turnipmetal-0020.patch)和应用步骤，保留行为回归。
 
 在 Linux 使用独立、干净的 TurnipMetal 副本复核。测试让第一个回调等到进入手动模式才退出，同时将同一个任务再次排队。旧版实测在返回时完成次数断言失败，修复后 100 次均按顺序完成，每次重排任务只在手动线程运行一次。
 

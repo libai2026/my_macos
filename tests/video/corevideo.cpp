@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Run with the decoder headers before and after 0062. Allocate empty surfaces only.
+// Run with the decoder headers from v1.0.0 and the current pin. Allocate empty surfaces only.
 #include "Sm8750VideoVTContract.h"
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>

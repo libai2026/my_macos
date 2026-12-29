@@ -12,6 +12,8 @@
 - 0053 让立即重试与实际读取共用容量判定。复用 [GENI 的 rxBytes](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/common/geni/GeniSerial.h#L226-L236) 计算末尾不足四字节的部分，保留原来的时钟门控、寄存器读取次数、中断唤醒和发送路径。不对持续正常收发强加延迟。
 - 0054 改编 #1014，仅在充电线程识别到 USB 唤醒后重置弱供电计时和相应的电池供电标记。保留上一次已发布状态，下一次有效样本发生转换时立即通知。[内核 USB 唤醒条件](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch#L100-L109) 包含供电开始或停止向外供电，不能证明换了充电器。仍为弱源时可能多等待 30 秒。普通唤醒及遥测链路重置保留原有判定，避免反复重置无限期推迟低电量保护。离线且电量不超过 2% 仍立即请求紧急休眠。未改变温控、电流、充电监督和协商协议。
 
+v1.0.1 的 16753227 已在唤醒和遥测失效时清零计时。0054 现在把这个条件收窄到上述 USB 事件。Actions 在应用补丁前先运行原版 power-source，之后再运行下游用例，两组各自验证对应策略。
+
 ## 自审 / Self-review
 
 两份补丁分别执行 `pr-check --no-tests`，均为 0 FAIL、0 CHECK。核对 main、dev 的 4c19514f 和 174 个开放条目标题。以下为独立源码复核结果。

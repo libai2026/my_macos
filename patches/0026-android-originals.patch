@@ -18,7 +18,7 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 20 insertions(+), 12 deletions(-)
 
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index 58fb9a48..956988bf 100644
+index 8e69078b..23a348e6 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
 @@ -307,6 +307,8 @@ class Installer:
@@ -56,10 +56,10 @@ index 58fb9a48..956988bf 100644
          """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
          already on the disk as it was saved, the stock one."""
          need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
-@@ -1404,17 +1404,25 @@ class Installer:
-         need((saved.guid, saved.sectors, saved.last) == (self.table.guid, self.table.sectors, self.table.last),
-              'Backup disk identity or geometry differs')
-         need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
+@@ -1408,17 +1408,25 @@ class Installer:
+         # Types and flags of the A/B pairs change with the active slot.
+         need(saved.parts[:14] == self.table.parts[:14], 'Android was updated after this backup was made, and the boot images '
+              'in the backup do not fit the updated system; nothing was written')
 -        need(record.get('android_source'), 'The backup holds no original Android boot')
 +        source = record.get('android_source')
 +        need(source in ('current-stock-layout', 'host-archive', 'erhai-switch-android-archive'),
@@ -87,10 +87,10 @@ index 58fb9a48..956988bf 100644
          planned_from = self.table
          cmd = commands(planned_from, original)
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 1fb14855..5cfca9ff 100644
+index fa3ddd84..03e734ab 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -974,7 +974,7 @@ class TabletInstaller(main.Installer):
+@@ -987,7 +987,7 @@ class TabletInstaller(main.Installer):
          self.check_power()
          need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
          backup, record = self.load_backup()

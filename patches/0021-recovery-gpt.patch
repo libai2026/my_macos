@@ -50,7 +50,7 @@ index f7f8ccdb..87083590 100644
          app = self.app(apply=True)
          self.run_app(app)
 diff --git a/tools/installer/main.py b/tools/installer/main.py
-index c873b5f1..c8e11931 100644
+index b6ae780c..a6f8ea72 100644
 --- a/tools/installer/main.py
 +++ b/tools/installer/main.py
 @@ -611,14 +611,19 @@ class Installer:
@@ -85,15 +85,16 @@ index c873b5f1..c8e11931 100644
          show(new)
          if self.args.next_boot:
              self.preview(f'installer-device set-next-boot {self.args.next_boot}')
-@@ -1395,12 +1399,15 @@ class Installer:
+@@ -1395,6 +1399,8 @@ class Installer:
          need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
          saved = parse((backup / 'table.txt').read_text())
          kind = validate(saved)
 +        need((saved.guid, saved.sectors, saved.last) == (self.table.guid, self.table.sectors, self.table.last),
 +             'Backup disk identity or geometry differs')
-         need(saved.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
-         need(record.get('android_source'), 'The backup holds no original Android boot')
-         for name in TRIPLET:
+         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
+         need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+         # Types and flags of the A/B pairs change with the active slot.
+@@ -1405,6 +1411,7 @@ class Installer:
              path = backup / 'android' / (name + '.img')
              need(path.stat().st_size == record['android'][name]['bytes'] and
                   digest(path) == record['android'][name]['sha256'], 'Original Android triplet backup differs')
@@ -102,10 +103,10 @@ index c873b5f1..c8e11931 100644
  
      def restore_android(self):
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index fac4c35b..2d59bb35 100644
+index 66a0a372..1cce9b92 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -971,6 +971,7 @@ class TabletInstaller(main.Installer):
+@@ -984,6 +984,7 @@ class TabletInstaller(main.Installer):
          and the erase of userdata and metadata, as the host does."""
          self.events.step('check')
          self.check_power()

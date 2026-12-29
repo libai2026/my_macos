@@ -2,6 +2,8 @@
 
 设计 issue / Design issue: 单模块修改，适配 owmhbry5 的 [#1032](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1032)（4d935c1c）。[#1021](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1021) 的三次重启中有两次出现同类回退记录，尚不能建立因果关系。
 
+自 v1.0.1 起，[c3467856](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/c3467856) 提供预留公式。下文记录最初的排查，macOS 对照分别使用固定 v1.0.0 和当前基线的原始头文件。
+
 ## 现象与根因 / Symptom and root cause
 
 硬件解码后的画面可以由视频处理器直接写入 IOSurface。视频处理器需要完整的 4 KiB 页。CoreVideo 分配的第一个图像平面有时从第 4096 字节开始。旧代码只请求了图像所需的整页空间，分配器实际提供的尾部填充不一定够用。末页不完整时，驱动仍可解码，但需要 CPU 再拷贝画面。
@@ -23,7 +25,7 @@
 
 ## 自审 / Self-review
 
-核对 main、dev 的 4c19514f 和 174 个开放条目。解码器在初次启动和尺寸变化时共用 [Dpba 属性](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/video/vt/Sm8750VideoVTHost.cpp#L734-L767)。拼图画布、编码器使用独立属性。未修改其他路径、会话并发、锁、映射生命周期、调频或温控。没有新增配置、等待或重试。上游吸收修复后可移除 0062，保留布局验证。
+核对 main、dev 的 4c19514f 和 174 个开放条目。解码器在初次启动和尺寸变化时共用 [Dpba 属性](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/video/vt/Sm8750VideoVTHost.cpp#L734-L767)。拼图画布、编码器使用独立属性。未修改其他路径、会话并发、锁、映射生命周期、调频或温控。没有新增配置、等待或重试。v1.0.1 已吸收生产修复。0062 只保留五种布局验证，未删除上游自带的两组测试。
 
 ## 验证 / Validation
 
@@ -37,7 +39,7 @@ OpenAI Codex (GPT-6) 参与下游适配、测试、复核和文档。原作者�
 
 ## 来源与许可 / Sources and licensing
 
-保留 leo smieth（owmhbry5）的作者信息和 Gemini 3 Pro 署名。补丁两份文件沿用 BSD-2-Clause-Patent，下游测试为 GPL-2.0-only。未引入视频、系统镜像或固件。
+保留 leo smieth（owmhbry5）的作者信息和 Gemini 3 Pro 署名。当前补丁仅修改上游 direct_host.cpp，沿用 BSD-2-Clause-Patent。本仓独立的 CoreVideo 测试为 GPL-2.0-only。未引入视频、系统镜像或固件。
 
 ## 独立复核
 
