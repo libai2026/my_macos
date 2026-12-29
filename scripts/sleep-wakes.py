@@ -22,6 +22,7 @@ def summarize(lines):
     previous = completed = gaps = 0
     reasons, irqs, activity = Counter(), Counter(), Counter()
     levels = {}
+    durations = {}
     for line in lines:
         _, marker, tail = line.partition(MARK)
         if not marker or b'woke after' not in tail:
@@ -45,7 +46,12 @@ def summarize(lines):
         if irq is not None:
             irqs[int(irq)] += 1
             reason = b'irq'
-        reasons[reason.decode('ascii')] += 1
+        key = reason.decode('ascii')
+        reasons[key] += 1
+        span = durations.setdefault(key, dict(shortest=ms, longest=ms, total=0))
+        span['shortest'] = min(span['shortest'], ms)
+        span['longest'] = max(span['longest'], ms)
+        span['total'] += ms
         activity.update(polls=polls, ipis=ipis, spurious=spurious, ipcc=ipcc)
         group = levels.setdefault(level.decode('ascii'), Counter())
         group.update(cycles=1, sleep_ms=ms, entries=entries, denied=denied, rejected=rejected,
@@ -53,7 +59,7 @@ def summarize(lines):
     if not completed:
         raise ValueError('no completed SM8750 wake summaries')
     return dict(completed=completed, sequence_gaps=gaps, wake_reasons=reasons, wake_irqs=irqs,
-                sleep_activity=activity, by_level_limit=levels)
+                sleep_ms_by_wake_reason=durations, sleep_activity=activity, by_level_limit=levels)
 
 
 def main():

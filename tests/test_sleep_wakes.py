@@ -40,12 +40,30 @@ class SleepWakes(unittest.TestCase):
         self.assertEqual(report['by_level_limit']['cl5']['entries'], 18)
         self.assertEqual(report['by_level_limit']['cl5']['cycles_without_entry'], 0)
 
+    def test_short_and_overnight_sleep_grouped_by_final_reason(self):
+        def row(seq, seconds, reason):
+            return ROW.replace('12345', str(seq)).replace('2.009', seconds).replace('usb', reason)
+
+        data = (row(1, '1.160', 'keyboard') + row(2, '0.000', 'timer') +
+                row(4, '26039.351', 'keyboard') + row(5, '5.320', 'keyboard') +
+                row(6, '0.014', 'interrupt 274') + row(7, '0.002', 'interrupt 275'))
+        report = self.read(data)
+        self.assertEqual(report['sequence_gaps'], 1)
+        self.assertEqual(report['wake_reasons'], {'keyboard': 3, 'timer': 1, 'irq': 2})
+        self.assertEqual(report['sleep_ms_by_wake_reason'], {
+            'keyboard': dict(shortest=1160, longest=26039351, total=26045831),
+            'timer': dict(shortest=0, longest=0, total=0),
+            'irq': dict(shortest=2, longest=14, total=16),
+        })
+        self.assertEqual(report['wake_irqs'], {'274': 1, '275': 1})
+
     def test_named_sources_and_integer_precision(self):
         for reason in ('power-key', 'lid', 'volume-down', 'timer', 'keyboard'):
             text = ROW.replace('usb', reason).replace('2.009', '9007199254740.993').replace('ss3', 'ret')
             report = self.read(text.replace('\n', '\r\n'))
             self.assertEqual(report['wake_reasons'], {reason: 1})
             self.assertEqual(report['by_level_limit']['ret']['sleep_ms'], 2**53 + 1)
+            self.assertEqual(report['sleep_ms_by_wake_reason'][reason]['total'], 2**53 + 1)
 
     def test_refuse_partial_mixed_or_ambiguous_data(self):
         self.read('PRIVATE sm8750-sleep: suspend 7: CPUs down to ss3\n', 2)
