@@ -124,6 +124,21 @@ static Result replay(const Scenario &scene, uint32_t ceiling=0)
                 normal.missedFirst,normal.shown,added.missedFirst,added.shown,result.firstDrag,result.drag,animation.skipped);
     std::printf("Cadence scene=%s cap_khz=%u planned_5=%u changed=%u/%u\n",
                 scene.name,ceiling,fiveRefreshGaps,changedGaps,normal.shown-1);
+    // Keep slumber disabled in this model to isolate DCVS after motion stops.
+    // Count attempted GMU votes too, so rejected duplicate requests cannot hide.
+    if (std::string_view(scene.name)=="steady") {
+        desk.run(nullptr, 1500);
+        CHECK(desk.gpu.empty() && desk.shown.empty() && power.phase()==A830PowerActive);
+        const auto votes=gOps.count("perfVote");
+        const auto windows=dcvs.stats().windows;
+        const auto beforeIdle=dcvs.submissions();
+        desk.run(nullptr, 1000);
+        CHECK(power.phase()==A830PowerActive && dcvs.submissions()==beforeIdle);
+        CHECK(dcvs.stats().windows>windows && gOps.count("perfVote")==votes);
+        desk.run(&drag, 250);
+        CHECK(dcvs.submissions()>beforeIdle && gOps.count("perfVote")>votes);
+        std::puts("gpu-idle: no repeat GMU vote during 1 s active idle, resumed on drag");
+    }
     adreno830_dcvs_set_ceiling(0);
     return result;
 }

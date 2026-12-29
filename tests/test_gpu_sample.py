@@ -11,10 +11,14 @@ FIRST = 'busy_us 3500000 low_busy_us 400 submits 123 bursts 3 low_submits 4 ms_a
 LAST = 'busy_us 6063000 low_busy_us 500 submits 750 bursts 7 low_submits 6 ms_at_mhz 0:1300 342:3000 967:5900 1100:3600'
 
 
-def rings(a, b, c, d, e, longest=0):
-    return (f"wired 2 MiB\nclocks: paired 12 times\nsurfaces' pages: PRIVATE\n"
-            f"ring switches: {a} under 50 us, {b} under 200, {c} under 1000, {d} under 5000, "
-            f"{e} longer; longest since the last look {longest} us\n"
+def histogram(name, a, b, c, d, e, longest=0):
+    return (f"{name}: {a} under 50 us, {b} under 200, {c} under 1000, {d} under 5000, "
+            f"{e} longer; longest since the last look {longest} us\n")
+
+
+def rings(*counts):
+    return ("wired 2 MiB\nclocks: paired 12 times\nsurfaces' pages: PRIVATE\n"
+            + histogram("ring switches", *counts) +
             "submissions: PRIVATE\nPRIVATE[123] 4 MiB, jobs 4 unfinished 0\n")
 
 
@@ -140,12 +144,44 @@ esac''')
         self.sample(code=2)
         self.assertFalse((self.root / 'waited').exists())
 
-    def ring_sample(self, first, last, code=0):
+    def ring_sample(self, first, last, code=0, option='--rings'):
         self.command('sysctl', '''[ "$*" = "-n machdep.sm8750_gpu_memory" ] || exit 1
 echo read >> calls
 echo PRIVATE >&2
 if [ -e waited ]; then cat last; else cat first; fi''')
-        return self.sample(last, first, code, ('--rings',))
+        return self.sample(last, first, code, (option,))
+
+    @staticmethod
+    def memory(wired, surfaces, counts):
+        return (f'wired {wired} MiB of 4096, surfaces {surfaces} wired 2 12 MiB, tables 4095 KiB, '
+                'writes to unbound pages: none yet, faults 0\n' +
+                histogram("surfaces' pages", *counts) + histogram("ring switches", 1, 1, 1, 1, 1) +
+                "PRIVATE[123] 4 MiB, jobs 4 unfinished 0\n")
+
+    def test_memory_gauges_can_shrink_while_page_requests_grow(self):
+        a = self.memory(512, 27, (10, 20, 30, 40, 50))
+        b = self.memory(256, 24, (11, 22, 33, 44, 55)).replace('none yet', 'a fault each')
+        got = self.ring_sample(a, b, option='--memory')
+        expected = dict(gpu_surface_page_requests='15', gpu_surface_page_lt_50_us='1',
+                        gpu_surface_page_50_199_us='2', gpu_surface_page_200_999_us='3',
+                        gpu_surface_page_1000_4999_us='4', gpu_surface_page_ge_5000_us='5')
+        for field, start, end in [('wired_mib', 512, 256), ('budget_mib', 4096, 4096),
+                                  ('surfaces', 27, 24), ('wired_surfaces', 2, 2),
+                                  ('surface_mib', 12, 12), ('tables_kib', 4095, 4095)]:
+            expected[f'gpu_{field}_start'] = str(start)
+            expected[f'gpu_{field}_end'] = str(end)
+        self.assertEqual(got, expected)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['read', 'wait 10', 'read'])
+
+    def test_memory_discards_lost_truncated_and_reset_reports(self):
+        a = self.memory(512, 27, (10, 20, 30, 40, 50))
+        for bad in (a + a, a.splitlines()[0], a.replace('faults 0', 'faults 0, LOST'),
+                    a.replace('4096,', '8192,'), a.replace('512 MiB', '11 MiB'),
+                    a.replace('27 wired', '1 wired'), a.replace('4095 KiB', 'PRIVATE KiB'),
+                    a.replace('20 under', '19 under'), a.replace('50 longer', '4294967296 longer'),
+                    a.replace('surfaces', 'PRIVATE'), a.replace('512 MiB', '4097 MiB')):
+            with self.subTest(bad=bad):
+                self.ring_sample(a, bad, 2, '--memory')
 
     def test_ring_bins_are_disjoint_and_longest_resets_on_read(self):
         first = rings(11, 22, 33, 44, 55, 20000)
