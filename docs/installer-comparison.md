@@ -58,7 +58,11 @@ python3 scripts/save-android-backup.py /private/source/backup --save-to /private
 python3 scripts/save-android-backup.py /private/second-disk/android-copy
 ```
 
-脚本不调用 ADB、fastboot、挂载或写盘工具。它只另存 `backup.json`、`table.txt`、`gpt.bin` 和 `android/` 下的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img`。只接受 OPD2409 布局，拒绝已有目标、链接形式的备份目录或文件。回读并核对副本后才将记录命名为 `backup.json`。脚本不打印序列号或磁盘标识，备份本身含有这些信息。
+脚本不调用 ADB、fastboot、挂载或写盘工具。它另存 `backup.json`、`table.txt`、`gpt.bin` 和 `android/` 下的 `boot_a.img`、`init_boot_a.img`、`vendor_boot_a.img`。只接受 OPD2409 布局，拒绝已有目标、链接形式的备份目录或文件。回读并核对副本后才将记录命名为 `backup.json`。脚本不打印序列号或磁盘标识，备份本身含有这些信息。
+
+[上游 v1.1.0](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/7e6ee045/tools/installer/layout.py#L35-L38) 还会在 `bootloader/` 保存设备上存在的 `abl_a.img`、`abl_b.img`、`engineering_cdt_a.img` 和 `engineering_cdt_b.img`。工具只额外复制这四种文件，不会把它们写回设备。缺少记录中列出的文件、长度或摘要不符、空文件和符号链接都会令检查失败。
+
+平板安装器可能给旧备份补加文件，保持 `backup.json` 不变。遇到没有原始摘要的引导分区文件，工具会提示“未列入原始记录”。另存时用复制前的摘要核对副本，不改写原记录。以后单独检查时，无法确认这些文件原先是否存在、是否被替换。请保留来源和完整备份，避免在另存期间改动文件。
 
 离线检查也会核对原厂记录、整数长度和已知非原件标记。它无法读取设备实际分区长度，文件与清单一致仍不足以判定可恢复。
 
@@ -83,7 +87,7 @@ python3 scripts/save-android-backup.py /private/second-disk/android-copy
 
 ## 电脑端续装检查
 
-电脑端从安装工作目录中的 `install-state.json` 续装。请完整保留该目录和原安装包，勿将其中的设备资料上传到 GitHub。离线另存的六个恢复文件不能代替续装工作目录。
+电脑端从安装工作目录中的 `install-state.json` 续装。请完整保留该目录和原安装包，勿将其中的设备资料上传到 GitHub。离线另存的备份不能代替续装工作目录。
 
 0030 在预览和执行前核对备份设备、原分区表、当前 GPT、三份 Android 启动原件、启动分区容量和安装包布局。保留布局时，当前分区表应与原表相同。全新安装会分配新的分区标识。两个模式字段必须是布尔值，缺少字段的旧记录会被拒绝。不要手工补写字段或改用清空数据的选项重试。
 

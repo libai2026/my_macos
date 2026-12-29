@@ -477,6 +477,65 @@ class StockRecovery(unittest.TestCase):
         (self.backup / 'android').symlink_to(source)
         refused()
 
+    def test_offline_copy_rejects_bad_bootloader_records_and_links(self):
+        dest = self.flow.dir / 'failed-copy'
+        folder = self.backup / 'bootloader'
+        record = json.loads(self.record.read_bytes())
+        data = b'x'
+        entry = dict(bytes=len(data), sha256=digest(data))
+
+        def refused(entries):
+            self.record.write_text(json.dumps(dict(record, bootloader=entries)))
+            self.backup_cli(self.backup, '--save-to', dest, success=False)
+            self.assertFalse(dest.exists())
+
+        valid = {'abl_a': entry}
+        refused(valid)
+        folder.mkdir()
+        refused(valid)
+        image = folder / 'abl_a.img'
+        image.write_bytes(data)
+        for invalid in (None, [], {'other': entry}, {'abl_a': None},
+                        {'abl_a': dict(entry, bytes=True)}, {'abl_a': dict(entry, bytes=2)},
+                        {'abl_a': dict(entry, sha256=digest(b'y'))}):
+            with self.subTest(entries=invalid):
+                refused(invalid)
+        image.write_bytes(b'')
+        refused({})
+        image.write_bytes(data)
+        saved = image.rename(folder / 'saved')
+        image.symlink_to(saved)
+        refused(valid)
+        refused({})
+        image.unlink()
+        saved.rename(image)
+        hidden = folder.rename(self.backup / 'hidden')
+        folder.symlink_to(hidden)
+        refused(valid)
+        refused({})
+
+    def test_offline_copy_rechecks_files_added_after_the_record(self):
+        tool = runpy.run_path(str(ROOT / 'scripts/save-android-backup.py'))
+        dest = self.flow.dir / 'incomplete'
+        folder = self.backup / 'bootloader'
+        folder.mkdir()
+        image = folder / 'engineering_cdt_b.img'
+        image.write_bytes(b'old')
+        copy = tool['shutil'].copyfileobj
+
+        def changed(src, dst):
+            if Path(src.name) == changed_file:
+                dst.write(replacement)
+            else:
+                copy(src, dst)
+
+        for changed_file, replacement in [(image, b'new'), (self.record, self.record.read_bytes() + b' ')]:
+            with self.subTest(file=changed_file.name), patch.object(tool['shutil'], 'copyfileobj', side_effect=changed):
+                with self.assertRaisesRegex(tool['BackupError'], '副本'):
+                    tool['save'](self.backup, dest)
+            self.assertFalse(dest.exists())
+        self.assertEqual(image.read_bytes(), b'old')
+
     def test_offline_copy_stops_on_io_failure_or_other_model(self):
         dest = self.flow.dir / 'incomplete'
         tool = runpy.run_path(str(ROOT / 'scripts/save-android-backup.py'))
