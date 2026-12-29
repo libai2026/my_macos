@@ -196,11 +196,11 @@ jobs:
             -I"$inc" -I"$a/tests" -I"$t/tests/kernel" -I"$t" -I"$t/kernel" -I"$t/kernel/ArmSmmu4K" \
             -Idrivers/soc/gpu -I"$a" -I"$a/../kits/AdrenoPM4" -Idrivers/common/{include,scm,rpmh} \
             -I"$a/platform/sm8750" -Idrivers/board/erhai/gpu "$a/Adreno830Start.cpp"
-      - name: Test Adreno 830 power transitions with ASan and UBSan
+      - name: Test Adreno 830 power transitions and fault logging with ASan and UBSan
         working-directory: upstream
         run: |
           python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
-            --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate
+            --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate test_a830smmu
       - name: Compare DisplayID parsing and external modes after hotplug
         run: tests/display/run-displayid
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
@@ -388,6 +388,7 @@ jobs:
           check_patch 0061-gpu-irq gpu-irq
           check_patch 0062-video-plane-prefix video-planes
           check_patch 0063-video-encoder-reply video-reply
+          check_patch 0080-gpu-fault-ring gpu-and-installer-review
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
@@ -457,7 +458,8 @@ jobs:
           xz -dc "$RUNNER_TEMP/installer/esp/initramfs.img" |
             (cd "$meta" && cpio --quiet -id --no-absolute-filenames \
               etc/erhai-installer.json opt/erhai/release.json opt/erhai/prebuilt.sha256 \
-              opt/erhai/src/tools/installer/isc_volumes.py)
+              opt/erhai/src/tools/installer/isc_volumes.py opt/erhai/src/tools/installer/setup_server.py)
+          cmp upstream/tools/installer/setup_server.py "$meta/opt/erhai/src/tools/installer/setup_server.py"
           cmp upstream/tools/installer/isc_volumes.py "$meta/opt/erhai/src/tools/installer/isc_volumes.py"
           cmp PREBUILT-SHA256SUMS "$meta/opt/erhai/prebuilt.sha256"
           python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$meta/etc/erhai-installer.json" \

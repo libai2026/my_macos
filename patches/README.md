@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前五十一份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059 和 0060 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前五十四份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060 和 0080 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -55,6 +55,11 @@
 | 0062 | owmhbry5 · [#1032](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1032) · `4d935c1c` · 下游适配 | [解码缓冲区](../docs/video-planes.md)仅保留五种布局与空间不足的测试。 |
 | 0063 | 下游独立实现 | [编码回执](../docs/video-reply.md)与接收端共用绝对期限，保留已收到的回复及更早的固件期限。 |
 | 0079 | yzddmr6 · [75c4e56e](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/75c4e56e665d0e38b6e274ccdda2048ddb7b81c5) | 适配备份不匹配提示，保留全部恢复拒绝条件。 |
+| 0080 | stmtc233 · [#809](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/809) · `97f4c928` | GPU 故障日志保留中断时的软件环和两项围栏读数。 |
+| 0081 | percyHu1997 · [#922](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/922) · `c761a702`，本仓适配 | 安装前可从 Wi-Fi 返回，确认后隔离旧布局，网络检查超时后仍可重试。 |
+| 0082 | matytan · [#990](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/990) · `beba1579` | 重启和关机显示忙碌，倒计时只更新文本。 |
+
+[0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 
 ## v1.0.1 已吸收的历史补丁
 
@@ -109,8 +114,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0080-installer-ui.patch
-git add patches/0080-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0083-installer-ui.patch
+git add patches/0083-installer-ui.patch
 git diff --cached --stat
 ```
 
