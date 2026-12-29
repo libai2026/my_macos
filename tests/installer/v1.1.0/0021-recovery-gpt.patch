@@ -1,0 +1,167 @@
+From c3ec634e0b2b348545ddea5ddb295f8e4cc19d3d Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 06:05:12 +0800
+Subject: [PATCH] installer: reject contradictory GPT reports and mismatched
+ backup geometry
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Apply the downstream 0021 checks to the shared restore path, host resume
+and GPT readback. Keep the tablet from looking for an absent backup ESP.
+The same verification may report an error and a successful reconstruction.
+
+在恢复启动分区前检查备份磁盘标识和容量。续装或写表回读发现
+错误与成功提示并存时停止，保留新版 Android 槽位处理。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 22 +++++++++++++++++++
+ tests/installer/test_tablet.py  | 39 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 15 +++++++++----
+ tools/installer/tablet.py       |  1 +
+ 4 files changed, 73 insertions(+), 4 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 3a391597..c867468a 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -2945,6 +2945,28 @@ class Acceptance(unittest.TestCase):
+         with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
+             inventory(root)
+ 
++    def test_mixed_gpt_diagnostics_stop_restore_and_resume(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        # Restore the unchanged stock layout, where write_table would have no commands.
++        restore = self.app(action='restore-android', apply=True, table=stock_table())
++        restore.args.backup = installed.work / 'backup'
++        resume = self.app(action='resume', apply=True, table=installed.channel.table)
++        resume.work = installed.work
++        for app in (restore, resume):
++            with self.subTest(action=app.args.action):
++                run = app.channel.run
++
++                def mixed(command, **kwargs):
++                    if command.startswith('sgdisk --verify '):
++                        return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                    return run(command, **kwargs)
++
++                app.channel.run = mixed
++                with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                    self.run_app(app)
++                self.assertFalse(self.writes(app))
++
+     def test_restore_and_readonly_restore(self):
+         app = self.app(apply=True)
+         self.run_app(app)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 742d207c..149395f6 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1226,6 +1226,45 @@ class TabletFlows(unittest.TestCase):
+         props = HOOK['parse_avb_footer'](self.boot_a(t))['props']
+         self.assertEqual(props['com.android.build.boot.os_version'], VERSION_PROPS['com.android.build.boot.os_version'])
+ 
++    def test_restore_checks_the_saved_disk_before_boot(self):
++        stock = host.stock_table()
++        for name, saved in (('guid', replace(stock, guid='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA')),
++                            ('size', replace(stock, sectors=stock.sectors + 1, last=stock.last + 1))):
++            with self.subTest(name):
++                t, _ = self.install('android-macos', self.tablet(name=name))
++                t.events.clear()
++                app = self.installer(t, 'restore-android')
++                backup = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++                record = json.loads((backup / 'backup.json').read_bytes())
++                data = host.captured(saved).encode()
++                (backup / 'table.txt').write_bytes(data)
++                (backup / 'backup.json').write_text(json.dumps(dict(record, table_sha256=host.sha(data))))
++                with self.assertRaisesRegex(ValueError, 'disk identity or geometry'):
++                    self.run_installer(app)
++                self.assertEqual(t.events, [])
++
++    def test_restore_stops_on_mixed_diagnostics_before_and_after_the_table(self):
++        t, _ = self.install('android-macos')
++        t.events.clear()
++        for after in (False, True):
++            app = self.installer(t, 'restore-android', run=int(after))
++            run = app.channel.run
++
++            def verify(command, *args, **kwargs):
++                if command.startswith('sgdisk --verify ') and (not after or t.table == host.stock_table()):
++                    return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                return run(command, *args, **kwargs)
++
++            app.channel.run = verify
++            with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                self.run_installer(app)
++            self.assertEqual(t.events, [('flash', 'init_boot_a'), ('flash', 'vendor_boot_a'), ('flash', 'boot_a'),
++                                        ('table', 'gpt')] if after else [])
++        t.events.clear()
++        with self.assertRaisesRegex(ValueError, 'no longer present'):
++            self.run_installer(self.installer(t, 'restore-android', run=2))
++        self.assertEqual(t.events, [])
++
+     def test_restore_android_writes_the_triplet_before_the_table(self):
+         t, _ = self.install('android-macos')
+         t.events.clear()
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index cfbd5095..22f75e00 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -657,14 +657,19 @@ class Installer:
+              'partitions. Restore stock Android first (e.g. tools/install restore-android or erhai-switch) before '
+              f'installing --layout {self.args.layout}')
+ 
++    def verify_gpt(self):
++        # sgdisk can reconstruct a damaged copy in memory and then report success for that reconstruction.
++        checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
++        need(re.search(r'^No problems found\.', checked, re.M) and not re.search(r'\b(error|crcs?|corrupt)\b', checked, re.I),
++             'GPT verification failed; keep backup and stop')
++
+     def write_table(self, original, new, cmd):
+         """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
+         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+         if cmd:
+             self.channel.run('blockdev --setrw ' + CFG['disk'])
+             self.channel.run(shlex.join(cmd))
+-            checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
+-            need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
++            self.verify_gpt()
+         actual = parse(self.channel.run('installer-device inspect'))
+         need(actual == new, 'Written GPT differs from plan')
+ 
+@@ -730,8 +735,7 @@ class Installer:
+         new = Table(saved['sectors'], saved['last'], saved['guid'],
+                     [Partition(**p) for p in saved['parts']])
+         need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
+-        need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']),
+-             'Live GPT is invalid')
++        self.verify_gpt()
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -1410,8 +1414,11 @@ class Installer:
+         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+         saved = parse((backup / 'table.txt').read_text())
+         kind = validate(saved)
++        need((saved.guid, saved.sectors) == (self.table.guid, self.table.sectors),
++             'Backup disk identity or geometry differs')
+         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
+         need(place(saved) == place(self.table), 'Protected partitions differ from backup')
++        self.verify_gpt()
+         saved.parts[:14] = self.table.parts[:14]
+         return stock(saved) if kind.endswith('macos') else saved
+ 
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index c2c9b225..b9d8ba9a 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -952,6 +952,7 @@ class TabletInstaller(main.Installer):
+     def restore_android(self):
+         self.events.step('check')
+         self.check_power()
++        need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
+         backup, record = self.load_backup()
+         original, images = self.original_table(backup, record), self.original_boot(backup, record)
+         self.events.step('boot')

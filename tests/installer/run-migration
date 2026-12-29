@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Test the replacement installer separately. The normal build still uses the pinned submodule.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+candidate=7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
+if ! git -C upstream cat-file -e "$candidate^{commit}" 2>/dev/null; then
+    git -C upstream fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$candidate"
+fi
+root=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+tree=$work/upstream
+mkdir -p "$tree" "$work/tests/installer"
+git -C upstream archive "$candidate" | tar -x -C "$tree"
+test "$(cat "$tree/VERSION")" = 1.1.0
+echo "Installer candidate: $candidate"
+python3 tests/installer/compare-backups.py "$tree" -v
+cd "$tree"
+python3 tests/installer/test_slots.py -v
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_install_refuses_an_android_that_would_not_start_afterwards \
+    Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes \
+    Acceptance.test_stock_backup_sync_failure_stops_before_writes \
+    Acceptance.test_update_refuses_an_unfinished_boot_a_without_this_tablets_backup \
+    Acceptance.test_model_from_gpt_checked_against_project_id_and_bundle \
+    Acceptance.test_256gb_and_custom_android_linux_allocations
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_a_backup_cut_short_is_made_again \
+    TabletFlows.test_android_installed_again_gets_a_new_backup \
+    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+
+# Exercise the proposed GPT guard without applying it to the build tree.
+echo "Installer candidate with downstream 0021"
+git init -q
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0021-recovery-gpt.patch"
+cp "$root/tests/installer/test_opd2409_restore.py" "$work/tests/installer/"
+sgdisk --version
+python3 "$work/tests/installer/test_opd2409_restore.py" -v GptInterruption
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_restore_and_readonly_restore
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_checks_the_saved_disk_before_boot \
+    TabletFlows.test_restore_stops_on_mixed_diagnostics_before_and_after_the_table \
+    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again

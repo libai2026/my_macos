@@ -265,6 +265,8 @@ jobs:
           python3 tests/boot/test_boot_compose.py -v
           python3 tests/installer/test_erhai_net.py -v
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
+      - name: Compare v1.1.0 backups and Android slot handling with the offline copy tool
+        run: tests/installer/run-migration
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
           python3 tests/installer/test_opd2409_restore.py -v

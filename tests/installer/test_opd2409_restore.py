@@ -66,6 +66,21 @@ class GptInterruption(unittest.TestCase):
                     app.channel.run.assert_called_once_with('sgdisk --verify ' + sim.CFG['disk'])
                     self.assertEqual(disk.read_bytes(), mixed)
 
+            # One damaged signature can be reconstructed in memory and reported as a success.
+            damaged = bytearray(new)
+            damaged[512] ^= 1
+            disk.write_bytes(damaged)
+            report = sgdisk('--verify')
+            self.assertIn('Main header: ERROR', report)
+            self.assertIn('No problems found.', report)
+            app.channel.run.return_value = report
+            with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
+                app.verify_gpt()
+            self.assertEqual(disk.read_bytes(), damaged)
+            app.channel.run.return_value = ("Caution: Partition 1 doesn't begin on a 2048-sector boundary.\n"
+                                            "No problems found. 1230 free sectors available.")
+            app.verify_gpt()
+
 
 class StockRecovery(unittest.TestCase):
     @classmethod
