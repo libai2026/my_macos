@@ -14,8 +14,9 @@
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
 | 安装器重试与关机 · implemented | [0081–0082](docs/gpu-and-installer-review.md) 在启动安装线程前裁剪历史，Wi-Fi 与确认页按状态显示返回。重启与关机按键立即反馈。 | 模拟下载中断、查询超时、换网续装及双语按键。未做设备断电测试。 |
-| CPU 目标与反馈配对 · implemented | [0086](docs/thermal-feedback.md) 在快速 GET 时与同域调度提交互斥，保留反馈滞后。 | 仅实验分支。邮箱路径仍可跨提交，未测时间片取锁失败次数和真机负载。 |
-| 外设与显存回放 · implemented | [同轮复核](docs/thermal-feedback.md#同轮复核)覆盖 USB 连续采样、刷新率与色彩恢复，另可选对比 TurnipMetal #36 的分配容量。 | 不包含面板实拍同步和 GPU 实际耗电。缓存候选未合入。 |
+| CPU 目标与反馈配对 · implemented | [0086](docs/thermal-feedback.md) 复用快速 SET 的域锁采集快速 GET 和目标，保留反馈滞后。 | 仅实验分支。邮箱路径仍可跨提交，未测时间片取锁失败次数和真机负载。 |
+| GPU 桌面环采样 · implemented | [0087](docs/gpu-ring-reads.md) 移植 #1076 的短路判断，桌面环每次 turn 少读一组序号。 | 2304 组静态输入。未测并发时序和能耗，未改跟踪和 IFPC。 |
+| 外设与显存回放 · implemented | [同轮复核](docs/thermal-feedback.md#同轮复核)覆盖 USB 连续采样、刷新率与色彩恢复，另可选对比 TurnipMetal #36 与按实际大小缓存的分配容量。 | 不包含面板实拍同步和 GPU 实际耗电。缓存候选未合入。 |
 | GPU 内存对照 · implemented | [pad-gpu --memory](docs/thermal.md#gpu-内存和页面请求) 比较两次锁页与页表占用，分档统计表面页面请求。 | 读取会清除近期延迟峰值。无法计数整块显存分配或区分页面请求成败。 |
 | 解码超时诊断 · implemented | [0085](docs/video-deadline.md) 仅在选中原生期限且符合原有条件时记录中断超时。 | 模拟入队、同步回复、固件期限和中断到达。未实测播放。 |
 | GPU 故障与进程负载 · implemented | [0080](docs/gpu-and-installer-review.md) 保留中断时的命令环和围栏。[热快照](docs/thermal.md#远控时的-cpu-占用)单列编译服务和登录进程。 | 日志不能锁定故障作业，进程样本不能证明温升原因。 |
@@ -39,7 +40,7 @@
 | 手写笔休眠供电 · implemented | 上游 v1.0.0 在升压请求未完成时排队释放，沿用原有超时。 | 主机模拟串行应答，未测实际供电和待机电流。 |
 | 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 首报机型为 OPD2413，后有 OPD2409 的 v1.0.1 拔线唤醒记录。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
 | 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源、LLCC 条件和 RPMh 次数与时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
-| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列各唤醒原因对应的最短、最长与累计休眠时长。 | 核对 #787 摘录和合成日志，按休眠前 UCSI 通知分组。通知不代表休眠途中端口状态。 |
+| 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总完整唤醒行，分列各唤醒原因对应的最短、最长与累计休眠时长。 | 核对 #787 摘录和合成日志，按休眠前 UCSI 通知分组，同轮入睡诊断保留关联。通知不代表休眠途中端口状态。 |
 | 温控降频对照 · implemented | [pad-thermal](docs/thermal.md) 分列 CPU 两簇和 GPU 的降频档位、温控与策略上限，临界时隐藏阈值占位和旧读数。 | 合成读数验证解析。一次采样无法证明硬件已执行限频。 |
 | 温控与省电回归 · implemented | GitHub 在 Linux 运行传感器通道、调频、GPU 档位、节能策略和通知测试。在 macOS 使用系统 plutil 解析合成样本。 | 验证逻辑与解析，不测量真实温度、功耗或睡眠时长。 |
 | 电源状态回归 · implemented | 在 GitHub 上用 ASan 与 UBSan 运行上游 power-source 测试 | 验证合成事件下的发布频率和状态转换，未调整驱动或充电参数。 |
@@ -103,6 +104,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-29 复用 CPU 域锁，减少桌面环重复读取，修正 USB 通知在同轮诊断行间丢失的问题。新增混合尺寸显存缓存对照。
 
 - 2026-12-29 加入 CPU 快速通道反馈配对修正、USB 连续读数和四路色彩恢复测试，记录整块显存缓存的容量代价。
 

@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前五十八份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060 和 0080 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前五十九份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py`为 [GPL-2.0-only](../LICENSE)。0038、0039 和 0061 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -61,7 +61,8 @@
 | 0083 | percyHu1997 · [#928](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/928) · `e9aecf0b`，本仓适配 | [标准扫描收到成功回包后才改变状态](../docs/bluetooth-scan.md)，等待时后续排队数据不再单独阻止工作线程等待中断。 |
 | 0084 | 本仓库 · 延续上游 [0a3206a3](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/0a3206a3) | [USB 设备工作线程取请求时复核状态](../docs/usb-wake.md)，跳过已恢复设备的过期唤醒。保留后续休眠和失败后的恢复。 |
 | 0085 | 下游独立实现 | [解码等待期限](../docs/video-deadline.md)分开处理入队、同步回复与原生进度超时，保留固件轮询及错误路径。 |
-| 0086 | 本仓参考[上游设计 #1069](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1069) | [快速通道采样](../docs/thermal-feedback.md)在同域锁内读取 CPU 反馈与目标，锁外查表。真机调度竞争未测。 |
+| 0086 | 本仓参考[上游设计 #1069](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1069) | [快速通道采样](../docs/thermal-feedback.md)复用快速 SET 的域锁，锁外解析反馈键。真机调度竞争未测。 |
+| 0087 | stmtc233 · [#1076](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1076) · `e85cbbd1` | [桌面环调度](../docs/gpu-ring-reads.md)仅去除一次未使用的忙闲判断。未引入锁外等待或更改跟踪。 |
 
 [0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 
@@ -118,8 +119,8 @@ scripts/apply-patches
 
 ```sh
 git -C upstream diff --check
-git -C upstream diff -- boot/installer/ui/ui.c > patches/0087-installer-ui.patch
-git add patches/0087-installer-ui.patch
+git -C upstream diff -- boot/installer/ui/ui.c > patches/0088-installer-ui.patch
+git add patches/0088-installer-ui.patch
 git diff --cached --stat
 ```
 

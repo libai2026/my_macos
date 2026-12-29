@@ -209,6 +209,8 @@ jobs:
         run: tests/display/run-displayid
       - name: Replay panel rate changes and four colour units
         run: tests/display/run-panel-color
+      - name: Compare desktop and application ring reads against v1.0.1
+        run: tests/gpu/run-ring-reads
       - name: Pair fast-channel CPU feedback and targets under scheduler updates
         run: tests/power/run-feedback
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
@@ -403,6 +405,7 @@ jobs:
           check_patch 0084-usb-wake usb-wake
           check_patch 0085-video-deadline video-deadline
           check_patch 0086-thermal-feedback thermal-feedback
+          check_patch 0087-gpu-ring-reads gpu-ring-reads
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

@@ -14,7 +14,7 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.1](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c19de4b5e850b762a1ce3d471b4d2b8133ddfad8)，保留完整来源和许可。
 
-开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 58 份下游补丁。近期改动包括[CPU 调频反馈配对](docs/thermal-feedback.md)、[解码超时诊断修正](docs/video-deadline.md)、[USB 设备重复恢复修复](docs/usb-wake.md)、[GPU 空闲负载和息屏日志对照](docs/thermal.md#息屏播放日志)、[蓝牙扫描应答与线程等待](docs/bluetooth-scan.md)、[安装中断后的返回路径、重启提示和 GPU 故障记录](docs/gpu-and-installer-review.md)。安装环境构建不会重编归档中的驱动。
+开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 59 份下游补丁。近期改动包括[GPU 桌面环读取去重](docs/gpu-ring-reads.md)、[CPU 调频反馈配对](docs/thermal-feedback.md)、[解码超时诊断修正](docs/video-deadline.md)、[USB 设备重复恢复修复](docs/usb-wake.md)、[GPU 空闲负载和息屏日志对照](docs/thermal.md#息屏播放日志)、[蓝牙扫描应答与线程等待](docs/bluetooth-scan.md)、[安装中断后的返回路径、重启提示和 GPU 故障记录](docs/gpu-and-installer-review.md)。安装环境构建不会重编归档中的驱动。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
