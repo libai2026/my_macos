@@ -43,7 +43,7 @@ sh pad-thermal
 sh pad-thermal --cpu
 ```
 
-该选项在普通温度快照前执行一次 `ps -A -ww -o pcpu= -o comm=`。只汇总下表的固定分组，既不请求命令行参数，也不输出原始名称、路径或进程号。
+该选项在普通温度快照前执行一次 `ps -A -ww -o pcpu= -o rss= -o comm=`。只汇总下表的固定分组，既不请求命令行参数，也不输出原始名称、路径或进程号。
 
 | 前缀 | 匹配范围 |
 | --- | --- |
@@ -51,9 +51,15 @@ sh pad-thermal --cpu
 | `windowserver` | WindowServer，包含整个桌面的显示工作 |
 | `vtdecoder` | VTDecoderXPCService，可服务多个应用，进程内解码不在此列 |
 | `kernel` | kernel_task，不能据此推断特定驱动的耗时 |
+| `mtlcompiler` | MTLCompilerService，Metal 编译服务 |
+| `loginwindow` | loginwindow，包含登录和锁屏相关工作 |
 | `other` | 其他可见进程，包括名称不同的辅助程序 |
 
 `_processes` 为匹配数。`_cpu_pct` 取自系统的进程 CPU 估计值，100% 约为一个核心，多核工作可超过 100%。例如两条合成数据 195.7 和 10.1 合计 205.8%。未匹配时输出 0 个进程和 `unknown`，与已匹配到 0.0% 有区别。若读取失败或行不完整，整组进程数据不输出，保留可读的温度字段，退出码为 2。
+
+`mtlcompiler_max_rss_kib` 是本次采样中单个 MTLCompilerService 最大的常驻内存（KiB）。没有匹配时为 `unknown`。多个进程可能共享内存页，因此不累加。该值不能代替整个任务的峰值或独占内存。
+
+[上游 #1020 的 v1.0.1 对照](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1020#issuecomment-8172215123)记录了一次 2,207,740 KiB 的 RSS 读数，测试程序随后按预设的内存阈值停止。[#997](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/997)报告开盖后锁屏卡住时 loginwindow 持续占用一个核心。两者均来自 OPD2413。分组是为了在相同时间观察编译、锁屏和合成负载，不能据此判定某个进程导致发热。
 
 可对照正常使用和任务结束后两份读数中的 `cpu_c`、`skin_c`、`system_w` 和降频档位。进程估计可能滞后，温度也由驱动异步刷新。进程名不能证明调用关系，单次数据不能证明软件解码或线程空转。若已有结束会话的日志，还可以[核对视频拷贝量](#离线统计解码拷贝)。
 
@@ -167,6 +173,8 @@ python3 scripts/cpu-idle.py before.txt after.txt
 这项测试没有运行真实中断、调度器或充电握手，也没有重建 XNU。没有证据表明应移除 44 微秒限制或关闭充电监督。
 
 ## 已核对的代码和证据
+
+[Pad Mini #351 的更正](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/351#issuecomment-8173736414)记录了 51 分钟静置期内零条 ICC 错误。Spotlight 或 Siri 触发显示动态范围变化时出现短时突发。另在两小时的日志中，48,876 条错误中的 48,832 条与亮度提交发生在同一秒。P3 开关两种状态都有错误，未复现发热。详见[跨机型判断](gpu-and-installer-review.md#兄弟项目)。
 
 [上游在 #1022 的回复](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1022#issuecomment-8156294212)确认 CPU 118 °C 和 GPU 105 °C 是芯片降频点，机身读数来自靠近外壳的主板热敏电阻，目前只用于显示。降频档位大于零表示控制器已请求降频。维护者尚未在真机上触发 125 °C 临界保护，不能把它作为可安全运行的目标温度。
 

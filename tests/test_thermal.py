@@ -61,15 +61,15 @@ print(str(obj).lower())
 
     def test_cpu_groups_keep_paths_private_and_do_not_imply_throttling(self):
         self.service('Sm8750Thermal', {'thermal-state': 0, 'hottest-cpu-deci-c': 1050})
-        self.command('ps', '''[ "$*" = "-A -ww -o pcpu= -o comm=" ] || exit 1
+        self.command('ps', '''[ "$*" = "-A -ww -o pcpu= -o rss= -o comm=" ] || exit 1
 echo PRIVATE >&2
 cat <<'EOF'
-  195.7 /Applications/PRIVATE App/Contents/MacOS/ToDesk
-  10.1 ToDesk
-  14.2 /System/Library/PRIVATE/WindowServer
-  0.0 kernel_task
-  3.0 ToDesk Helper
-  5.0 /PRIVATE/NotToDesk
+  195.7 54288 /Applications/PRIVATE App/Contents/MacOS/ToDesk
+  10.1 4496 ToDesk
+  14.2 75632 /System/Library/PRIVATE/WindowServer
+  0.0 0 kernel_task
+  3.0 54288 ToDesk Helper
+  5.0 256 /PRIVATE/NotToDesk
 EOF''')
         got = self.sample('--cpu')
         self.assertEqual((got['todesk_processes'], got['todesk_cpu_pct']), ('2', '205.8'))
@@ -77,11 +77,41 @@ EOF''')
         self.assertEqual((got['other_processes'], got['other_cpu_pct']), ('2', '8.0'))
         self.assertEqual((got['vtdecoder_processes'], got['vtdecoder_cpu_pct']), ('0', 'unknown'))
         self.assertEqual((got['cpu_c'], got['thermal_state']), ('105.00', '0'))
+        self.assertEqual(got['mtlcompiler_max_rss_kib'], 'unknown')
+
+    def test_metal_compilers_and_loginwindow_are_separate_from_compositing(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        self.command('ps', '''echo called >> ps_calls
+cat <<'EOF'
+  2.1 100 /System/Library/PRIVATE/WindowServer
+  92.5 2207740 /PRIVATE Compiler/Contents/MacOS/MTLCompilerService
+  10.8 999999 MTLCompilerService
+  98.8 19000 /PRIVATE/loginwindow
+  0.0 9999999 MTLCompilerService Helper
+  3.1 9999999 /PRIVATE/NotMTLCompilerService
+EOF''')
+        got = self.sample('--cpu')
+        self.assertEqual((self.root / 'ps_calls').read_text().splitlines(), ['called'])
+        self.assertEqual((got['mtlcompiler_processes'], got['mtlcompiler_cpu_pct']), ('2', '103.3'))
+        self.assertEqual(got['mtlcompiler_max_rss_kib'], '2207740')
+        self.assertEqual((got['loginwindow_processes'], got['loginwindow_cpu_pct']), ('1', '98.8'))
+        self.assertEqual((got['windowserver_cpu_pct'], got['other_cpu_pct']), ('2.1', '3.1'))
+        self.command('ps', 'echo "0.0 0 MTLCompilerService"')
+        self.assertEqual(self.sample('--cpu')['mtlcompiler_max_rss_kib'], '0')
+
+    def test_bad_rss_cannot_publish_partial_compiler_totals(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        for rss in ('?', '-1', '1.5', '9007199254740992', ''):
+            with self.subTest(rss=rss):
+                self.command('ps', f'echo "40 200 MTLCompilerService"; echo "0 {rss} PRIVATE"')
+                got = self.sample('--cpu', code=2)
+                self.assertEqual(got['cpu_c'], '57.00')
+                self.assertFalse(any(k.endswith(('_cpu_pct', '_processes', '_rss_kib')) for k in got))
 
     def test_cpu_rejects_partial_samples_but_preserves_temperature(self):
         self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
-        for script in ('exit 0', 'echo "32 ToDesk"; echo PRIVATE >&2; exit 1',
-                       'echo "4.5 WindowServer"; echo "n/a PRIVATE"', 'echo "801 ToDesk"'):
+        for script in ('exit 0', 'echo "32 123 ToDesk"; echo PRIVATE >&2; exit 1',
+                       'echo "4.5 88 WindowServer"; echo "n/a PRIVATE"', 'echo "801 122 ToDesk"'):
             with self.subTest(script=script):
                 self.command('ps', script)
                 got = self.sample('--cpu', code=2)
@@ -90,7 +120,7 @@ EOF''')
 
     def test_cpu_mode_preserves_critical_trip_exit(self):
         self.service('Sm8750Thermal', {'thermal-state': 3, 'hottest-cpu-deci-c': 1250})
-        self.command('ps', 'echo "39.1 /PRIVATE/VTDecoderXPCService"')
+        self.command('ps', 'echo "39.1 100 /PRIVATE/VTDecoderXPCService"')
         got = self.sample('--cpu', code=2)
         self.assertEqual((got['vtdecoder_cpu_pct'], got['cpu_c']), ('39.1', 'unknown'))
 
