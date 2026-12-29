@@ -59,6 +59,8 @@ esac''')
     def test_interval_separates_busy_time_sleep_and_votes(self):
         self.assertEqual(self.sample(), dict(
             gpu_accounted_ms='10000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
+            gpu_awake_ms='9000', gpu_awake_busy_pct='28.48',
+            gpu_low_busy_us='100', gpu_low_submits='2',
             gpu_bursts='4', gpu_busy_us_per_submit='4087.72',
             gpu_submits='627', gpu_submits_per_s='62.70', gpu_vote_ge_967_mhz_pct='80.00',
             gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
@@ -101,10 +103,25 @@ esac''')
     def test_all_asleep_has_no_active_average(self):
         got = self.sample(FIRST.replace('0:300 ', '0:10300 '))
         self.assertEqual(got['gpu_asleep_pct'], '100.00')
+        self.assertEqual(got['gpu_awake_ms'], '0')
+        self.assertEqual(got['gpu_awake_busy_pct'], 'unknown')
         self.assertEqual(got['gpu_awake_vote_mhz'], 'unknown')
         self.assertEqual(got['gpu_busy_pct'], '0.00')
         self.assertEqual(got['gpu_bursts'], '0')
         self.assertEqual(got['gpu_busy_us_per_submit'], 'unknown')
+
+    def test_awake_busy_respects_independent_counter_windows(self):
+        last = FIRST.replace('342:2000', '342:2001').replace('0:300 ', '0:10300 ')
+        for busy, expected in ((0, '0.00'), (1000, '100.00'), (1001, 'unknown')):
+            with self.subTest(busy=busy):
+                got = self.sample(last.replace('3500000', str(3500000 + busy)), args=('--idle',))
+                self.assertEqual(got['gpu_awake_ms'], '1')
+                self.assertEqual(got['gpu_awake_busy_pct'], expected)
+
+    def test_submit_counters_are_unsigned_32_bit(self):
+        for field in ('submits 750', 'bursts 7', 'low_submits 6'):
+            self.sample(LAST.replace(field, field.split()[0] + ' 4294967296'), code=2)
+        self.assertEqual(self.sample(LAST.replace('750', '4294967295'))['gpu_submits'], '4294967172')
 
     def test_reset_missing_level_changed_table_and_bad_data(self):
         for last in (FIRST, 'none', LAST.replace('750', '0'), LAST.replace('bursts 7', 'bursts 2'), LAST.replace('3600', '1'),

@@ -75,7 +75,7 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         if (NR==2 && NF!=fields) invalid()
         fields=NF
         for (i=2; i<=10; i+=2) {
-            if (!counter($i) || $i+0<base[i]) invalid()
+            if (!counter($i) || (i>=6 && $i+0>4294967295) || $i+0<base[i]) invalid()
             delta[i]=$i-base[i]
             base[i]=$i+0
         }
@@ -100,6 +100,11 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         if (!total || delta[2]>total*1000) exit 1
         awake=total-delta[12]
         printf "gpu_accounted_ms=%.0f\ngpu_busy_pct=%.2f\ngpu_asleep_pct=%.2f\n", total, delta[2]/(10*total), 100*delta[12]/total
+        printf "gpu_awake_ms=%.0f\n", awake
+        # Busy windows and per-level whole milliseconds are sampled separately.
+        if (awake && delta[2]<=awake*1000) printf "gpu_awake_busy_pct=%.2f\n", delta[2]/(10*awake)
+        else print "gpu_awake_busy_pct=unknown"
+        printf "gpu_low_busy_us=%.0f\ngpu_low_submits=%.0f\n", delta[4], delta[10]
         printf "gpu_submits=%.0f\n", delta[6]
         printf "gpu_bursts=%.0f\n", delta[8]
         if (delta[6]) printf "gpu_busy_us_per_submit=%.2f\n", delta[2]/delta[6]
