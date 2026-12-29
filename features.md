@@ -14,6 +14,9 @@
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
 | 安装器重试与关机 · implemented | [0081–0082](docs/gpu-and-installer-review.md) 在启动安装线程前裁剪历史，Wi-Fi 与确认页按状态显示返回。重启与关机按键立即反馈。 | 模拟下载中断、查询超时、换网续装及双语按键。未做设备断电测试。 |
+| UFS 存储加速 · implemented | [0088](docs/storage-boost.md) 保留 Perf 的中断处理下限，Prime 参与时才加入。 | 八核主机回放。Prime 每次提交的锁开销待测，跨注册的旧句柄不重建下限。 |
+| 键盘释放 · implemented | [0089](docs/cover-boost.md) 跳过空报告的 CPU 和 GPU 加速请求，仍发送释放和重试。 | 模拟报告分配、HID 拒绝及重发。未测松键响应。 |
+| GPU 档位计时 · implemented | [0090](docs/gpu-residency.md) 先结算再切换，零档含恢复与设备不可用时间。 | 模拟休眠、预唤醒和恢复，未记录服务线程外的精确切换时刻。 |
 | CPU 目标与反馈配对 · implemented | [0086](docs/thermal-feedback.md) 复用快速 SET 的域锁采集快速 GET 和目标，保留反馈滞后。 | 仅实验分支。邮箱路径仍可跨提交，未测时间片取锁失败次数和真机负载。 |
 | GPU 桌面环采样 · implemented | [0087](docs/gpu-ring-reads.md) 移植 #1076 的短路判断，桌面环每次 turn 少读一组序号。 | 2304 组静态输入。未测并发时序和能耗，未改跟踪和 IFPC。 |
 | 外设与显存回放 · implemented | [同轮复核](docs/thermal-feedback.md#同轮复核)覆盖 USB 连续采样、刷新率与色彩恢复，另可选对比 TurnipMetal #36 与按实际大小缓存的分配容量。 | 不包含面板实拍同步和 GPU 实际耗电。缓存候选未合入。 |
@@ -104,6 +107,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-30 适配 #1078、#1088、#1087，增加 UFS 和温控联合回放、键盘空报告重试、GPU 周期与累计计时检查。逐笔审查增至 10 + 21 项。
 
 - 2026-12-29 复用 CPU 域锁，减少桌面环重复读取，修正 USB 通知在同轮诊断行间丢失的问题。新增混合尺寸显存缓存对照。
 

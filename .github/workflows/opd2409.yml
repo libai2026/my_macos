@@ -85,6 +85,11 @@ jobs:
           xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/panel-rate/erhai-panel-rate.c -o "$RUNNER_TEMP/panel-rate.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
           xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
+      - name: Compile the UFS submission path and MPIDR read for arm64e
+        run: |
+          git -C upstream apply --include=drivers/soc/ufs/NativeUfs.cpp --include=drivers/soc/ufs/UfsCpuQos.h \
+            "$GITHUB_WORKSPACE/patches/0088-storage-boost.patch"
+          tests/power/compile-storage
       - name: Compile the screen keyboard agent without launching it
         working-directory: upstream
         run: |
@@ -213,6 +218,10 @@ jobs:
         run: tests/gpu/run-ring-reads
       - name: Pair fast-channel CPU feedback and targets under scheduler updates
         run: tests/power/run-feedback
+      - name: Replay UFS submissions across CPU clusters and hold transitions
+        run: tests/power/run-storage
+      - name: Check keyboard and media boost requests across HID retries
+        run: tests/keyboard/run-boost
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
         run: tests/power/run-idle
       - name: Check first and last CPU idle latency holds around nested SCM calls
@@ -406,6 +415,9 @@ jobs:
           check_patch 0085-video-deadline video-deadline
           check_patch 0086-thermal-feedback thermal-feedback
           check_patch 0087-gpu-ring-reads gpu-ring-reads
+          check_patch 0088-storage-boost storage-boost
+          check_patch 0089-cover-boost cover-boost
+          check_patch 0090-gpu-residency gpu-residency
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

@@ -191,6 +191,10 @@ python3 scripts/cpu-idle.py before.txt after.txt
 
 [内核输出格式](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L640-L713)使用累积计数。缺核、计数回退、工作模式或最高配置不一致时工具退出，不输出部分结果。快照没有开机标识，计数没有回退也不能保证来自同一次开机。已验证合成输入，未验证实机格式、功耗或真实驻留时间。
 
+### 后台读写为何也可能提频
+
+[0088](storage-boost.md) 按进入 UFS 请求路径的核心判断是否为 Prime 增加存储下限。Perf 仍负责设备完成中断。后台线程可能迁核，不能仅凭进程名断定提交簇。对比同一负载时应同时看两簇频点驻留、输入加速次数、吞吐和等待时长。[0089](cover-boost.md) 让空键盘和媒体报告不再触发额外输入加速。仍有键按下的报告可能继续提频。
+
 ### 44 微秒限制来自哪里
 
 [UFS 请求](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/ufs/UfsCpuQos.h)和[超级闪充电荷泵](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/board/erhai/pump/ErhaiPumpCpuHold.h)都可以把 CPU 空闲退出延迟约束到 44 微秒。内核报告所有请求中的最小值。两个请求同时存在时，其中一个释放后仍可显示 44。SCM 调用可以临时将上限收紧到 1 微秒。充电驱动的 `charge_cpu_assertion` 则影响系统能否入睡，和这里的空闲退出延迟分开判断。
@@ -270,7 +274,7 @@ sh pad-gpu --idle
 [板级默认值](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L578-L585)是连续 4 秒没有新工作才尝试让 GPU 休眠。静置模式先静默等待 5 秒，再取相隔 10 秒的两次读数。自定义启动参数、动画或后台提交都可能延后休眠。等待结束不保证 GPU 已经休眠。两次尽量保持屏幕亮度、刷新率、应用窗口和供电条件一致。另用 `sh pad-thermal` 记录相邻时间的整机功耗和温度，记下有无卡顿或追帧。不要把两次瞬时温度之差直接归因于 GPU。
 
 - `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
-- `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。驱动也可能把恢复过程记入零档。GPU 醒着时也可能空闲，这两项不必合计为 100%。
+- `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。[0090](gpu-residency.md) 在切换前结算上一段。零档包含恢复、等待恢复锁和设备不可用的时间，不能直接当作断电时间。GPU 醒着时也可能空闲，这两项不必合计为 100%。
 - `gpu_awake_ms` 是非零档毫秒数之和。`gpu_awake_busy_pct` 用区间忙时除以非零档时间。例如 10 秒里非零档 2 秒，忙时 0.5 秒，整段忙时占比为 5%，非零档忙时占比约 25%。各档按毫秒取整，忙时按窗口单独结算。没有非零档时间或忙时超过该时间时显示 `unknown`。不能由此换算省电量。
 - `gpu_low_busy_us` 统计[结算时处于最低档的窗口忙时](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L374-L390)。`gpu_low_submits` 只统计[同一批内在低档提交的次数](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L178-L187)，不含开启新批次的首次提交。两者均为独立计数差，不能据此认定某次提交在低档执行。
 - `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各频率的增量毫秒数。bin 1 有两个 1050 MHz 档位，先逐档检查计数，再合并为一行。
