@@ -76,6 +76,25 @@ class SleepWakes(unittest.TestCase):
                          {'detach': 1, 'override_set': 1, 'unknown': 4})
         self.assertEqual(result['wake_reasons'], {'usb': 6, 'lid': 1})
 
+    def test_usb_notice_survives_entry_diagnostics_for_the_same_cycle(self):
+        detach = 'Sm8750Dwc3: USB-C detach 7 (UCSI)\n'
+        prefix = 'PRIVATE sm8750-sleep: suspend 12345'
+        llcc = prefix + ': LLCC ISLAND1 read at the entry: reserved ways 0\n'
+        start = prefix + ': CPUs down to ss3, wake on power-key cover-open usb, poll 250 ms\n'
+        gate = prefix + ': SoCCP D3 (TCSR 0x3): votes withdrawn\n'
+        rpmh = prefix + ' entry: RPMh sleep PRIVATE\n'
+        smem = prefix + ' entry smem: PRIVATE\n'
+        for before, during in [('', gate), (llcc, ''), ('', rpmh), ('', smem),
+                               (llcc, gate + rpmh + smem + smem)]:
+            result = self.read(detach + before + start + during + ROW)
+            self.assertEqual(result['usb_wakes_by_pre_sleep_notice'], {'detach': 1})
+        for before, during in [(llcc.replace('12345', '9'), ''), ('', gate.replace('12345', '9')),
+                               ('', rpmh.replace('12345', '9')), ('', smem.replace('12345', '9')),
+                               ('', prefix + ' aborted: CPUs 0x4 did not park\n'), ('', llcc),
+                               ('', prefix + ' cancelled during the park by lid\n')]:
+            result = self.read(detach + before + start + during + ROW)
+            self.assertEqual(result['usb_wakes_by_pre_sleep_notice'], {'unknown': 1})
+
     def test_named_sources_and_integer_precision(self):
         for reason in ('power-key', 'lid', 'volume-down', 'timer', 'keyboard'):
             text = ROW.replace('usb', reason).replace('2.009', '9007199254740.993').replace('ss3', 'ret')

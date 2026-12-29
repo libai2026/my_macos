@@ -169,6 +169,8 @@ python3 scripts/sleep-wakes.py sleep.log
 
 例如合成日志中三次休眠分别在 1.160 秒、26,039.351 秒和 5.320 秒后由键盘唤醒。工具给出的最短时长为 1,160 毫秒，最长为 26,039,351 毫秒，累计为 26,045,831 毫秒。这里统计的是唤醒前整个休眠周期，不能据此判断是否为误触，也不能将整段耗电归给键盘。
 
+同一次入睡可能产生多条内核日志。工具允许在 CPU 入睡行之前出现同序号的 LLCC 读数，在其后出现 SoCCP、RPMh 和多行 SMEM 诊断。此前这些行会清掉已记录的拔线通知。序号冲突、取消和中止仍会断开关联，缺少匹配的 CPU 入睡行时归入 `unknown`。
+
 [上游 #787 的 OPD2409 摘录](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787#issuecomment-8177453367)显示入睡前有 `USB-C detach 2 (UCSI)`，第 12 次休眠持续 10793 ms，最终原因为 USB。工具归入 `detach` 一次。该通知来自[设备模式对端口的观察](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h#L383-L401)，未记录通知距入睡的时长。`override_set` 包含端口状态未知时重新启用覆盖的情况。两者都不能用来确认有人插拔线缆。
 
 [内核策略回放](../tests/power/usb-wake.c)使用实际补丁序列生成的头文件，覆盖 65536 对端口状态字节、首次读取失败和中途读取失败。两次都未置连接位的 16384 对均未唤醒。开始接收外部供电、停止向外供电均能产生同一唤醒原因。该报告缺失休眠中相邻两次 PMIC 读数，不能判断触发路径，暂不改变唤醒策略。

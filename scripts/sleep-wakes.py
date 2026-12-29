@@ -12,6 +12,8 @@ import sys
 # The level counters are for the boot CPU at the selected ceiling only.
 MARK = b'sm8750-sleep: suspend '
 START = re.compile(rb'([0-9]{1,10}): CPUs down to (?:wfi|ret|cl5|ss3), wake on\b')
+LLCC = re.compile(rb'([0-9]{1,10}): LLCC ISLAND1 read at the entry: ')
+ENTRY = re.compile(rb'([0-9]{1,10})(?:: SoCCP | entry: RPMh sleep | entry smem: )')
 DETACH = re.compile(rb'Sm8750Dwc3: USB-C detach [0-9]{1,10} \(UCSI\)(?:: .*|$)')
 OVERRIDE = b'Sm8750Dwc3: USB-C port in use or not known (UCSI): VBUS/session override set'
 WAKE = re.compile(
@@ -28,7 +30,7 @@ def summarize(lines):
     durations = {}
     usb_context = Counter()
     notice = at_start = 'unknown'
-    armed = None
+    preparing = armed = None
     for line in lines:
         _, marker, tail = line.partition(MARK)
         if not marker:
@@ -38,11 +40,20 @@ def summarize(lines):
                 notice = 'override_set'
             continue
         if b'woke after' not in tail:
-            # Save the last device-mode notice only at a matching suspend
-            # boundary. A cancelled attempt must not label the next one.
+            # The kernel prints LLCC before the CPU line, then SoCCP,
+            # RPMh and possibly several SMEM lines before parking.
+            llcc = LLCC.match(tail)
+            if llcc and armed is None and preparing is None:
+                preparing = int(llcc[1])
+                continue
+            entry = ENTRY.match(tail)
+            if entry and int(entry[1]) == armed:
+                continue
             start = START.match(tail)
             armed = int(start[1]) if start else None
-            at_start, notice = notice, 'unknown'
+            at_start = notice if armed is not None and preparing in (None, armed) else 'unknown'
+            preparing = None
+            notice = 'unknown'
             continue
         match = WAKE.fullmatch(tail.rstrip())
         if not match:
@@ -66,7 +77,7 @@ def summarize(lines):
         key = reason.decode('ascii')
         if key == 'usb':
             usb_context[at_start if armed == seq else 'unknown'] += 1
-        armed = None
+        preparing = armed = None
         notice = 'unknown'
         reasons[key] += 1
         span = durations.setdefault(key, dict(shortest=ms, longest=ms, total=0))
