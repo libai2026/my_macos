@@ -1,0 +1,209 @@
+From 2fd7fb336d825c85e5b65ef7506ea410cf708a3b Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:03:06 +0800
+Subject: [PATCH] gpu: account for elapsed time before DCVS power transitions
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adapt cyq1017's 839d4afa from upstream #1087. Close the preceding
+interval before tick or recovery, use the same accounting helper for
+time in runPending and check the periodic and cumulative counters.
+
+移植上游驻留统计修复，先结算切换前档位，再将恢复处理计入零档。
+补充周期占比和重复时间戳回归，保留原有调度与电源策略。
+
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp  | 10 ++---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h    |  4 +-
+ drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp |  2 +-
+ drivers/soc/gpu/tests/opp-policy.cpp          | 43 ++++++++++++++++++-
+ 4 files changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index 35077a1c..d9c6b00a 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -248,11 +248,13 @@ void A830Dcvs::noteCeiling() {
+ uint64_t A830Dcvs::serviceTick(uint64_t now)
+ {
+     if(!initialized_)return now+ms(1000);
++    account(now);   /* The phase after recovery or tick cannot describe the preceding interval. */
+     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
+     if(recovery_ && recovery_->pending()) {
+         recovery_->runPending();
+         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+         now=env_.nowNs(env_.context);
++        account(now,true);
+     }
+     if(recovery_ && recovery_->lost()) {
+         publishThermal(false);
+@@ -288,7 +290,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         /* After a wake or a recovery the GMU runs what it was started with. */
+         const A830PerfVote acknowledged=power_->voted();
+         if(acknowledged.level!=level_ || acknowledged.bus!=bus_) {
+-            account(now);
+             bus_=acknowledged.bus;
+             __atomic_store_n(&level_,acknowledged.level,__ATOMIC_RELEASE);
+             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
+@@ -311,7 +312,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
+          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+         haveSample_=false;
+-        account(now);
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+         governor_.pause();
+         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+@@ -359,14 +359,14 @@ uint64_t A830Dcvs::readBusy()
+     return uint64_t(high2)<<32|low;
+ }
+ 
+-void A830Dcvs::account(uint64_t now)
++void A830Dcvs::account(uint64_t now,bool recovery)
+ {
+     if(now>lastAccount_) {
+         const uint64_t ns=now-lastAccount_;
+-        const uint8_t at=power_->phase()==A830PowerActive && level_<=Adreno830LevelMax?level_:0;
++        const uint8_t at=!recovery && power_->phase()==A830PowerActive && level_<=Adreno830LevelMax?level_:0;
+         residencyNs_[at]+=ns;
+         stats_.levelNs[at]+=ns;
+-        khzNs_+=khz(level_)*ns;
++        if(!recovery)khzNs_+=khz(level_)*ns;
+     }
+     lastAccount_=now;
+ }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+index 2c95ba45..4823bedc 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+@@ -129,7 +129,7 @@ private:
+     void sampleInput(uint64_t now);
+     void periodic(uint64_t now);
+     uint64_t readBusy();
+-    void account(uint64_t now);
++    void account(uint64_t now,bool recovery=false);
+ 
+     A830DcvsConfig config_{};
+     A830DcvsTable table_{};
+@@ -181,7 +181,7 @@ int adreno830_dcvs_boost(uint32_t mhz_or_level,uint32_t hold_ms);
+ /* The same with a cap in MHz for the hold (0 none; Android's launch cap 967). */
+ int adreno830_dcvs_boost_capped(uint32_t mhz_or_level,uint32_t hold_ms,uint32_t cap_mhz);
+ uint32_t adreno830_dcvs_boost_requests(void);
+-/* machdep.sm8750_gpu_busy (A830DcvsStats); false before the DCVS runs. mhz: 0 asleep, else the level's clock and how long it was voted. */
++/* machdep.sm8750_gpu_busy (A830DcvsStats); false before the DCVS runs. mhz: 0 outside an active vote (includes recovery and lost), else the voted clock. */
+ struct A830DcvsBusy {
+     uint64_t busyNs,lowBusyNs;
+     uint32_t submits,bursts,lowSubmits;
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+index 331e075c..326f001e 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
+@@ -766,7 +766,7 @@ void registerGpuBusy()
+   oid.oid_parent=&sysctl__machdep_children;oid.oid_number=OID_AUTO;
+   oid.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
+   oid.oid_name="sm8750_gpu_busy";oid.oid_handler=sysctlGpuBusy;oid.oid_fmt="A";
+-  oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level, time at each clock (0: asleep)";
++  oid.oid_descr="GPU busy time (all, at the lowest level), submissions, bursts, burst submissions at the lowest level, time at each clock (0: no active level, including recovery and device loss)";
+   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
+ }
+ void registerGpuMemory()
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index 2d4bd619..2ddb688f 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -330,7 +330,7 @@ static void testSlumberDeadlines()
+     constexpr uint64_t Ms=1000000;
+     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+     A830DcvsConfig c;
+-    c.acd=true;c.initialLevel=1;
++    c.acd=true;c.initialLevel=1;c.residencyMs=2*c.statusMs;
+     A830PowerConfig pc;
+     pc.slumber=A830SlumberFull;pc.idleMs=c.statusMs;
+     initBin2(power,recovery,dcvs,c,pc);
+@@ -353,6 +353,12 @@ static void testSlumberDeadlines()
+         gEnv.now=next;
+         next=dcvs.serviceTick(gEnv.now);
+         ++ticks;
++        if(ticks==1) {
++            // First two periods: one at the floor, then one asleep.
++            const auto &stats=dcvs.stats();
++            CHECK(stats.residency[1]==500 && stats.residency[0]==500);
++            CHECK(stats.levelNs[1]==period && stats.levelNs[0]==period);
++        }
+     }
+     std::printf("Slumber: %u timed ticks for %u periodic callbacks\n",ticks,gOps.seconds-1);
+     CHECK(ticks==5 && gOps.seconds==6 && next==entry+6*period);
+@@ -531,6 +537,35 @@ static void testScreenDeadlines()
+     }
+ }
+ 
++static void testRecoveryAccounting()
++{
++    constexpr uint64_t Ms=1000000ull;
++    GovernedDesk g;
++    const auto &ns=g.dcvs.stats().levelNs;
++    gOps.during=[](const std::string &op) {if(op=="gmuStart")gEnv.now+=3*Ms;};
++
++    // Failed slumber leaves the GPU down both before and during the restart.
++    gOps.fail["rsccSleep"]=kIOReturnTimeout;
++    CHECK(g.power.enterSlumber(A830SlumberFull)==kIOReturnTimeout);
++    CHECK(g.power.phase()==A830PowerRecovering && g.recovery.pending());
++    gEnv.now+=7*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(g.power.phase()==A830PowerActive && ns[0]==10*Ms && ns[1]==0);
++
++    // A reported HFI fault leaves the GPU active until recovery starts.
++    const uint8_t level=g.dcvs.level();
++    g.recovery.report(A830FaultHfi,0);
++    gOps.fail["gmuStart"]=kIOReturnTimeout;
++    gEnv.now+=5*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(g.recovery.lost() && ns[level]==5*Ms && ns[0]==13*Ms);
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(ns[level]==5*Ms && ns[0]==13*Ms);
++    gEnv.now+=2*Ms;
++    g.dcvs.serviceTick(gEnv.now);
++    CHECK(ns[level]==5*Ms && ns[0]==15*Ms);
++}
++
+ static void testInputPrewakeAndBoost()
+ {
+     constexpr uint64_t Ms=1000000ull;
+@@ -567,20 +602,25 @@ static void testInputPrewakeAndBoost()
+     CHECK(dcvs.level()==1);
+ 
+     // 2. Quiet past idleMs: enters full slumber; slumber must not schedule 16 ms touch polling.
++    const uint64_t activeBefore=dcvs.stats().levelNs[1];
+     gEnv.now+=600*Ms;
+     dcvs.serviceTick(gEnv.now);
++    CHECK(power.phase()==A830PowerSlumber);
++    CHECK(dcvs.stats().levelNs[1]==activeBefore+600*Ms && dcvs.stats().levelNs[0]==0);
+     gEnv.now+=600*Ms;
+     next=dcvs.serviceTick(gEnv.now);
+     CHECK(power.phase()==A830PowerSlumber);
+     CHECK(next>=gEnv.now+500*Ms);
+ 
+     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
++    const uint64_t asleepBefore=dcvs.stats().levelNs[0],lowBefore=dcvs.stats().levelNs[1];
+     const uint32_t wakesSlumber=gEnv.wakes;
+     sm8750_gpu_input_boost();
+     CHECK(gEnv.wakes==wakesSlumber+1);
+     gEnv.now+=1*Ms;
+     dcvs.serviceTick(gEnv.now);
+     CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
++    CHECK(dcvs.stats().levelNs[0]==asleepBefore+Ms && dcvs.stats().levelNs[1]==lowBefore);
+ 
+     // 4. Thermal/external ceiling still dominates touch boost.
+     adreno830_dcvs_set_ceiling(525000);
+@@ -606,6 +646,7 @@ int main()
+     testFirstSlumberCheck();
+     testSlumberBoostExpiry();
+     testScreenDeadlines();
++    testRecoveryAccounting();
+     testInputPrewakeAndBoost();
+     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
+                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "

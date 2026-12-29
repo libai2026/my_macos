@@ -85,7 +85,7 @@ case "$first" in 'busy_us '*) ;; *) unavailable ;; esac
 sleep 10 || unavailable
 last=$(sysctl -n machdep.sm8750_gpu_busy 2>/dev/null) || unavailable
 
-# Sm8750Gpu.cpp sysctlGpuBusy: level 0 is asleep, up to 16 active GMU levels.
+# Sm8750Gpu.cpp sysctlGpuBusy: level 0 includes sleep, recovery and device loss, up to 16 active GMU levels.
 # The driver updates its counters asynchronously. Normalize by the reported
 # residency interval and reject resets, mismatched tables and partial records.
 printf '%s\n%s\n' "$first" "$last" | awk '
