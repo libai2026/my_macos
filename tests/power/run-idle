@@ -16,10 +16,11 @@ import sys
 patch, = Path("kernel/patches").glob("xnu-*/sm8750/k27/0061-*-cpuidle-*.patch")
 source = patch.read_text()
 
-# Rebuild only the two host-compatible policy headers, in kernel series order.
+# Rebuild the policy headers and wake polling code, in kernel series order.
 root = patch.parents[2]
-headers = ['osfmk/arm64/sm8750_pm_policy.h', 'osfmk/arm64/sm8750_s2idle_policy.h']
-prefixes = tuple(f'diff --git a/{h} '.encode() for h in headers)
+pm_source = 'osfmk/arm64/sm8750_pm.c'
+sources = ['osfmk/arm64/sm8750_pm_policy.h', 'osfmk/arm64/sm8750_s2idle_policy.h', pm_source]
+prefixes = tuple(f'diff --git a/{h} '.encode() for h in sources)
 for name in (root / 'series').read_text().splitlines():
     if not name or name.startswith('#'):
         continue
@@ -27,8 +28,12 @@ for name in (root / 'series').read_text().splitlines():
     with file.open('rb') as lines:
         if not any(line.startswith(prefixes) for line in lines):
             continue
-    subprocess.run(['git', '-C', sys.argv[1], 'apply', *('--include=' + h for h in headers),
+    subprocess.run(['git', '-C', sys.argv[1], 'apply', *('--include=' + h for h in sources),
                     file.resolve()], check=True)
+
+pm = (Path(sys.argv[1]) / pm_source).read_text()
+_, poll = pm.split('static int\nsm8750_wake_poll(')
+(Path(sys.argv[1]) / 'wake-poll.inc').write_text('static int\nsm8750_wake_poll(' + poll.split('\n}', 1)[0] + '\n}\n')
 
 def section(start, end):
     _, body = source.split('\n+' + start)
@@ -47,5 +52,5 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
     "$here/idle.cpp" -o "$out/idle"
 "$out/idle"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
+    -I"$out" -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
 "$out/usb-wake"
