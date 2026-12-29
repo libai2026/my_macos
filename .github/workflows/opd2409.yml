@@ -207,6 +207,10 @@ jobs:
             --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate test_a830smmu
       - name: Compare DisplayID parsing and external modes after hotplug
         run: tests/display/run-displayid
+      - name: Replay panel rate changes and four colour units
+        run: tests/display/run-panel-color
+      - name: Pair fast-channel CPU feedback and targets under scheduler updates
+        run: tests/power/run-feedback
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
         run: tests/power/run-idle
       - name: Check first and last CPU idle latency holds around nested SCM calls
@@ -398,6 +402,7 @@ jobs:
           check_patch 0083-bluetooth-scan bluetooth-scan
           check_patch 0084-usb-wake usb-wake
           check_patch 0085-video-deadline video-deadline
+          check_patch 0086-thermal-feedback thermal-feedback
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
