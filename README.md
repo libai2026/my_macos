@@ -42,7 +42,7 @@ This independent community project has no affiliation with or endorsement from A
 | `preview`（默认） | 增加安装器交互测试，以及中文和英文的安装页、维护页、调整大小页和 USB 操作提示页 | 在运行页面的 Artifacts 下载 `simulated-OPD2409-12-256`，8 张模拟截图保留 7 天 |
 | `installer` | 在主分支或手动选择的 `dev/` 分支同时执行预览和 ARM64 编译，回读同次构建的镜像及四个配套归档 | 摘要记录大小和 SHA-256，不上传镜像 |
 
-Linux 组合测试和两组逐项补丁检查并行运行。预览与安装环境均等待这三项成功。详见[本轮审查与验证](docs/idle-and-display-review.md)。
+Linux 组合测试和两组逐项补丁检查并行运行。预览与安装环境均等待这三项成功。详见[视频功耗回放与相关项目审查](docs/video-power-review.md)和[待机与外屏验证](docs/idle-and-display-review.md)。
 
 开发分支在 **Run workflow** 里选择 `dev/` 开头的分支和 `installer` 模式才会编译。主分支更新补丁、上游版本或构建依赖时自动构建安装环境。只改测试和状态脚本时运行检查。拉取请求只执行检查。考虑到[原厂固件的许可范围](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/LICENSES/LicenseRef-OnePlus-C34-Stock.txt)，云端仅公开模拟截图和构建记录。
 

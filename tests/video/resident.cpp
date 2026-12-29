@@ -55,19 +55,43 @@ static void fire(uint64_t when) {
     CHECK(!locked);
 }
 
+static void checkVideoRequests(bool active) {
+    const auto &votes = gBringup.votes.mm;
+    CHECK(votes.words == model.m->mmWords());
+    for (unsigned resource : {SM8750_MM_MXC, SM8750_MM_MMCX, SM8750_MM_MM1})
+        CHECK((sm8750_mm_need(&votes, resource, SM8750_MM_VIDEO) != 0) == active);
+}
+
+static void checkVideoOff() {
+    const auto &m = *model.m;
+    // The display still needs MMCX. Check the video client's requests separately.
+    CHECK(m.mxc == 0 && m.mmcx == kMmcxNomL1 && m.mm1 == kBcmMm1Off);
+    checkVideoRequests(false);
+}
+
 int main() {
     auto &b = gBringup;
     auto &m = *model.m;
     Sm8750Video service;
     Lease first, other, rejected;
-    CHECK(first.layout.initCodec(caps::CodecId::Avc, 640, 368, 8));
+    CHECK(first.layout.initCodec(caps::CodecId::Avc, 3840, 2160, 8));
     CHECK(other.layout.initCodec(caps::CodecId::Avc, 640, 368, 8));
+    // Both decoders start with provisional demand, before their first measured window.
+    first.demand.mbpf = vload::mbpf(3840, 2160);
+    other.demand.mbpf = vload::mbpf(640, 368);
+    first.demand.decoder = other.demand.decoder = true;
+    first.demand.fps = other.demand.fps = vload::kMaximumFps;
     gIdleCall = true;
     CHECK(model.go() == kOk);
     {
         CoreHold hold;
         CHECK(!bringUp(first, 1) && !bringUp(other, 2));
+        CHECK(b.pst.oppIndex == kVideoOppCount - 1 && m.mxc > kMxcSvs && m.mm1 == kBcmMm1On);
         CHECK(!releaseLease(first) && !due && b.leaseCount() == 1);
+        CHECK(other.admitted && b.budget.cycles() == other.demand.cycles());
+        CHECK(b.pst.oppIndex == 0 && b.pst.railOppIndex == 0 && m.pllActiveL == kPllConfigL);
+        CHECK(m.mxc == kMxcSvs && m.mmcx == kMmcxNomL1 && m.mm1 == kBcmMm1On);
+        checkVideoRequests(true);
         CHECK(!releaseLease(other) && due == kIdleCollapseMs);
     }
     const auto old = due;
@@ -88,6 +112,7 @@ int main() {
     const auto started = m.nowUs();
     fire(due);
     CHECK(m.nowUs() == started && !masked && b.pst.on && due == ticks + kIdleCollapseMs);
+    checkVideoRequests(true);
     service.setPowerState(sm8750power::kOff, nullptr);
     CHECK(!due && gSystemSleeping && !masked && b.pst.on);
     fire(ticks + kIdleCollapseMs);
@@ -97,17 +122,20 @@ int main() {
     m.fw.wfi = m.fw.idle = true;
     fire(due);
     CHECK(!due && masked && b.residentCollapsed && m.allOff() && b.rep.collapses == 1);
+    checkVideoOff();
     service.setPowerState(sm8750power::kOff, nullptr);
     service.setPowerState(1, nullptr);
     CHECK(!due && b.residentCollapsed && m.allOff());
     {
         CoreHold hold;
         CHECK(!bringUp(first, 4) && !masked && b.pst.on && !b.residentCollapsed);
+        CHECK(b.pst.oppIndex == kVideoOppCount - 1 && m.mxc > kMxcSvs && m.mm1 == kBcmMm1On);
         CHECK(!releaseLease(first) && due == ticks + kIdleCollapseMs);
     }
     latch = true;
     fire(due);
     CHECK(!b.firstHfi && m.allOff() && masked && !due && !locked && m.violations.empty());
-    std::printf("video-idle: release, reopen, busy, sleep, resume, watchdog failures=%d\n", failures);
+    checkVideoOff();
+    std::printf("video-idle: downclock, release votes, reopen, busy, sleep, resume, watchdog failures=%d\n", failures);
     return failures != 0;
 }
