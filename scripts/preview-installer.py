@@ -19,11 +19,15 @@ def preview(build, output):
     output.mkdir(parents=True, exist_ok=True)
     samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
     host = next(s for s in samples if s['screen'] == 'host_busy')
+    wifi = next(s for s in samples if s['screen'] == 'wifi' and not s['connecting'])
+    confirm = next(s for s in samples if s['screen'] == 'confirm' and s['mode'] == 'install')
     layouts = next(s for s in samples if s['screen'] == 'layouts')
     dual = dict(layouts, disk_gb=256, selected='android-macos',
                 options=[dict(id='android-macos', parts=[['android', 16, 16], ['macos', 201, 64]])])
     for lang, heading in [('zh', 'macOS 安装'), ('en', 'macOS Installer')]:
         restart = '重启' if lang == 'zh' else 'Restart'
+        busy = '正在重启…' if lang == 'zh' else 'Restarting…'
+        back = '返回' if lang == 'zh' else 'Back'
         events = []
         for installed in (False, True):
             sample = next(s for s in samples if s['screen'] == 'welcome'
@@ -40,7 +44,8 @@ def preview(build, output):
                     events.append({'shot': str(build / f'{state}-{lang}.ppm')})
                     if installed:
                         events.append({'tap': '检查新版本' if lang == 'zh' else 'Check for update'})
-                    events.append({'tap': restart})
+                    events.extend([{'tap': restart}, {'tap': busy}])
+        events.extend([wifi, {'tap': back}, confirm, {'tap': back}])
         # Tap 6 and 4 on the numeric keypad, then check both labels and the outgoing action.
         events.extend([dual, {'tap': '调整大小' if lang == 'zh' else 'Adjust sizes'},
                        {'tap': [2140, 1477]}, {'tap': [1260, 1477]}, {'tap': '64 GB'}, {'tap': '153 GB'},
@@ -54,21 +59,25 @@ def preview(build, output):
                              input=''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events))
         actions = [json.loads(line) for line in run.stdout.splitlines()]
         if actions != [{'action': 'reboot'}, {'action': 'check_update'}, {'action': 'reboot'},
+                       dict(action='back'), dict(action='back'),
                        dict(action='layout', id='android-macos', region=dual['region'], sizes={'android': 64})]:
             raise ValueError(f'Unexpected {lang} installer actions: {actions}')
         # The headless frontend exits 3 when it cannot find an exact label.
-        for label in (('重试', '关机', restart) if lang == 'zh' else ('Try again', 'Power off', restart)):
-            probe = json.dumps(host) + '\n' + json.dumps({'tap': label}, ensure_ascii=False) + '\n'
+        blocked = ('重试', '关机', restart) if lang == 'zh' else ('Try again', 'Power off', restart)
+        absent = [(host, label) for label in blocked]
+        absent.extend((dict(page, can_back=False), back) for page in (wifi, confirm))
+        for page, label in absent:
+            probe = json.dumps(page) + '\n' + json.dumps({'tap': label}, ensure_ascii=False) + '\n'
             result = subprocess.run(command, input=probe, text=True, capture_output=True)
             if result.returncode != 3 or f'no label "{label}"' not in result.stderr:
-                raise RuntimeError(f'Expected no {label!r} on the USB notice: {result.stderr}')
+                raise RuntimeError(f"Expected no {label!r} on {page['screen']}: {result.stderr}")
         for state in ('welcome', 'maintenance', 'sizes', 'host'):
             with Image.open(build / f'{state}-{lang}.ppm') as image:
                 dark, light = image.convert('L').getextrema()
                 if image.size != (3392, 2400) or dark == light:
                     raise ValueError(f'Empty or unexpected {state} frame')
                 image.save(output / f'simulated-OPD2409-{state}-{lang}.png')
-    print('Verified 3 model labels, welcome restarts, 64/153 GiB sizing and the USB notice in both languages.')
+    print('Verified 3 model labels, restart feedback, retry navigation, 64/153 GiB sizing and the USB notice in both languages.')
 
 
 if __name__ == '__main__':
