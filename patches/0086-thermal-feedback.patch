@@ -1,0 +1,60 @@
+From e661e0759529628832eb24fa6b4965cec23e5a0f Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:33:11 +0800
+Subject: [PATCH] thermal: pair fast-channel feedback with the sampled CPU
+ target
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+调度器可能在反馈读取后、目标读取前提交新档位。用同一域的锁配对
+两次读取，解锁后再查表，保留真实反馈滞后和邮箱路径。
+
+A scheduler commit between the level read and the target load could
+pair old feedback with a new request and skew boost sample counts.
+Use the domain writer lock for the fast read and target only. Look up
+the key outside the lock. Preserve firmware lag and mailbox semantics.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/thermal/Sm8750Thermal.cpp | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
+index 253f6169..d808d765 100644
+--- a/drivers/soc/thermal/Sm8750Thermal.cpp
++++ b/drivers/soc/thermal/Sm8750Thermal.cpp
+@@ -497,18 +497,28 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+ 
+     int current = -1;
+     int readStatus = 0;
++    const auto target = [&] {
++        return (schedState.fcSet[d].ready() && dom.canSet)
++            ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED) : ceiling;
++    };
++    unsigned publishedTarget;
+     if (fcGet[d].ready()) {
+-        if (!scmi::fastLevelGet(fcGet[d], dom, current)) readStatus = -2;
++        uint32_t key;
++        {
++            // A scheduler commit after the feedback read belongs to the next sample.
++            FcGuard guard(schedState.fcLock[d]);
++            key = fcGet[d].readKey();
++            publishedTarget = target();
++        }
++        current = scmi::indexOfKey(dom, key);
+     } else {
+         readStatus = scmi::levelGet(channel, dom, d, current);
+-        if (!readStatus && current < 0) readStatus = -2;
++        publishedTarget = target();
+     }
++    if (!readStatus && current < 0) readStatus = -2;
+     if (!status) status = readStatus;
+     residencyLevel[d] = (!status && current >= 0) ? current : -1;
+ 
+-    const unsigned publishedTarget = (schedState.fcSet[d].ready() && dom.canSet)
+-        ? __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)
+-        : ceiling;
+     if (!status && current == int(dom.count - 1) && publishedTarget == dom.count - 1) ++boostSamples[d];
+ 
+     char name[48];
