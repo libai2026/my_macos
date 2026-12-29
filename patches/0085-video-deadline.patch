@@ -1,0 +1,43 @@
+From 4f4ae18834f528c612e73c08fe79bcf39c9192a1 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:34:28 +0800
+Subject: [PATCH] video: count decoder IRQ timeouts only at the native deadline
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+解码线程按最早的期限等待。提前到期的入队或同步回复仍检查固件，
+不再累加解码中断超时。保留原有错误处理、等待时间和相同期限的判定。
+
+A held frame's admission or synchronous reply can expire before the
+native progress deadline. Keep polling HFI once on this early timeout,
+but do not charge it to the decoder IRQ count or report a progress timeout.
+Keep ties on the native path, and preserve poll errors and actual waits.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/vt/Sm8750VideoVTHost.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/soc/video/vt/Sm8750VideoVTHost.cpp b/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
+index 3db8e77e..c963d40c 100644
+--- a/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
++++ b/drivers/soc/video/vt/Sm8750VideoVTHost.cpp
+@@ -653,13 +653,14 @@ void worker(void *arg,wait_result_t){
+     const int waited=sm8750_video_native_wait(seen,deadlineUs);
+     if(waited==1||waited==2)++s->workerWakeups;
+     if((waited==2||waited==3)&&nativeDeadlineUs!=UINT64_MAX&&!guestWaiting&&sm8750_video_native_irq_count()==irqBefore){
+-      ++s->irqMissed;
+-      IOLog("Sm8750VideoVT: progress timeout without decoder IRQ, polling HFI queue (session %u missed %llu irqs %llu)\n",
+-            s->native,(unsigned long long)s->irqMissed,(unsigned long long)irqBefore);
+       if(deadlineUs<nativeDeadlineUs){
+         // Admission/sync timeout fired before nativeDeadlineUs: still poll HFI once.
+         const int rc=sm8750_video_native_poll(s->native,&s->frame);
+         if(rc<0){failure(s,70,rc);break;}
++      }else{
++        ++s->irqMissed;
++        IOLog("Sm8750VideoVT: progress timeout without decoder IRQ, polling HFI queue (session %u missed %llu irqs %llu)\n",
++              s->native,(unsigned long long)s->irqMissed,(unsigned long long)irqBefore);
+       }
+     }
+   }
