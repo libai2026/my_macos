@@ -177,6 +177,8 @@ jobs:
         run: tests/video/run-waits
       - name: Replay runtime IRQ requests and GX access refusals
         run: tests/gpu/run-irq
+      - name: Replay USB device wake requests during hardware restore
+        run: tests/usb/run-sleep
       - name: Replay Bluetooth worker decisions with queued replies and a parked RX tail
         run: tests/bluetooth/run-worker
       - name: Replay video cadence and the transition to animation under ASan and UBSan
@@ -222,6 +224,8 @@ jobs:
           suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
           tests = {case['name']: case for case in suite}
           for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-idle', 'usb-sleep',
+                       'usb-host-session', 'usb-host-lpm-ucsi', 'usb-host-port-notification',
+                       'audio-playback', 'audio-recovery',
                        'wifi-pcie-sleep', 'ufs-sleep-clocks', 'ufs-async-queue', 'ufs-auto-hibern8',
                        'pump-cpu-hold', 'power-charge', 'kernel-ipcc-s2idle',
                        'kernel-pdc-wake', 'kernel-rpmh-cache',
@@ -390,6 +394,7 @@ jobs:
           check_patch 0063-video-encoder-reply video-reply
           check_patch 0080-gpu-fault-ring gpu-and-installer-review
           check_patch 0083-bluetooth-scan bluetooth-scan
+          check_patch 0084-usb-wake usb-wake
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

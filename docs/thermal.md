@@ -100,6 +100,21 @@ sh pad-thermal --bluetooth
 
 [补丁 0038 的模拟测试](gpu-slumber.md)中，GPU 入睡后发生一次限频变化，五秒内定时调用服务线程的次数从 9 次降到 5 次。启用屏幕休眠规则时仍按原时序检查亮屏。这里统计的是线程调度，不能据此推算平板深睡次数、温度或续航，也没有验证播放视频时的高频问题。
 
+## 息屏播放日志
+
+[scripts/screen-off.py](../scripts/screen-off.py) 只读已有文本。使用与 [#657](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/657) 相同的摘录格式，从关屏开始，到首次亮屏或该次启动内最后一条观测结束。示例省略了应用名和其他内容。
+
+```text
+21:42:33 pmset Display is turned off
+21:42:45.737 kernel (Sm8750Gpu) gpu wake after 3760 ms asleep
+21:43:06.773 kernel (Sm8750Gpu) gpu idle -> slumber after 4000 ms quiet
+21:43:08.932 end of excerpt
+```
+
+保存为 `excerpt.txt`，执行 `python3 scripts/screen-off.py excerpt.txt`。每行使用同一天的时分秒，可带 1 至 6 位小数。跨午夜时每行都加日期，例如 `2026-12-29 23:59:59.990`。工具不直接解析完整的 macOS 日志归档。乱序、重复关屏、出现 `kern.boottime`、亮屏后还有记录或时间格式不一致会退出 2。
+
+示例的 `observed_ms` 为 35932，关屏记录只有秒精度。最近一次 GPU 事件为 `slumber`，距末条记录 2159 ms。若随后出现 `wake`，间隔改从该次唤醒算起。没有事件时两项为 `null`。末行若为 `pmset Display is turned on`，则 `end` 为 `display_on`，否则为 `last_record`。只输出时长、次数与事件类别。末条日志可能早于故障，GPU 休眠也不等同于系统深睡。
+
 ## 待机前后对照
 
 仅在已经运行项目版 macOS、设备温度正常时使用。拔掉不需要的外设，执行一次命令。看到提示后正常锁屏，下次主动唤醒并解锁后，回到原终端按回车。脚本只读两次 `machdep.sm8750_sleep`，中间等键盘输入，不设置定时唤醒，不阻止系统休眠，也不保存日志。重启或关闭终端会结束这次对照。
@@ -247,6 +262,8 @@ sh pad-gpu --idle
 
 - `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
 - `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。驱动也可能把恢复过程记入零档。GPU 醒着时也可能空闲，这两项不必合计为 100%。
+- `gpu_awake_ms` 是非零档毫秒数之和。`gpu_awake_busy_pct` 用区间忙时除以非零档时间。例如 10 秒里非零档 2 秒，忙时 0.5 秒，整段忙时占比为 5%，非零档忙时占比约 25%。各档按毫秒取整，忙时按窗口单独结算。没有非零档时间或忙时超过该时间时显示 `unknown`。不能由此换算省电量。
+- `gpu_low_busy_us` 统计[结算时处于最低档的窗口忙时](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L374-L390)。`gpu_low_submits` 只统计[同一批内在低档提交的次数](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L178-L187)，不含开启新批次的首次提交。两者均为独立计数差，不能据此认定某次提交在低档执行。
 - `gpu_awake_vote_mhz` 按各非零档位的驻留时长加权，只说明驱动请求的频率。全程休眠时显示 `unknown`。`gpu_vote_*_mhz_ms` 列出各频率的增量毫秒数。bin 1 有两个 1050 MHz 档位，先逐档检查计数，再合并为一行。
 - `gpu_vote_ge_967_mhz_pct` 是请求至少 967 MHz 的时间占全部计入时间的百分比，含休眠时间。967 MHz 仅用于与 #929 对照。最高档低于该值时结果恒为零。
 - `gpu_submits` 是提交次数，`gpu_submits_per_s` 按计入时长换算为每秒提交次数。多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
