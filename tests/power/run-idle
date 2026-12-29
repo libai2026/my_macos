@@ -46,3 +46,6 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
     -I"$out" -I"$out/osfmk/arm64" -Idrivers/soc/ufs -Idrivers/board/erhai/pump -Idrivers/soc/power \
     "$here/idle.cpp" -o "$out/idle"
 "$out/idle"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
+"$out/usb-wake"

@@ -11,6 +11,9 @@ import sys
 # XNU v1.0.0, arm64-drain-IPCC-doorbell-in-s2idle-without-waking-and-count.
 # The level counters are for the boot CPU at the selected ceiling only.
 MARK = b'sm8750-sleep: suspend '
+START = re.compile(rb'([0-9]{1,10}): CPUs down to (?:wfi|ret|cl5|ss3), wake on\b')
+DETACH = re.compile(rb'Sm8750Dwc3: USB-C detach [0-9]{1,10} \(UCSI\)(?:: .*|$)')
+OVERRIDE = b'Sm8750Dwc3: USB-C port in use or not known (UCSI): VBUS/session override set'
 WAKE = re.compile(
     rb'([0-9]{1,10}): woke after ([0-9]{1,17})\.([0-9]{3}) s by '
     rb'(power-key|lid|usb|volume-down|timer|keyboard|interrupt ([0-9]{1,10})); '
@@ -23,9 +26,23 @@ def summarize(lines):
     reasons, irqs, activity = Counter(), Counter(), Counter()
     levels = {}
     durations = {}
+    usb_context = Counter()
+    notice = at_start = 'unknown'
+    armed = None
     for line in lines:
         _, marker, tail = line.partition(MARK)
-        if not marker or b'woke after' not in tail:
+        if not marker:
+            if DETACH.search(line.rstrip()):
+                notice = 'detach'
+            elif OVERRIDE in line:
+                notice = 'override_set'
+            continue
+        if b'woke after' not in tail:
+            # Save the last device-mode notice only at a matching suspend
+            # boundary. A cancelled attempt must not label the next one.
+            start = START.match(tail)
+            armed = int(start[1]) if start else None
+            at_start, notice = notice, 'unknown'
             continue
         match = WAKE.fullmatch(tail.rstrip())
         if not match:
@@ -47,6 +64,10 @@ def summarize(lines):
             irqs[int(irq)] += 1
             reason = b'irq'
         key = reason.decode('ascii')
+        if key == 'usb':
+            usb_context[at_start if armed == seq else 'unknown'] += 1
+        armed = None
+        notice = 'unknown'
         reasons[key] += 1
         span = durations.setdefault(key, dict(shortest=ms, longest=ms, total=0))
         span['shortest'] = min(span['shortest'], ms)
@@ -59,6 +80,7 @@ def summarize(lines):
     if not completed:
         raise ValueError('no completed SM8750 wake summaries')
     return dict(completed=completed, sequence_gaps=gaps, wake_reasons=reasons, wake_irqs=irqs,
+                usb_wakes_by_pre_sleep_notice=usb_context,
                 sleep_ms_by_wake_reason=durations, sleep_activity=activity, by_level_limit=levels)
 
 

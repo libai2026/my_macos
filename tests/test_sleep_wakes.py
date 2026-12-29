@@ -57,6 +57,25 @@ class SleepWakes(unittest.TestCase):
         })
         self.assertEqual(report['wake_irqs'], {'274': 1, '275': 1})
 
+    def test_usb_notices_are_bound_to_one_matching_suspend(self):
+        detach = 'PRIVATE Sm8750Dwc3: USB-C detach 2 (UCSI)\n'
+        active = ('Sm8750Dwc3: USB-C port in use or not known (UCSI): '
+                  'VBUS/session override set\n')
+        start = 'sm8750-sleep: suspend 12345: CPUs down to ss3, wake on power-key cover-open usb, poll 250 ms\n'
+        wake = ROW.replace('2.009', '10.793')
+        report = self.read(detach + start + wake)
+        self.assertEqual(report['usb_wakes_by_pre_sleep_notice'], {'detach': 1})
+        self.assertEqual(report['sleep_ms_by_wake_reason']['usb']['total'], 10793)
+        traces = (detach + active + start + wake, detach + start + active + wake, detach + wake,
+                  detach + start.replace('12345', '99') + wake, detach + start + start + wake,
+                  detach + 'sm8750-sleep: suspend 12345 cancelled by lid\n' + start + wake,
+                  start + wake.replace('usb', 'lid'))
+        data = ''.join(trace.replace('12345', str(i)) for i, trace in enumerate(traces, 1))
+        result = self.read(data, file=True)
+        self.assertEqual(result['usb_wakes_by_pre_sleep_notice'],
+                         {'detach': 1, 'override_set': 1, 'unknown': 4})
+        self.assertEqual(result['wake_reasons'], {'usb': 6, 'lid': 1})
+
     def test_named_sources_and_integer_precision(self):
         for reason in ('power-key', 'lid', 'volume-down', 'timer', 'keyboard'):
             text = ROW.replace('usb', reason).replace('2.009', '9007199254740.993').replace('ss3', 'ret')
