@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Optional review of TurnipMetal #36, isolated from the pinned build input.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+python3 - "${1:?provide a local TurnipMetal Git checkout containing both commits}" "$out" <<'PY'
+from pathlib import Path
+import subprocess, sys
+repo, out = sys.argv[1:]
+for name, rev in [('stock', '20f51840c8c2849e208c6e60def9065c5ec51d14'),
+                  ('candidate', '8ed778f84842414fe20bf2c34272147c1e1c0501')]:
+    def source(file):
+        return subprocess.check_output(['git', '--no-replace-objects', '-C', repo, 'show',
+                                        rev + ':backend/' + file], text=True)
+
+    def cut(text, start, end):
+        a = text.index(start)
+        return text[a:text.index(end, a)]
+
+    header, memory = source('adreno.h'), source('memory.cc')
+    structures = cut(header, 'enum class Storage', 'bool allocate(')
+    constants = cut(memory, 'constexpr VkDeviceSize blockBytes', 'static ')
+    helpers = ''
+    if name == 'candidate':
+        structures += cut(source('device.h'), 'struct WholeBlock {', 'struct Pool {')
+        helpers = cut(memory, 'static void destroyWhole', 'static kern_return_t create')
+        helpers += cut(memory, 'void trim(', 'Purgeable setPurgeable')
+    # Only run the whole-allocation path. Fail if the suballocator is reached.
+    body = cut(memory, 'bool allocate(Device', '    Pool &pool = allocation.block')
+    root = Path(out) / name
+    root.mkdir()
+    (root / 'types.inc').write_text(structures + constants)
+    (root / 'backend.inc').write_text(helpers + body + '    std::abort();\n}\n')
+PY
+for variant in stock candidate; do
+    flags=()
+    if [[ $variant == candidate ]]; then flags=(-DCANDIDATE); fi
+    c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        "${flags[@]}" -I"$out/$variant" "$here/whole-cache.cpp" -o "$out/$variant/test"
+    "$out/$variant/test"
+done
