@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+cd "$here/../../upstream"
+python3 - "$out" <<'PY'
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+ufs = Path('drivers/soc/ufs')
+native = (ufs / 'NativeUfs.cpp').read_text()
+thermal = Path('drivers/soc/thermal/Sm8750Thermal.cpp').read_text()
+callbacks = [s for s in thermal.splitlines() if s.startswith('extern "C" void sm8750_cpu_storage_')]
+(out / 'callbacks.inc').write_text('\n'.join(callbacks))
+# Compile the production submission path, substituting only the CPU register.
+_, begin = native.split('static void hostCpuQosBegin (void)\n{')
+begin = begin.split('\n}', 1)[0].replace('__builtin_arm_rsr64 ("MPIDR_EL1")', 'mpidr')
+(out / 'begin.inc').write_text(begin)
+start = native.index('  int hold (uint32_t limitUs) {', native.index('struct XnuCpuQosPort'))
+(out / 'port.inc').write_text(native[start:native.index('  bool wanted ()', start)])
+# Stop the timer after observing zero in flight but before clearing the old handle.
+qos = (ufs / 'UfsCpuQos.h').read_text()
+left, right = qos.split('      ufsCpuQosGiveLocked (port, q);')
+(out / 'qos.h').write_text(left + '      port.beforeGive();\n      ufsCpuQosGiveLocked (port, q);' + right)
+PY
+c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -Idrivers/soc/thermal -Idrivers/common/include "$here/storage.cpp" -o "$out/test"
+"$out/test"

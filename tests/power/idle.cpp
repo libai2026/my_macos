@@ -29,6 +29,7 @@ struct ClockPort {
     void release(int handle) { sm8750_cpuidle_latency_release(handle); }
     uint64_t now() const { return time; }
     uint64_t ticks(uint32_t us) const { return us; }
+    void boostPrime() { assert(false); } // This fixture submits only on Perf.
     bool wanted() const { return true; }
     void arm(uint64_t delay) { assert(delay); deadline = time + delay; }
     void cancel() { deadline = 0; }
@@ -104,7 +105,7 @@ void overlap(bool pumpFirst, bool releasePumpFirst, bool sleep) {
         pump.sync(port, CpuLatencyHold::shouldHold(true, false, state, PumpWant::Svooc));
     };
     if (pumpFirst) setPump(PumpStatus::Running);
-    ufsCpuQosBegin(port, ufs);
+    ufsCpuQosBegin(port, ufs, false);
     if (!pumpFirst) setPump(PumpStatus::Running);
     assert(pump.active() && ufs.handle >= 0 && pump.handle != ufs.handle);
     expectLimit(44, 2);
@@ -119,7 +120,7 @@ void overlap(bool pumpFirst, bool releasePumpFirst, bool sleep) {
     assert(port.deadline == 11500);
     // Another burst ends 2 ms later, before the first timer fires.
     port.time += 2000;
-    ufsCpuQosBegin(port, ufs);
+    ufsCpuQosBegin(port, ufs, false);
     ufsCpuQosEnd(port, ufs);
     assert(port.deadline == 11500 && ufs.holds == 1);
     port.time = port.deadline;
@@ -155,7 +156,7 @@ void fullTable() {
     CpuLatencyHold pump;
     int holds[SM8750_LATENCY_SLOTS];
     for (auto &handle : holds) handle = port.hold(129);
-    ufsCpuQosBegin(port, ufs);
+    ufsCpuQosBegin(port, ufs, false);
     pump.sync(port, true);
     ufsCpuQosEnd(port, ufs);
     assert(!pump.active() && ufs.handle < 0 && !port.deadline);

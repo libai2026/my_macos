@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Compile the real MPIDR read on a macOS runner, without executing kernel code.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+python3 - >"$out/entry.cpp" <<'PY'
+from pathlib import Path
+text = Path('drivers/soc/ufs/NativeUfs.cpp').read_text()
+_, code = text.split('static void hostCpuQosBegin (void)\n{')
+print('''#include "UfsCpuQos.h"
+struct Port {
+    void lock();
+    void unlock();
+    bool wanted();
+    int hold(uint32_t);
+    uint64_t now();
+    void boostPrime();
+};
+extern void *gCpuQosLock;
+extern Port gCpuQosPort;
+extern UfsCpuQos gCpuQos;
+void hostCpuQosBegin(void) {''' + code.split('\n}', 1)[0] + '\n}')
+PY
+xcrun clang++ -target arm64e-apple-macos14.0 -O2 -std=c++17 -Wall -Wextra -Werror \
+    -Idrivers/soc/ufs -c "$out/entry.cpp" -o "$out/entry.o"
