@@ -40,3 +40,9 @@ WifiAssoc.h:603–619 每条命令分别携带一个流量标识和队列地址�
 ## 来源与许可 / Sources and licensing
 
 原作者 lester2pastm，[0e1b3be9](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/0e1b3be9d3a44cc71614c212858d3814f267e209)。两个文件沿用 BSD-2-Clause-Patent。
+
+## 2026-12-31 复核跨频切换
+
+[#1136 新增的 OPD2409 记录](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1136#issuecomment-8225256403)来自 16+512、v1.1.0，在 5 GHz WPA2 网络下记录到 8 次无线固件崩溃，8 次断言一致。一次同会话对照中，AWDL 从 5745 MHz 切至 2437 MHz 后运行了近 4 分钟，反向切回后约 2 秒崩溃。8 次相同断言不代表做过 8 组双向对照。
+
+对照应分别记录切换方向、固件重启原因及切换前后时间。现有主机队列回放无法模拟无线固件，缺乏依据将错误归因于队列位置或链路省电。本轮未调整无线策略。
