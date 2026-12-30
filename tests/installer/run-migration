@@ -141,3 +141,25 @@ python3 tests/boot/test_boot_compose.py -v \
     Compose.test_a_hooked_image_is_kept_only_when_hooking_it_again_changes_nothing \
     Compose.test_v2_boot_and_avb_seal_round_trip
 python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+
+echo "Installer candidate with downstream 0029"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0029-esp-resume.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_bad_tablet_journal_cannot_restart_or_skip_writes \
+    TabletFlows.test_completed_boot_and_repeated_region_change \
+    TabletFlows.test_unmount_error_does_not_mean_a_missing_esp \
+    TabletFlows.test_before_format_restart_checks_the_end_and_mapping_of_the_esp \
+    TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+    TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+    TabletFlows.test_the_fat_is_repaired_once_before_the_first_write \
+    TabletFlows.test_a_stop_after_every_write_resumes \
+    TabletFlows.test_a_stopped_reinstall_of_macos_carries_on \
+    TabletFlows.test_another_layout_stopped_before_its_esp_can_still_go_back \
+    TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
+    TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others \
+    TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on \
+    TabletFlows.test_a_stop_before_the_mark_resumes_with_it \
+    TabletFlows.test_an_esp_that_turns_read_only_says_why \
+    TabletFlows.test_resume_checks_gpt_before_using_saved_state \
+    TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
+    Protocol.test_resume_after_assemble_completed_when_esp_files_fail

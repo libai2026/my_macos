@@ -1,0 +1,465 @@
+From d1c470723fbb490fab0b58acdb29d8ac10c9aa4c Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:19:21 +0800
+Subject: [PATCH] installer: validate tablet progress and ESP access before
+ resuming
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+完成 v1.1.0 隔离候选 0029。共用实际安装顺序，拒绝损坏记录、
+错误的已完成启动步骤和无法确认全零的未挂载分区。同步后复查
+可写状态，保留找回的非空文件。覆盖重复断电和正常重试。
+
+Port 0029 to the isolated v1.1.0 installer. Validate journal order and
+completed boot state before skipping writes. Check the entire mapped
+ESP before accepting a pre-format reset. Check writeability after sync,
+keep nonempty recovered files and replay interrupted retries.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 125 ++++++++++++++++++++++++++++++-
+ tools/installer/tablet.py      | 130 ++++++++++++++++++++++++++-------
+ 2 files changed, 228 insertions(+), 27 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index ca94f0fc..225b6d9c 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -139,9 +139,9 @@ class Tablet:
+             (node / 'size').write_text(f'{p.size // 512}\n')
+             device = self.root / f'dev/sda{p.number}'
+             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+                 with device.open('ab') as stream:
+-                    stream.truncate(min(p.size, 64 << 20))
++                    stream.truncate(p.size if p.name == 'macos_esp' else min(p.size, 64 << 20))
+         for name in main.TRIPLET:
+             node = block / name
+             node.mkdir()
+             number = BOOT_PARTN.get(name)
+@@ -252,8 +252,10 @@ class FakeShell(LocalSerial):
+             if point.is_symlink():
+                 point.unlink()
+             return ''
+         if words[0] == 'mkfs.fat':
++            with self.path(words[-1]).open('r+b') as disk:
++                disk.write(b'formatted')
+             store = self.esp_store(words[-1])
+             shutil.rmtree(store, ignore_errors=True)
+             store.mkdir()
+             t.format_command = words
+@@ -662,8 +664,124 @@ class TabletFlows(unittest.TestCase):
+         app.run_actions = stopping
+         with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
+             app.run()
+ 
++    def test_unreadable_esp_after_installing_over_linux_is_not_reformatted(self):
++        t = self.tablet(host.original_table())
++        first = self.installer(t, 'install', 'android-macos')
++        self.stop_after(first, 'flash:macos_nvram')
++        self.assertEqual(self.boot_a(t), self.android_boot)
++        before = self.esp_files(t)
++        t.events.clear()
++        again = self.installer(t, 'install', 'android-macos', run=1)
++        simple = again.channel.simple
++
++        def fail_mount(command, data):
++            if command.startswith('mount -t vfat -o ro '):
++                raise RuntimeError('mount failed')
++            return simple(command, data)
++
++        again.channel.simple = fail_mount
++        with self.assertRaisesRegex(ValueError, 'unreadable ESP'), contextlib.redirect_stdout(self.log):
++            again.run()
++        self.assertFalse(t.events)
++        self.assertFalse(any('--setrw' in c for c in again.channel.commands))
++        self.assertEqual(self.esp_files(t), before)
++
++    def test_esp_checks_writable_mount_before_use_and_after_sync(self):
++        t, _ = self.install('android-macos')
++        app = self.installer(t, 'update')
++        with contextlib.redirect_stdout(self.log):
++            app.connect()
++            for flags in ((os.ST_RDONLY,), (0, os.ST_RDONLY)):
++                app.channel.commands.clear()
++                stats = [types.SimpleNamespace(f_flag=flag) for flag in flags]
++                entered = False
++                with self.subTest(flags=flags), mock.patch.object(tablet.os, 'statvfs', side_effect=stats):
++                    with self.assertRaisesRegex(RuntimeError, 'read-only'), app.esp(write=True):
++                        entered = True
++                    self.assertEqual(entered, not flags[0])
++                    self.assertTrue(any('mount -t vfat -w ' in c for c in app.channel.commands))
++                    if entered:
++                        self.assertEqual(app.channel.commands[-3], 'sync')
++                        self.assertTrue(app.channel.commands[-2].startswith('dmesg '))
++                    self.assertEqual(app.channel.commands[-1], 'umount ' + tablet.ESP_MOUNT)
++                    self.assertFalse(app.path(tablet.ESP_MOUNT).is_symlink())
++
++    def test_bad_tablet_journal_cannot_restart_or_skip_writes(self):
++        t = self.tablet()
++        first = self.installer(t, 'install', 'android-macos')
++        self.stop_after(first, 'format:macos_esp')
++        path = first.channel.esp_store(first.esp_device(t.table)) / tablet.STATE
++        record = json.loads(path.read_bytes())
++        prefix = ['table:gpt', 'format:macos_esp', 'erase:userdata', 'erase:metadata', 'flash:macos_nvram']
++        env, assemble, files, boot = 'environment:macos_esp', 'assemble:macos', 'files:macos_esp', 'boot:boot_a'
++        changes = [dict(serial='OTHER'), dict(mode='update'), dict(esp=False), dict(layout='android-linux-macos'),
++                   dict(table={}), dict(region=[]), dict(keep_android_linux=True), dict(debug_channel='false')]
++        changes += [dict(completed=steps) for steps in ('table:gpt', [], prefix[1:], prefix[:2] * 2,
++                                                        prefix + [files], prefix + [assemble, files],
++                                                        prefix + [env, boot], prefix + [boot, boot])]
++        cases = [json.dumps(dict(record, **change)).encode() for change in changes]
++        record['table']['parts'][-1]['guid'] = 'OTHER'
++        for i, data in enumerate([*cases, json.dumps(record).encode(), b'{', b'[]', b'null', b'\xff']):
++            with self.subTest(index=i):
++                path.write_bytes(data)
++                self.refuse_boot_input(t, 'install', 'installation state', i)
++        path.unlink()
++        path.mkdir()
++        self.refuse_boot_input(t, 'install', 'installation state', 'dir')
++
++    def test_completed_boot_and_repeated_region_change(self):
++        t = self.tablet()
++        first = self.installer(t, 'install', 'android-macos')
++        first.mark_boot = mock.Mock(side_effect=Stop)
++        with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
++            first.run()
++        boot = t.root / 'dev/disk/by-partlabel/boot_a'
++        completed = boot.read_bytes()
++        boot.write_bytes(self.android_boot)
++        self.refuse_boot_input(t, 'install', 'Completed boot step', 1)
++        boot.write_bytes(completed)
++        again = self.installer(t, 'install', 'android-macos', region='en_GB', run=2)
++        self.stop_after(again, 'assemble:macos')
++        self.assertEqual(json.loads(t.esp()[tablet.STATE])['completed'][-2:], ['boot:boot_a', 'environment:macos_esp'])
++        self.run_installer(self.installer(t, 'install', 'android-macos', region='en_GB', run=3))
++        self.assertFalse(any(e[0] in ('table', 'format', 'erase', 'flash') for e in t.events))
++        self.check_installed(t, 'android-macos')
++
++    def test_unmount_error_does_not_mean_a_missing_esp(self):
++        t, _ = self.install('android-macos')
++        app = self.installer(t, 'install', 'android-macos', run=1)
++        simple = app.channel.simple
++
++        def fail(command, data):
++            result = simple(command, data)
++            if command.startswith('umount '):
++                raise RuntimeError('cannot unmount')
++            return result
++
++        app.channel.simple = fail
++        t.events.clear()
++        with self.assertRaisesRegex(RuntimeError, 'cannot unmount'), contextlib.redirect_stdout(self.log):
++            app.run()
++        self.assertFalse(t.events)
++        self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++
++    def test_before_format_restart_checks_the_end_and_mapping_of_the_esp(self):
++        t = self.tablet()
++        self.stop_after(self.installer(t, 'install', 'android-macos'), 'table:gpt')
++        part = t.table.part('macos_esp')
++        disk = t.root / f'dev/sda{part.number}'
++        with disk.open('r+b') as stream:
++            stream.seek(part.size - 1)
++            stream.write(b'X')
++        self.refuse_boot_input(t, 'install', 'unreadable ESP', 1)
++        with disk.open('wb') as stream:
++            stream.truncate(part.size - 1)
++        self.refuse_boot_input(t, 'install', 'unreadable ESP', 2)
++        (t.root / f'sys/class/block/sda{part.number}/start').write_text('0')
++        self.refuse_boot_input(t, 'install', 'Kernel partition differs', 3)
++
+     def test_a_stop_after_every_write_resumes(self):
+         layout = 'android-linux-macos'
+         reference, _ = self.install(layout, self.tablet(name='reference'))
+         app = self.installer(self.tablet(name='probe'), 'install', layout)
+@@ -1114,8 +1232,9 @@ class TabletFlows(unittest.TestCase):
+         identity_before = self.esp_files(t)[main.identity.FILE]
+         backup_before = self.backup(t)
+         store = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}'
+         (store / 'EFI/DARWIN/stale').write_bytes(b'old')
++        (store / 'fsck0001.rec').write_bytes(b'recovered')
+         (store / main.MENU).write_text((store / main.MENU).read_text() + '# the user\'s\n')
+         table_before = t.table
+         t.events.clear()
+         app = self.installer(t, 'reinstall-macos', None, region='en_GB')
+@@ -1126,8 +1245,9 @@ class TabletFlows(unittest.TestCase):
+         files = self.esp_files(t)
+         self.assertEqual(files[main.identity.FILE], identity_before)
+         self.assertIn('# the user\'s', files[main.MENU].decode())
+         self.assertNotIn('EFI/DARWIN/stale', files)
++        self.assertEqual((store / 'fsck0001.rec').read_bytes(), b'recovered')
+         self.assertEqual(self.backup(t), backup_before)
+         # Android data and Linux are not written, the ESP is not formatted (only the installer's directory is written
+         # before the assembly); this release does not change boot_a.
+         self.assertEqual(self.tablet_writes(t), ['macos_nvram', MACOS_NAME, 'macos_esp'])
+@@ -1239,8 +1359,10 @@ class TabletFlows(unittest.TestCase):
+     def test_the_fat_is_repaired_once_before_the_first_write(self):
+         t, _ = self.install('android-macos')
+         lost = t.root / 'espfs' / f'sda{t.table.part("macos_esp").number}' / 'FSCK0000.REC'
+         lost.write_bytes(b'')
++        recovered = lost.with_name('FSCK0001.REC')
++        recovered.write_bytes(b'recovered')
+         t.checked.clear()
+         app = self.installer(t, 'update')
+         self.run_installer(app)
+         self.assertEqual(t.checked, ['macos_esp'])
+@@ -1248,8 +1370,9 @@ class TabletFlows(unittest.TestCase):
+         check = next(i for i, c in enumerate(commands) if c.startswith('fsck.fat -a '))
+         self.assertFalse([c for c in commands[:check] if 'mount -t vfat -w' in c])
+         self.assertTrue([c for c in commands[check:] if 'mount -t vfat -w' in c])
+         self.assertFalse(lost.exists())
++        self.assertEqual(recovered.read_bytes(), b'recovered')
+ 
+     def test_an_esp_that_turns_read_only_says_why(self):
+         t, _ = self.install('android-macos')
+         t.kernel_log = 'FAT-fs (sda18): error, invalid access to FAT (entry 0x00000000)'
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 4450f345..ddea722a 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -149,8 +149,59 @@ class Events:
+     def transferred(self, name, done, total):
+         pass
+ 
+ 
++def install_actions(layout, keep, change_table):
++    actions = [('partition', 'table', 'gpt')] if change_table else []
++    actions.append(('partition', 'format', 'macos_esp'))
++    if not keep:
++        actions += [('partition', 'erase', 'userdata'), ('partition', 'erase', 'metadata')]
++        # Reserved for Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
++        if 'linux' in LAYOUT_SYSTEMS[layout]:
++            actions += [('partition', 'erase', 'linux_rootfs'), ('partition', 'erase', 'linux_data')]
++    actions += [('partition', 'flash', 'macos_nvram'), ('download', 'environment', 'macos_esp'),
++                ('download', 'assemble', MACOS_NAME), ('boot', 'files', 'macos_esp')]
++    actions.append(('boot', 'boot', 'boot_a'))
++    return actions
++
++
++def check_state(state, table, serial):
++    """True for this GPT, False for a previous layout of this disk. Reject an unusable record before the UI sees it."""
++    keep = state['mode'] == 'reinstall-macos'
++    layout = state['layout']
++    need(state['serial'] == serial and state['mode'] in ('install', 'reinstall-macos') and
++         state['keep_android_linux'] is keep and state['esp'] is True and state['region'] in REGIONS and
++         layout in LAYOUT_SYSTEMS and isinstance(state['account'], bool) and
++         isinstance(state.get('debug_channel', False), bool), 'Invalid installation state')
++    saved = state['table']
++    old = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
++    kind = main.validate(old)
++    need(kind == ('linux-macos' if 'linux' in LAYOUT_SYSTEMS[layout] else 'macos') and
++         (old.guid, old.sectors, old.last, old.parts[:14]) == (table.guid, table.sectors, table.last, table.parts[:14]),
++         'Installation state does not match this disk')
++    done = state['completed']
++    actions = install_actions(layout, keep, not keep)
++    fixed = [op + ':' + name for step, op, name in actions if step == 'partition']
++    # The very first state is saved inside format_esp, before format is marked done.
++    need(isinstance(done, list) and (keep or done) and done[:len(fixed)] == fixed[:len(done)],
++         'Invalid partition steps')
++    tail = done[len(fixed):]
++    # A resume refreshes the environment even if files are complete. A new region can keep boot and redo the rest.
++    env, assemble, files, boot = [op + ':' + name for step, op, name in actions if step != 'partition']
++    if boot in tail:
++        need(tail[0] == boot or files in tail[:tail.index(boot)], 'Invalid boot step')
++        tail.remove(boot)
++    need(tail == [env, assemble, files][:len(tail)] or tail == [assemble, files, env], 'Invalid installation steps')
++    if old == table:
++        return True
++    # A fresh plan replaces all three GUIDs. One changed field is not evidence of an older ESP.
++    previous, current = old.part('macos_esp'), table.part('macos_esp')
++    need((previous.first, previous.last) == (current.first, current.last) and
++         all(isinstance(a.guid, str) and a.guid and b.guid and a.guid != b.guid for a, b in zip(old.parts[-3:], table.parts[-3:])),
++         'Installation state differs from this GPT')
++    return False
++
++
+ class TabletInstaller(main.Installer):
+     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
+                  assembly=None, board_toml=main.BOARD['TOML'], gop_toml=main.BOARD['GOP'], account=None,
+                  target_release=None, sizes=None):
+@@ -291,16 +342,18 @@ class TabletInstaller(main.Installer):
+         try:
+             if write:
+                 self.need_writable(root)
+                 for lost in root.glob('FSCK*.REC'):   # what fsck.fat found of files without a name
+-                    lost.unlink()
++                    if lost.is_file() and not lost.stat().st_size:
++                        lost.unlink()
+             try:
+                 yield root
+             finally:
++                self.channel.run('sync')
+                 if write:
+                     self.need_writable(root)   # says why, where the write that failed only says that it did
+         finally:
+-            self.channel.run(f'sync; umount {ESP_MOUNT}')
++            self.channel.run(f'umount {ESP_MOUNT}')
+ 
+     def mounted_esp(self, esp, write=False):
+         if write:
+             self.open_esp()
+@@ -310,17 +363,26 @@ class TabletInstaller(main.Installer):
+         """The installer's state and backup record, the installed VERSION and identity, whether the boot menu turns the USB
+         debug channel on, and whether this environment is there, from the ESP: {} without an ESP or one that does not mount."""
+         if not self.has_esp():
+             return {}
++        found = None
+         try:
+             with self.esp() as root:
+                 found = {}
+                 for key, rel in (('state', STATE), ('backup', f'{BACKUP}/{RECORD}'), ('version', 'EFI/DARWIN/VERSION')):
+                     if (root / rel).is_file():
+                         try:
+                             found[key] = json.loads((root / rel).read_text())
+-                        except json.JSONDecodeError:
++                        except (json.JSONDecodeError, UnicodeDecodeError):
+                             found[key] = None
++                    elif key == 'state' and (root / rel).exists():
++                        found[key] = None
++                if 'state' in found:
++                    try:
++                        if not check_state(found['state'], self.table, self.args.serial):
++                            del found['state']   # an older layout can have its ESP at the same sectors
++                    except (KeyError, TypeError, ValueError):
++                        found['state'] = None
+                 found['identity'] = (root / main.identity.FILE).is_file()
+                 found['environment'] = all((root / self.own_env()[1] / name).is_file() for name in ENV)
+                 try:
+                     menu = (root / main.MENU).read_text()
+@@ -338,8 +400,10 @@ class TabletInstaller(main.Installer):
+                     # A cut first copy without originals can leave current/ alone.
+                     found['orphan_android'] = (directory / 'android').exists()
+                 return found
+         except RuntimeError:
++            if found is not None:
++                raise   # A failure after mount cannot mean a blank ESP.
+             return {}
+ 
+     def boot_choices(self, esp, systems):
+         # The menu checks boot files too: a Linux partition alone can still be empty.
+@@ -633,22 +697,42 @@ class TabletInstaller(main.Installer):
+             handlers[operation](name)
+             self.state['completed'].append(key)
+             self.save_state()
+ 
++    def check_blank_esp(self):
++        """After a reset between GPT and mkfs, only a fully readable zero extent can be treated as empty."""
++        part = self.table.part('macos_esp')
++        device = self.checked_device(part)
++        error = 'Cannot safely replace an unreadable ESP'
++        boot = self.live_boot()
++        need(self.inspect_boot(boot) == (True, None), error)
++        raw = boot.read_bytes()
++        self.check_original_boot(raw)
++        hook = runpy.run_path(str(main.HOOK_TOOL))
++        hook['inspect_android_kernel'](hook['read_android_v4'](raw)['kernel'])
++        with self.path(device).open('rb') as stream:
++            zero = bytes(main.CHUNK)
++            remaining = part.size
++            while remaining:
++                count = min(remaining, len(zero))
++                need(stream.read(count) == zero[:count], error)
++                remaining -= count
++            need(not stream.read(1), error)
++
+     def start(self, esp):
+-        """The saved state of the same installation stopped part way, on the GPT it planned; None starts over."""
++        """Continue the saved installation unless the user chose another mode, layout or size."""
+         state = esp.get('state')
+-        if not state or state.get('mode') != self.mode or state.get('serial') != self.args.serial or \
+-                self.args.layout not in (None, state['layout']):
+-            return None
+-        saved = state['table']
+-        table = Table(saved['sectors'], saved['last'], saved['guid'], [Partition(**p) for p in saved['parts']])
+-        if table != self.table:
++        need('state' not in esp or state is not None, 'Invalid installation state on the ESP')
++        if not state or state['mode'] != self.mode or self.args.layout not in (None, state['layout']):
+             return None
+-        made = shares(table, state['layout'])
++        made = shares(self.table, state['layout'])
+         if any(gib not in (None, made.get(system)) for system, gib in
+                (('android', self.args.android_gib), ('linux', self.args.linux_gib))):
+             return None
++        if 'boot:boot_a' in state['completed']:
++            whole, hooked = self.inspect_boot(self.live_boot())
++            need(whole and hooked and bool(hooked['have_android']) == ('android' in LAYOUT_SYSTEMS[state['layout']]),
++                 'Completed boot step differs from boot_a')
+         self.args.layout = state['layout']
+         return state
+ 
+     def install(self):
+@@ -658,8 +742,11 @@ class TabletInstaller(main.Installer):
+         self.check_memory()
+         self.verify_gpt()
+         self.assembly()['preflight']()
+         esp = self.read_esp()
++        if self.has_esp() and not esp:
++            need(not keep, 'Cannot reinstall from an unreadable ESP')
++            self.check_blank_esp()
+         state = self.start(esp)
+         resumed = self.resumed = state is not None
+         if keep and not resumed:
+             need(self.installed_layout() is not None and esp.get('identity'),
+@@ -700,23 +787,14 @@ class TabletInstaller(main.Installer):
+             self.prepare_backup(esp)
+             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
+                               account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
+                               debug_channel=bool(esp.get('debug')))
+-        actions = [('partition', 'table', 'gpt')] if cmd else []
+-        actions.append(('partition', 'format', 'macos_esp'))
+-        if not keep:
+-            actions += [('partition', 'erase', 'userdata'), ('partition', 'erase', 'metadata')]
+-            # Reserved for Ubuntu and left empty: no earlier system at the same place shows in the boot menu.
+-            if 'linux' in LAYOUT_SYSTEMS[self.args.layout]:
+-                actions += [('partition', 'erase', 'linux_rootfs'), ('partition', 'erase', 'linux_data')]
+-        actions += [('partition', 'flash', 'macos_nvram'), ('download', 'environment', 'macos_esp'),
+-                    ('download', 'assemble', MACOS_NAME), ('boot', 'files', 'macos_esp')]
+-        actions.append(('boot', 'boot', 'boot_a'))
++        actions = install_actions(self.args.layout, keep, cmd)
+         original = self.table
+         handlers = dict(
+             table=lambda name: self.write_table(original, new, cmd),
+             format=lambda name: self.format_esp(new, keep),
+-            erase=lambda name: self.fb.discard(self.erase_device(new.part(name))),
++            erase=lambda name: self.fb.discard(self.checked_device(new.part(name))),
+             flash=lambda name: self.flash_nvram(new),
+             environment=lambda name: self.fetch_env(new),
+             assemble=lambda name: self.assemble(new),
+             files=lambda name: self.write_esp_files(new, keep),
+@@ -774,11 +852,11 @@ class TabletInstaller(main.Installer):
+                 if (root / SAVED / rel).is_file():
+                     (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
+                     shutil.copyfile(root / SAVED / rel, self.work / rel)
+             if keep:
+-                # The ESP the installed macOS used, but for the installer's own directory.
++                # Keep the installer directory and recovered files from fsck.fat.
+                 for entry in sorted(root.iterdir()):
+-                    if entry.name != 'EFI':
++                    if entry.name != 'EFI' and not (entry.is_file() and re.fullmatch(r'FSCK.*[.]REC', entry.name, re.I)):
+                         shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+                 for entry in sorted((root / 'EFI').iterdir()):
+                     if entry.name != 'erhai-installer':
+                         shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+@@ -984,9 +1062,9 @@ class TabletInstaller(main.Installer):
+                 self.install_files(backed_up, esp_device)
+             self.fb.flash('boot_a', backup / 'boot_a.img')
+             raise
+ 
+-    def erase_device(self, part):
++    def checked_device(self, part):
+         # The kernel may still have the old layout. A USB disk may also carry the same partition label.
+         number = str(part.number)
+         node = self.path(CFG['disk']).resolve().name + number
+         device = '/dev/' + node
+@@ -1001,9 +1079,9 @@ class TabletInstaller(main.Installer):
+              f'Kernel partition differs from the planned GPT: {part.name}')
+         return device
+ 
+     def erase_android(self, table):
+-        devices = [self.erase_device(table.part(name)) for name in ('userdata', 'metadata')]
++        devices = [self.checked_device(table.part(name)) for name in ('userdata', 'metadata')]
+         for device in devices:
+             self.fb.discard(device)
+ 
+     def restore_android(self):
