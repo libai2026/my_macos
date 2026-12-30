@@ -121,6 +121,7 @@ printf '%s\n%s\n' "$first" "$last" | awk '
         }
         if (!total || delta[2]>total*1000) exit 1
         awake=total-delta[12]
+        printf "gpu_busy_us=%.0f\n", delta[2]
         printf "gpu_accounted_ms=%.0f\ngpu_busy_pct=%.2f\ngpu_asleep_pct=%.2f\n", total, delta[2]/(10*total), 100*delta[12]/total
         printf "gpu_awake_ms=%.0f\n", awake
         # Busy windows and per-level whole milliseconds are sampled separately.

@@ -62,13 +62,32 @@ esac''')
 
     def test_interval_separates_busy_time_sleep_and_votes(self):
         self.assertEqual(self.sample(), dict(
-            gpu_accounted_ms='10000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
+            gpu_accounted_ms='10000', gpu_busy_us='2563000', gpu_busy_pct='25.63', gpu_asleep_pct='10.00',
             gpu_awake_ms='9000', gpu_awake_busy_pct='28.48',
             gpu_low_busy_us='100', gpu_low_submits='2',
             gpu_bursts='4', gpu_busy_us_per_submit='4087.72',
             gpu_submits='627', gpu_submits_per_s='62.70', gpu_vote_ge_967_mhz_pct='80.00',
             gpu_awake_vote_mhz='941.89', gpu_vote_342_mhz_ms='1000',
             gpu_vote_967_mhz_ms='5000', gpu_vote_1100_mhz_ms='3000'))
+
+    def test_video_busy_time_is_independent_of_submission_rate(self):
+        # Synthetic 10 s intervals inspired by TurnipMetal #56, not device samples.
+        for rate, busy, pct, per_submit in ((271, 8050000, '80.50', '2970.48'),
+                                            (279, 2680000, '26.80', '960.57')):
+            with self.subTest(rate=rate):
+                last = LAST.replace('6063000', str(3500000 + busy)).replace('750', str(123 + 10 * rate))
+                got = self.sample(last)
+                self.assertEqual(got['gpu_submits_per_s'], f'{rate}.00')
+                self.assertEqual(got['gpu_busy_us'], str(busy))
+                self.assertEqual(got['gpu_busy_pct'], pct)
+                self.assertEqual(got['gpu_busy_us_per_submit'], per_submit)
+
+    def test_busy_time_survives_rounding_with_no_new_submits(self):
+        last = FIRST.replace('3500000', '3500001').replace('342:2000', '342:12000')
+        got = self.sample(last)
+        self.assertEqual(got['gpu_busy_us'], '1')
+        self.assertEqual(got['gpu_busy_pct'], '0.00')
+        self.assertEqual(got['gpu_busy_us_per_submit'], 'unknown')
 
     def test_bin1_preserves_two_independent_1050_mhz_levels(self):
         # ErhaiGpuInputs.h bin 1 has two different GMU indices at the same frequency.

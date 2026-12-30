@@ -288,6 +288,7 @@ sh pad-gpu --idle
 [板级默认值](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L578-L585)是连续 4 秒没有新工作才尝试让 GPU 休眠。静置模式先静默等待 5 秒，再取相隔 10 秒的两次读数。自定义启动参数、动画或后台提交都可能延后休眠。等待结束不保证 GPU 已经休眠。两次尽量保持屏幕亮度、刷新率、应用窗口和供电条件一致。另用 `sh pad-thermal` 记录相邻时间的整机功耗和温度，记下有无卡顿或追帧。不要把两次瞬时温度之差直接归因于 GPU。
 
 - `gpu_accounted_ms` 是各档累计时间的增量之和。驱动异步计数，若与 10 秒相差很大，先排除系统睡眠和计数更新延迟，再做比较。
+- `gpu_busy_us` 给出两次累计读数相减得到的忙时微秒数。即使百分比四舍五入后显示 0.00，或区间没有新提交，也保留这项差值。汇总多个互不重叠、条件相同的区间时，用忙时微秒总和除以计入毫秒总和的 10 倍，得到整体忙时百分比。
 - `gpu_busy_pct` 和 `gpu_asleep_pct` 分别表示忙时、零档时间占计入时长的百分比。[0090](gpu-residency.md) 在切换前结算上一段。零档包含恢复、等待恢复锁和设备不可用的时间，不能直接当作断电时间。GPU 醒着时也可能空闲，这两项不必合计为 100%。
 - `gpu_awake_ms` 是非零档毫秒数之和。`gpu_awake_busy_pct` 用区间忙时除以非零档时间。例如 10 秒里非零档 2 秒，忙时 0.5 秒，整段忙时占比为 5%，非零档忙时占比约 25%。各档按毫秒取整，忙时按窗口单独结算。没有非零档时间或忙时超过该时间时显示 `unknown`。不能由此换算省电量。
 - `gpu_low_busy_us` 统计[结算时处于最低档的窗口忙时](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L374-L390)。`gpu_low_submits` 只统计[同一批内在低档提交的次数](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L178-L187)，不含开启新批次的首次提交。两者均为独立计数差，不能据此认定某次提交在低档执行。
@@ -295,6 +296,8 @@ sh pad-gpu --idle
 - `gpu_vote_ge_967_mhz_pct` 是请求至少 967 MHz 的时间占全部计入时间的百分比，含休眠时间。967 MHz 仅用于与 #929 对照。最高档低于该值时结果恒为零。
 - `gpu_submits` 是提交次数，`gpu_submits_per_s` 按计入时长换算为每秒提交次数。多次提交可能属于同一帧，不能当作帧率。若暂停后忙时和高频档驻留都下降，优先排查播放路径。若仍持续，需对照其他应用、桌面合成和显示状态。
 - `gpu_bursts` 统计提交间隔达到[默认 80 ms](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h#L44) 后开始的新一轮工作。它不能当作休眠唤醒次数。`gpu_busy_us_per_submit` 是区间忙时微秒数除以提交数，无提交时为 `unknown`。跨采样边界的工作会影响比值，无法据此确定某一帧的耗时。
+
+[TurnipMetal #56](https://github.com/yzddmr6/TurnipMetal/issues/56) 报告同一视频下 Chrome 和 Safari 分别约有 271、279 次提交每秒，GPU 忙时却为 80.5% 和 26.8%。报告使用 IORegistry 采样。本仓把这两组比例构造成各 10 秒的合成计数，检查脚本能分别读出 8.05 秒和 2.68 秒忙时。对照时请固定视频片段、编码、分辨率和刷新率，分别记录播放与暂停。整机计数包含其他应用和桌面合成，不能由此认定某个浏览器或硬件解码器导致发热。
 
 脚本只读 [GPU 计数器](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp#L745-L763)，不保存或输出原始报告。计数倒退、档位表改变、读数缺失或计入时长为零时退出 2，不推算结果。
 
