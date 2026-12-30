@@ -71,3 +71,18 @@ python3 tests/installer/test_tablet.py -v \
     Protocol.test_server_with_owned_work_flushes_log_and_cleans_probe \
     Protocol.test_an_error_shows_the_step_and_retry_carries_on \
     SelfUpdate.test_an_old_log_does_not_describe_a_new_failure
+
+echo "Installer candidate with downstream 0025"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0025-recovery-reconnect.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+    Acceptance.test_restore_and_readonly_restore \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again \
+    TabletFlows.test_restore_stops_on_mixed_diagnostics_before_and_after_the_table \
+    TabletFlows.test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp \
+    TabletFlows.test_restore_checks_both_kernel_targets_before_either_discard
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
