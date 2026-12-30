@@ -187,7 +187,7 @@ python3 scripts/sleep-wakes.py --pmset pmset.log
 
 [上游 #1117](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117) 的 OPD2413 日志得到 `source=pmset`、`pairs=1`、`wake_reasons.usb=1`，`sleep_seconds_by_wake_reason.usb` 的最短、最长和累计均为 12 秒。睡前断言、定时唤醒请求、Wi-Fi 驱动应答延迟和 `WakeTime` 都不参与计数。同一轮内核和 pmset 记录不能相加。只分享汇总，原文可能包含应用名、设备信息和日程。
 
-[一位 OPPO Pad 4 Pro 16+512 用户](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117#issuecomment-8208935758)也反馈了 `piano.usb`，没有附上独立的时长或端口数据。两台设备的报告均不能推断 OPD2409 12+256 的发生率。详见[待机与调频复核](thermal-feedback.md#待机与调频复核)。
+[一位 OPPO Pad 4 Pro 16+512 用户](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117#issuecomment-8208935758)也反馈了 `piano.usb`，没有附上独立的时长或端口数据。[后续 OPD2409 实测及回放](thermal-feedback.md#opd2409-拔线后的供电方向)已定位两次无 VBUS 时的供电方向切换。仍不能推断 12+256 版本的发生率。
 
 ## 唤醒前后逐核对照
 

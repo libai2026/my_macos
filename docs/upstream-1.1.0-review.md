@@ -99,7 +99,9 @@
 
 [上游 #1117](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117) 的 OPD2413 空口日志显示，02:52:06 入睡，02:52:18 因 `piano.usb` 唤醒。日志缺少前后两次端口角色，无法区分[开始接收供电和停止对外供电](thermal-feedback.md#usb-唤醒)。[0084](usb-wake.md) 处理的是恢复请求重复执行，不能据此认定已解决空口误醒。
 
-Wi-Fi 的 [#1113](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1113) 增加只读计数。[#1114](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1114)、[#1115](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1115)、[#1116](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1116) 依次涉及影子寄存器与事件环、PCIe L1、L1 子状态和 MHI 省电。初版观测到进入 L1.2 的次数增加，尚缺修订版重连、睡眠唤醒和 OPD2409 拔电整机功耗对照。暂不改变驱动策略。
+Wi-Fi 的 [#1113](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1113) 增加只读计数。[#1114](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1114)、[#1115](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1115)、[#1116](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1116) 依次涉及影子寄存器与事件环、PCIe L1、L1 子状态和 MHI 省电。[后续实机报告](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1091#issuecomment-8210825152)记录四项组合 d5ed0c8 的四次异常重启。#1115 和 #1116 已标为 BLOCKED。#1113 新版改用缓存，仍不能据此判断组合已稳定。本仓未引入这四项。
+
+另有 [OPD2409 的拔线采样和反例](thermal-feedback.md#opd2409-拔线后的供电方向)，只在主机回放。
 
 ## 复核方式
 

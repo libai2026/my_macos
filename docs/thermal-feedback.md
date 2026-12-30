@@ -62,11 +62,11 @@ Sm8750Thermal.cpp 保留原有许可与来源。下游主机回放采用 GPL-2.0
 - sm8750_s2idle_loop 在每轮开头调用 sm8750_wake_poll，定时器或已处理的 IPCC 等事件都可能使循环继续。polls 计入虚拟定时器和 RTC 喂狗事件，无法直接当作端口读取次数。仅开启 USB 不会选用快速轮询，见[电源变化补丁](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch)。
 - [连续采样回放](../tests/power/usb-wake.c)抽取真实轮询函数，从初始未连接开始，将空口、接收供电、对外供电和读取失败排列成四次采样，首次唤醒即停止。256 组输入中 164 组在开始接收供电时醒来，44 组仅因停止对外供电醒来，48 组未醒。两种变化同时发生归入前者。这是枚举结果，不能估计误醒概率。中途失读保留前次角色，首次失读则不启用 USB 唤醒。
 
-要区分这两种唤醒，仍缺最后一次有效状态与触发时状态。保留端口和充电策略。
+仅凭 #787 仍无法区分两条路径。保留端口和充电策略。
 
 ### 待机与调频复核
 
-2026-12-30，分别按 v1.0.1、v1.1.0 的内核补丁顺序重建 USB 唤醒代码。两版提取的 `sm8750_wake_poll` 相同，[端口回放](../tests/power/usb-wake.c)均通过 65,536 对状态和上述 256 组连续采样。两次都没有连接位的 16,384 对没有触发唤醒。这个结论只覆盖输入字节，实际空口是否曾短暂置位仍待测。[pmset 摘录](thermal.md#只有-pmset-日志时)没有这些读数。保留接电和移除供电负载时的唤醒。
+2026-12-30，分别按 v1.0.1、v1.1.0 的内核补丁顺序重建 USB 唤醒代码。两版提取的 `sm8750_wake_poll` 相同，[端口回放](../tests/power/usb-wake.c)均通过 65,536 对状态和上述 256 组连续采样。两次都没有连接位的 16,384 对没有触发唤醒。这个结论只覆盖输入字节，实际空口不一定清除连接位。[pmset 摘录](thermal.md#只有-pmset-日志时)没有这些读数。保留接电和移除供电负载时的唤醒。
 
 [可选对照脚本](../tests/power/run-policy-review)读取本地上游 Git 对象，在临时目录运行两版的 apple80211、调频主机测试与相同的额外输入。它不会下载源码或替换子模块。复核用 Linux、Python 3.12、GCC 14、ASan 和 UBSan。在另备的上游仓库中准备以下三个对象后，从本仓执行。
 
@@ -87,7 +87,29 @@ tests/power/run-policy-review /path/to/upstream
 
 另查 [#1122](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1122) 的 2f78b85a。普通 en0 发送入队成功后由工作线程持包，写入 DMA 时复制，队满可重试时仍由网络栈持包。单独跑过 net_host、dp_host 和 datapath。该改动需要同时更新两个驱动的私有接口到 v4，当前预构建驱动不能单独替换其中一端。尚缺内存压力、重连、休眠恢复和同条件每 GB 能耗对照。
 
-以上均为离线审查。三项候选未进入正式补丁队列。[PCIe 省电草稿](upstream-1.1.0-review.md#待机线索)仍缺修订版整机对照。Pad Mini 的 [5509463e](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/5509463e)涉及熄屏后的密码宽限期，Pad 4 Pro 兄弟仓的 [ecde2856](https://github.com/cescqh-cloud/pad4pro-macos/commit/ecde2856)记录升级经过，均未改变这里的 USB 唤醒判定。
+以上均为离线审查。三项候选未进入正式补丁队列。[PCIe 省电草稿](upstream-1.1.0-review.md#待机线索)组合出现重启，暂不采用。Pad Mini 的 [5509463e](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/5509463e)涉及熄屏后的密码宽限期，Pad 4 Pro 兄弟仓的 [ecde2856](https://github.com/cescqh-cloud/pad4pro-macos/commit/ecde2856)记录升级经过，均未改变这里的 USB 唤醒判定。
+
+### OPD2409 拔线后的供电方向
+
+[上游 #1117 后续实测](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117#issuecomment-8212779455)来自 OPD2409 16+512，使用 v1.1.0 加诊断。两次拔线后的休眠分别持续 152.359 秒和 21.809 秒，基线分别为 `0x41`、`0x01`。最后两次有效采样均为 `0x41 → 0x01`。连接位一直置位，VBUS 位两次均为零。原策略只看连接位和 SOURCE 位便认为正在向外供电，随后方向改变就报告 USB 唤醒。该路径解释了这两条记录。还不能据此判断 #787 或最早 OPD2413 报告的具体触发条件。
+
+[run-idle](../tests/power/run-idle)在临时副本中对照另一种判断，只有连接、SOURCE 和 VBUS 三个位同时置位才认为正在向外供电。仅重放上述基线和最后两次采样，原策略两次均触发，候选均未触发。上游修改后的两轮以电源键唤醒，未提供所有中间读数，不能当作连续采样回放。
+
+| 枚举所有 65,536 对字节时的变化 | 状态对数量 | 含义 |
+| --- | ---: | --- |
+| 取消唤醒 | 5,120 | 之前有连接和 SOURCE、无 VBUS，随后既不对外供电也不接受充电。若真实外设供电时 VBUS 位不可靠，可能漏报拔出。 |
+| 新增唤醒 | 1,024 | 连接和 SOURCE 保持，VBUS 从有到无。例如 `0x61 → 0x41` 会提前唤醒。 |
+| 其余判定相同 | 59,392 | 包含接入充电器。单独测试读失败和有 VBUS 时拔出。 |
+
+每组按完整字节枚举，含与策略无关的位。数量不表示实际发生率。尚需确认真实 OTG 供电期间的 VBUS、拔出时序以及扩展坞切换供电时的读数。候选只用于主机测试，未写入内核补丁。
+
+### 后续复核 · 2026-12-30
+
+- **CPU**　#1106 的两个版本都回放了 Perf 和 Prime。饱和普通线程在无热限制时仍可请求最高档。轻载交接时，输入或存储加速分别能让 Perf 请求 2,400,000 kHz、Prime 请求 2,438,400 kHz，设置较低热上限后两者均受限。进入空闲后交互下限消失，输入下限可以保留到到期。这里比较上游两个提交，本仓 [0088](storage-boost.md) 已另行限制 Prime 存储提频。上游 [d70584c2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d70584c2) 修复未排空请求时最后一次结束与休眠重叠的延迟限制释放问题。本仓 UFS 在休眠前排空命令，未引入该提交针对的虚拟机驱动。
+- **Wi-Fi**　#1107 在扫描序号回绕、重复完成、未完成扫描和持续活动时通过回放。模拟每轮都有活动时连续 240 次仍要求每 250 毫秒检查。另查 [#1137](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1137) 的 a76ec31f，用户态等待策略通过 sae_host。作者报告已联网空闲时每 5 秒唤醒中位数由 5 降到 0。尚需验证实际超时与消息同时到达时的处理，以及休眠后重连。仅回移 [#1127 的重复日志修复](wifi-logging.md)。
+- **键盘**　[#1147](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1147) 草稿尝试过滤单帧脉冲，尚缺真实充电波形和短按对照。v1.0.1 的键盘唤醒路径与 v1.1.0 不同，不移植其阈值。
+- **高温**　[#1148](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1148) 报告 OPD2413 插移动硬盘、看状态栏或亮屏后显示 104°C。所附内核片段在 1342 秒时记录两簇 69.2°C、62.9°C，温控状态 0。缺少同一时刻的峰值对照，既无法排除短时高温，也无法将原因归给 UFS 或无线日志。
+- **兄弟项目**　[Y700 #73](https://github.com/chenyuhao0628/legion-y700-gen4-macos/pull/73) 记录节能上限可能抵消触控提频。[Pad Mini #427](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/427) 区分请求频率和实际功率。[TurnipMetal #56](https://github.com/yzddmr6/TurnipMetal/issues/56) 记录相近提交率下浏览器视频的 GPU 忙时差异。后续测量需同时记录应用、视频、亮度、温度、忙时和能耗，不按提交率直接调频。
 
 ### 笔与面板
 
