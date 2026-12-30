@@ -106,7 +106,7 @@ tests/power/run-policy-review /path/to/upstream
 ### 后续复核 · 2026-12-30
 
 - **CPU**　#1106 的两个版本都回放了 Perf 和 Prime。饱和普通线程在无热限制时仍可请求最高档。轻载交接时，输入或存储加速分别能让 Perf 请求 2,400,000 kHz、Prime 请求 2,438,400 kHz，设置较低热上限后两者均受限。进入空闲后交互下限消失，输入下限可以保留到到期。这里比较上游两个提交，本仓 [0088](storage-boost.md) 已另行限制 Prime 存储提频。上游 [d70584c2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d70584c2) 修复未排空请求时最后一次结束与休眠重叠的延迟限制释放问题。本仓 UFS 在休眠前排空命令，未引入该提交针对的虚拟机驱动。
-- **Wi-Fi**　#1107 在扫描序号回绕、重复完成、未完成扫描和持续活动时通过回放。模拟每轮都有活动时连续 240 次仍要求每 250 毫秒检查。另查 [#1137](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1137) 的 a76ec31f，用户态等待策略通过 sae_host。作者报告已联网空闲时每 5 秒唤醒中位数由 5 降到 0。尚需验证实际超时与消息同时到达时的处理，以及休眠后重连。仅回移 [#1127 的重复日志修复](wifi-logging.md)。
+- **Wi-Fi**　#1107 在扫描序号回绕、重复完成、未完成扫描和持续活动时通过回放。模拟每轮都有活动时连续 240 次仍要求每 250 毫秒检查。另查 [#1137](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1137) 的 a76ec31f，用户态等待策略通过 sae_host。作者报告已联网空闲时每 5 秒唤醒中位数由 5 降到 0。已分别回移 [#1127 的日志修复](wifi-logging.md)和 [#1137 的等待逻辑](wifi-wait.md)。0092 对到期排队和异常退出做了下游适配，实际睡眠恢复及重连待测。
 - **键盘**　[#1147](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1147) 草稿尝试过滤单帧脉冲，尚缺真实充电波形和短按对照。v1.0.1 的键盘唤醒路径与 v1.1.0 不同，不移植其阈值。
 - **高温**　[#1148](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1148) 报告 OPD2413 插移动硬盘、看状态栏或亮屏后显示 104°C。所附内核片段在 1342 秒时记录两簇 69.2°C、62.9°C，温控状态 0。缺少同一时刻的峰值对照，既无法排除短时高温，也无法将原因归给 UFS 或无线日志。
 - **兄弟项目**　[Y700 #73](https://github.com/chenyuhao0628/legion-y700-gen4-macos/pull/73) 记录节能上限可能抵消触控提频。[Pad Mini #427](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/427) 区分请求频率和实际功率。[TurnipMetal #56](https://github.com/yzddmr6/TurnipMetal/issues/56) 记录相近提交率下浏览器视频的 GPU 忙时差异。后续测量需同时记录应用、视频、亮度、温度、忙时和能耗，不按提交率直接调频。

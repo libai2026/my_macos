@@ -34,6 +34,14 @@ jobs:
         run: python3 tests/test_thermal.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
+      - name: Build the Wi-Fi supplicant and run its offline self-test
+        working-directory: upstream
+        run: |
+          git apply ../patches/0092-wifi-wait.patch
+          src=userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
+          xcrun clang -target arm64-apple-macos14.0 -O2 -Wall -Wextra -Werror -c "$src" -o "$RUNNER_TEMP/supplicant.o"
+          xcrun clang -O2 -Wall -Wextra -Werror "$src" -o "$RUNNER_TEMP/supplicant"
+          "$RUNNER_TEMP/supplicant" --self-test
       - name: Extract the original v1.0.0 decoder and cover controls
         working-directory: upstream
         run: |
@@ -226,6 +234,8 @@ jobs:
         run: tests/power/run-idle
       - name: Replay simultaneous Wi-Fi status and diagnostic logging decisions
         run: tests/power/run-wifi-logs
+      - name: Replay Wi-Fi waits, queued link changes and port failures
+        run: tests/power/run-wifi-wait
       - name: Check first and last CPU idle latency holds around nested SCM calls
         working-directory: upstream
         run: |
@@ -423,6 +433,7 @@ jobs:
           check_patch 0089-cover-boost cover-boost
           check_patch 0090-gpu-residency gpu-residency
           check_patch 0091-wifi-logging wifi-logging
+          check_patch 0092-wifi-wait wifi-wait
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

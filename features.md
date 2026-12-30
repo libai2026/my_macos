@@ -45,6 +45,7 @@
 | 待机 USB 唤醒 · implemented | 上游 v1.0.0 在判断输入供电前检查 Type-C 连接位。上游 [#787](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/787) 首报机型为 OPD2413，后有 OPD2409 的 v1.0.1 拔线唤醒记录。 | 空口轮换、接入充电器及扩展坞移除只做主机模拟。OPD2409 实际待机耗电待测。 |
 | 待机前后对照 · implemented | [pad-thermal --standby](docs/thermal.md#待机前后对照) 在锁屏前后分列尝试、中止、取消、实际计时、七种唤醒来源、LLCC 条件和 RPMh 次数与时长增量。 | 仅合成样本。还需核实真机报告格式、供电和唤醒来源。 |
 | 离线唤醒统计 · implemented | [sleep-wakes.py](docs/thermal.md#离线核对每次唤醒) 按原因和中断编号汇总内核记录，按休眠前 UCSI 通知分组。另用 [--pmset](docs/thermal.md#只有-pmset-日志时) 核对系统日志的起止时间和驱动原因。 | 回放 #787、#1117 和合成日志。两种来源分别以毫秒、秒统计，均缺休眠中端口读数。 |
+| Wi-Fi 空闲等待 · implemented | [0092](docs/wifi-wait.md) 适配 #1137，空闲等待事件，到期先处理排队消息，异常退出允许 launchd 重启。 | 回放超时、重连和端口关闭。未验证真机睡眠恢复，预构建服务未替换。 |
 | Wi-Fi 日志 · implemented | [0091](docs/wifi-logging.md) 回移 #1127，保留首次记录，常规状态不消费错误详情额度。 | 合成并发回放，预构建驱动尚未包含该修改。 |
 | Wi-Fi 与 CPU 候选对照 · implemented | [离线回放](docs/thermal-feedback.md#待机与调频复核)用固定 Git 对象比较轮询间隔、活动重排与线程交接下限。 | 主机验证 #1107、#1106，保留正式策略。实际断线响应、交互延迟与能耗待测。 |
 | 温控降频对照 · implemented | [pad-thermal](docs/thermal.md) 分列 CPU 两簇和 GPU 的降频档位、温控与策略上限，临界时隐藏阈值占位和旧读数。 | 合成读数验证解析。一次采样无法证明硬件已执行限频。 |
@@ -110,6 +111,8 @@
 先用 `check` 和 `preview` 缩小问题范围。需要验证 ARM64 编译时使用 `installer`。真机测试另行记录设备配置、上游版本、主仓库提交和验证结果。
 
 ## Change Log
+
+- 2026-12-30 适配 0092，增加 Wi-Fi 等待回放、macOS 编译与离线自测。
 
 - 2026-12-30 回移 0091，新增 Wi-Fi 并发日志测试。扩展双簇调频和无线扫描回放，按 [OPD2409 两次采样](docs/thermal-feedback.md#opd2409-拔线后的供电方向)复现空口误醒，仅离线比较 VBUS 条件。
 
