@@ -193,6 +193,25 @@ python3 scripts/sleep-wakes.py --pmset pmset.log
 
 [一位 OPPO Pad 4 Pro 16+512 用户](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117#issuecomment-8208935758)也反馈了 `piano.usb`，没有附上独立的时长或端口数据。[后续 OPD2409 实测及回放](thermal-feedback.md#opd2409-拔线后的供电方向)已定位两次无 VBUS 时的供电方向切换。仍不能推断 12+256 版本的发生率。
 
+## 双簇频率驻留对照
+
+[上游 #1106](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1106) 尝试减少普通线程交接时的额外提频。下游保留现有调度策略，增加[离线分析](../scripts/cpu-residency.py)。它回答两个问题。Perf 和 Prime 各自有多少采样时间停在最低频率？这段时间里，调频目标更新了多少次？
+
+只在已有项目版 macOS、设备温度正常时使用。不需要为此刷机或增加负载。以下示例在同一次开机内、相同亮度和电源设置下，记录一段正常使用。原始文件保留在本地，可能含设备和服务标识。
+
+```sh
+ioreg -a -r -c Sm8750Thermal -d 1 > before.plist
+sleep 10
+ioreg -a -r -c Sm8750Thermal -d 1 > after.plist
+```
+
+在电脑上运行 `python3 scripts/cpu-residency.py before.plist after.plist`。只分享输出的汇总。可用另一对快照对照任务结束后的同长度空闲期。
+
+- `perf` 和 `prime` 分别对应 cpu0 和 cpu1 两个频率域。按原始档位先求差，同频再合并。`min_pct` 是最低频率的毫秒数除以该簇自己的 `sampled_ms`。例如两个同为 384000 kHz 的档位各增加 2 和 3 毫秒，其他档位增加 5 毫秒，最低频率占 50%。
+- `level_changes` 是目标档位更新次数，`csw_updates` 记录上下文切换路径的更新，不能相加。`input_boosts` 统计整机输入提频请求，不代表实际升档次数。计数不区分普通线程和交互线程。
+- [驱动](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/thermal/Sm8750Thermal.cpp#L494-L545)按上次有效读数估计驻留。短时切换可能漏采，两簇累计时长可以不同。低频占比不能代替 CPU 空闲或深睡时间，也不能直接换算功耗。结合相邻的温度和整机功率快照判断。
+- 一个端点处于临界温度、SCMI 读数异常、频率表或更新间隔改变、低电量模式不同、任一计数回退或任一簇无新增驻留时，工具返回 2，不输出部分结果。两次读取无法排除中途重启、状态临时变化或采样缺口。
+
 ## 唤醒前后逐核对照
 
 [离线工具](../scripts/cpu-idle.py)读取同一台 OPD2409 在同一次开机内的两份 `sysctl -n machdep.sm8750_cpuidle` 纯文本输出。仅适用于已有项目版 macOS 的设备，不能分析 ColorOS。在电脑上运行以下命令。

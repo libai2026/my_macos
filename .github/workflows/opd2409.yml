@@ -31,7 +31,9 @@ jobs:
           submodules: true
           persist-credentials: false
       - name: Check synthetic thermal snapshots and standby intervals on macOS
-        run: python3 tests/test_thermal.py -v
+        run: |
+          python3 tests/test_thermal.py -v
+          python3 tests/test_cpu_residency.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
       - name: Build the Wi-Fi supplicant and run its offline self-test
