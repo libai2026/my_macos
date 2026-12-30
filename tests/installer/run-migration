@@ -178,3 +178,21 @@ python3 tests/installer/test_install.py -v \
     Acceptance.test_install_refuses_an_android_that_would_not_start_afterwards
 python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_resume_rechecks_slot_and_auxiliary_images_before_erase
+
+echo "Installer candidate with downstream 0031"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0031-host-resume-progress.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_changed_installer_is_recorded_only_after_recovery_readback \
+    Acceptance.test_resume_uses_this_installs_parked_image \
+    Acceptance.test_resume_requires_the_mode_saved_with_the_table \
+    Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+    Acceptance.test_resume_needs_the_parked_installer_before_trial \
+    Acceptance.test_resume_rechecks_parked_boot_if_another_trial_is_needed \
+    Acceptance.test_trial_boot_failure_and_readback_mismatch_protect_boot_a \
+    Acceptance.test_update_boot_a_rollback_and_readback_failure \
+    Acceptance.test_parked_installer_carries_the_boot_version_abl_reads \
+    Acceptance.test_resume_reruns_trial_boot_when_boot_target_changes \
+    Acceptance.test_reset_and_resume_at_each_post_gpt_operation \
+    Acceptance.test_next_boot_install_resume_preview_and_validation \
+    Acceptance.test_resume_a_keeping_installation \
+    Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions
