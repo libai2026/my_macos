@@ -39,6 +39,29 @@ int main()
         assert(!pending.activity(earlier));
         assert(pending.next(state, scans, true, true) == 250);
     }
+    // Cached requests owe no completion. Two live scans can straddle
+    // serial rollover while the first one's completion is still due.
+    scanEndOwed(scans, kScanEndHeld, 17);
+    assert(next() == 2000);
+    poll.deadline = interval;
+    scanEndOwed(scans, kScanEndRadio, UINT32_MAX);
+    assert(poll.activity(250));
+    scanEndOwed(scans, kScanEndRadio, 0);
+    assert(!poll.activity(251));
+    assert(scanEndsFromRadio(scans, 1) == 0);
+    assert(scanEndsFromRadio(scans, UINT32_MAX) == 1);
+    assert(scanEndsFromRadio(scans, UINT32_MAX) == 0);
+    for (unsigned i = 0; i < 10; ++i) assert(next() == 250);
+    assert(scanEndsFromRadio(scans, 0) == 1);
+    assert(scanEndsFromRadio(scans, 0) == 0);
+    assert(!poll.activity(250));
+    for (unsigned i = 0; i < 4; ++i) assert(next() == 250);
+    assert(next() == 2000);
+    // Repeated link changes at each tick keep the active interval.
+    for (unsigned i = 0; i < 240; ++i) {
+        poll.activity(250);
+        assert(next() == 250);
+    }
     state.association.authorized = false;
     for (unsigned i = 0; i < 10; ++i) assert(next() == 250);
 #else
