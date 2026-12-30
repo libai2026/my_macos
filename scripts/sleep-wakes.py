@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Summarize completed SM8750 sleep cycles from one boot's existing text log."""
+"""Summarize SM8750 kernel wake records or complete pmset sleep/wake pairs."""
 import argparse
 from collections import Counter
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,69 @@ WAKE = re.compile(
     rb'(power-key|lid|usb|volume-down|timer|keyboard|interrupt ([0-9]{1,10})); '
     rb'([0-9]{1,20}) polls, ([0-9]{1,20}) IPIs, ([0-9]{1,20}) spurious, ([0-9]{1,20}) ipcc; '
     rb'(wfi|ret|cl5|ss3) \+([0-9]{1,20}) \(denied \+([0-9]{1,20}), rejected \+([0-9]{1,20})\)')
+
+
+def record_span(durations, key, duration):
+    span = durations.setdefault(key, dict(shortest=duration, longest=duration, total=0))
+    span['shortest'] = min(span['shortest'], duration)
+    span['longest'] = max(span['longest'], duration)
+    span['total'] += duration
+
+
+# pmset -g log (upstream #1117). The duration belongs to Sleep. WakeTime
+# and the trailing duration on Wake measure different things.
+PM_EVENT = re.compile(
+    rb'^(\d{4}-\S+ \S+(?: \S+)?)\s+'
+    rb'(Sleep|Wake\s+Requests|Wake|WakeDetails|DarkWake|Start|Shutdown|Restart)\b\s*(.*)$')
+PM_STAMP = re.compile(rb'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}')
+PM_SLEEP = re.compile(rb"Entering Sleep state due to '[^']+':.*\s([0-9]{1,10}) secs?")
+PM_WAKE = re.compile(rb'Wake from [^:]+:\s+due to piano\.(power-key|lid|usb|volume-down|timer|keyboard|irq)/\S+.*')
+PM_DETAILS = re.compile(rb'DriverReason:\s*piano\.([a-z-]+)\s+- DriverDetails:.*')
+
+
+def summarize_pmset(lines):
+    reasons, durations = Counter(), {}
+    start = wake = reason = None
+    detailed = False
+    for line in lines:
+        event = PM_EVENT.fullmatch(line.rstrip())
+        if not event:
+            continue
+        stamp, kind, body = event.groups()
+        if kind.endswith(b'Requests'):
+            continue
+        if not PM_STAMP.fullmatch(stamp):
+            raise ValueError('missing or invalid pmset timestamp')
+        try:
+            when = datetime.strptime(stamp.decode('ascii'), '%Y-%m-%d %H:%M:%S %z')
+        except ValueError:
+            raise ValueError('invalid pmset date or UTC offset') from None
+        if kind == b'Sleep':
+            match = PM_SLEEP.fullmatch(body)
+            if not match or start is not None or (wake is not None and when < wake):
+                raise ValueError('invalid or overlapping pmset sleep')
+            start, seconds = when, int(match[1])
+            detailed = False
+        elif kind == b'Wake':
+            match = PM_WAKE.fullmatch(body)
+            if not match or start is None or (when - start).total_seconds() != seconds:
+                raise ValueError('unpaired pmset wake, unknown reason or inconsistent sleep duration')
+            reason = match[1].decode('ascii')
+            reasons[reason] += 1
+            record_span(durations, reason, seconds)
+            start, wake = None, when
+        elif kind == b'WakeDetails':
+            match = PM_DETAILS.fullmatch(body)
+            if (not match or start is not None or when != wake or detailed
+                    or match[1].decode('ascii') != reason):
+                raise ValueError('unmatched or conflicting pmset wake details')
+            detailed = True
+        else:
+            raise ValueError('select direct pmset sleep/wake pairs from one boot')
+    if start is not None or not reasons:
+        raise ValueError('expected complete pmset sleep/wake pairs')
+    return dict(source='pmset', pairs=sum(reasons.values()), wake_reasons=reasons,
+                sleep_seconds_by_wake_reason=durations)
 
 
 def summarize(lines):
@@ -80,10 +144,7 @@ def summarize(lines):
         preparing = armed = None
         notice = 'unknown'
         reasons[key] += 1
-        span = durations.setdefault(key, dict(shortest=ms, longest=ms, total=0))
-        span['shortest'] = min(span['shortest'], ms)
-        span['longest'] = max(span['longest'], ms)
-        span['total'] += ms
+        record_span(durations, key, ms)
         activity.update(polls=polls, ipis=ipis, spurious=spurious, ipcc=ipcc)
         group = levels.setdefault(level.decode('ascii'), Counter())
         group.update(cycles=1, sleep_ms=ms, entries=entries, denied=denied, rejected=rejected,
@@ -97,14 +158,16 @@ def summarize(lines):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--pmset', action='store_true', help='read direct piano.* wakes in pmset -g log (seconds)')
     parser.add_argument('log', help='text file or - for stdin')
     args = parser.parse_args()
+    analyze = summarize_pmset if args.pmset else summarize
     try:
         if args.log == '-':
-            result = summarize(sys.stdin.buffer)
+            result = analyze(sys.stdin.buffer)
         else:
             with Path(args.log).open('rb') as stream:
-                result = summarize(stream)
+                result = analyze(stream)
     except OSError:
         parser.error('cannot read the log')
     except ValueError as error:

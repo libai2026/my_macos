@@ -9,23 +9,66 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/sleep-wakes.py'
 ROW = ('PRIVATE kernel: sm8750-sleep: suspend 12345: woke after 2.009 s by usb; '
        '7 polls, 6 IPIs, 5 spurious, 4 ipcc; ss3 +0 (denied +3, rejected +1)\n')
+# Reduced from upstream #1117. No identifiers, app names or wake schedules.
+SLEEP = ("2026-12-30 02:52:06 +0800 Sleep   \tEntering Sleep state due to "
+         "'Software Sleep pid=-1':TCPKeepAlive=active Using Batt (Charge:87%) 12 secs\n")
+WAKE = ('2026-12-30 02:52:18 +0800 Wake   \tWake from Invalid [CDNVA] : '
+        'due to piano.usb/UserActivity Assertion Using BATT (Charge:87%)\n')
+DETAIL = '2026-12-30 02:52:18 +0800 WakeDetails   \tDriverReason:piano.usb - DriverDetails:\n'
 
 
 class SleepWakes(unittest.TestCase):
-    def read(self, data, code=0, *, file=False):
+    def read(self, data, code=0, *, file=False, pmset=False):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'PRIVATE.log'
             if file:
                 path.write_text(data)
-            run = subprocess.run([sys.executable, SCRIPT, path if file else '-'],
+            flags = ['--pmset'] if pmset else []
+            run = subprocess.run([sys.executable, SCRIPT, *flags, path if file else '-'],
                                  input='' if file else data, text=True, capture_output=True)
         self.assertEqual(run.returncode, code, run.stderr)
-        for marker in ('PRIVATE', '12345'):
+        for marker in ('PRIVATE', '12345', '2026-12-30', '02:52:', '87%'):
             self.assertNotIn(marker, run.stderr + run.stdout)
         if code:
             self.assertEqual(run.stdout, '')
         else:
             return json.loads(run.stdout)
+
+    def test_pmset_usb_wake_ignores_assertions_requests_and_waketime(self):
+        log = ('2026-12-30 02:52:01 +0800 Assertions PRIVATE IOPMrootDomain:piano.usb\n'
+               + SLEEP + '2026-12-30 02:52:07 +0800 Wake Requests [PRIVATE request=SleepService]\n'
+               '2026-12-30 02:52:07 +0800 PM Client Acks Delays to Sleep notifications: PRIVATE\n'
+               + WAKE + DETAIL +
+               '2026-12-30 02:52:18 +0800 Kernel Client Acks Sm8750Wifi driver is slow (293 ms)\n'
+               '2026-12-30 02:52:18 +0800 WakeTime WakeTime: 6148914691.228 sec\n')
+        self.assertEqual(self.read(log, pmset=True, file=True), {
+            'source': 'pmset', 'pairs': 1, 'wake_reasons': {'usb': 1},
+            'sleep_seconds_by_wake_reason': {'usb': dict(shortest=12, longest=12, total=12)}})
+        self.read(log, 2)
+        self.read(ROW, 2, pmset=True)
+
+    def test_pmset_midnight_offset_change_and_multiple_reasons(self):
+        midnight = (SLEEP.replace('02:52:06', '23:59:59').replace('12 secs', '1 sec') +
+                    WAKE.replace('30 02:52:18 +0800', '31 01:00:00 +0900').replace('87%)\n', '87%) 30 secs\n'))
+        other = (SLEEP + WAKE + DETAIL).replace('usb', 'keyboard').replace('02:', '03:')
+        log = (SLEEP + WAKE + other + midnight).replace('\n', '\r\n')
+        report = self.read(log, pmset=True)
+        self.assertEqual(report['wake_reasons'], {'usb': 2, 'keyboard': 1})
+        self.assertEqual(report['sleep_seconds_by_wake_reason']['usb'], dict(shortest=1, longest=12, total=13))
+
+    def test_pmset_refuses_partial_conflicting_or_interrupted_pairs(self):
+        pair = SLEEP + WAKE
+        for invalid in (SLEEP, WAKE, DETAIL, SLEEP + DETAIL + WAKE, pair + SLEEP, pair + WAKE,
+                        SLEEP + SLEEP + WAKE, pair + pair, pair + DETAIL + DETAIL,
+                        pair + DETAIL.replace('usb', 'keyboard'), pair + DETAIL.replace(':18', ':19'),
+                        pair + DETAIL.replace(' +0800', ''), pair.replace('12 secs', '13 secs'),
+                        pair.replace('12 secs', ''), pair.replace('02:52', '24:52'),
+                        pair.replace('+0800', '+2500'), pair.replace('piano.usb', 'piano.usbx'),
+                        pair.replace('piano.usb', 'piano.cancelled'), pair.replace('piano.usb', 'piano.aborted'),
+                        pair.replace('piano.usb', 'PRIVATE'), pair.replace('Wake   ', 'DarkWake   '),
+                        SLEEP + '2026-12-30 02:52:07 +0800 Start PRIVATE\n' + WAKE):
+            with self.subTest(invalid=invalid):
+                self.read(invalid, 2, pmset=True)
 
     def test_activity_does_not_count_as_a_wake(self):
         skipped = 'sm8750-sleep: suspend 12346 cancelled before the park by PRIVATE\n'
