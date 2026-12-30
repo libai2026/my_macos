@@ -224,6 +224,8 @@ jobs:
         run: tests/keyboard/run-boost
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
         run: tests/power/run-idle
+      - name: Replay simultaneous Wi-Fi status and diagnostic logging decisions
+        run: tests/power/run-wifi-logs
       - name: Check first and last CPU idle latency holds around nested SCM calls
         working-directory: upstream
         run: |
@@ -420,6 +422,7 @@ jobs:
           check_patch 0088-storage-boost storage-boost
           check_patch 0089-cover-boost cover-boost
           check_patch 0090-gpu-residency gpu-residency
+          check_patch 0091-wifi-logging wifi-logging
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

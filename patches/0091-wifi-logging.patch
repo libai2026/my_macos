@@ -1,0 +1,294 @@
+From 4b2d40da0dd01352d5594a65ab46afdade2b68e2 Mon Sep 17 00:00:00 2001
+From: jaychoutzj <jaychoutzj@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:10:53 +0800
+Subject: [PATCH] wifi: skip routine Apple80211 errnos in IOUserClient selector
+ logging
+
+Sm8750Wifi80211Uc::externalMethod() logged noteSelector() on every
+non-zero IOReturn, and Sm8750Wifi80211::ucRequest() also forwarded every
+non-EIO Apple80211 errno to noteUcFailure() and logged every scan list
+end unconditionally. Because ucRequest() returns routine Apple80211
+POSIX status errnos (ENOENT when unassociated, EIO at SCAN_RESULT list
+end, EPWROFF when powered off, EOPNOTSUPP for unsupported probes) as
+non-zero IOReturn values, normal macOS airportd/CoreWiFi traffic
+generated 50,000+ redundant kernel log lines per 3 hours and exhausted
+the 32-line fUcFailureLogs budget within seconds of boot, hiding genuine
+IOUserClient transport faults.
+
+Classify those four routine status returns in isExpectedStatusErrno()
+(scoping ENOENT to GETs and EIO to GET SCAN_RESULT so SET-side errors
+remain unexpected), preserve Seen::first() one-line-per-kind logging in
+apple80211(), reuse the existing 32-line failure cap for unexpected
+selector errors in ucShouldLogSelector(), share kScanLinesMax for the
+user-client list-end line, and update fCalls/fSeen atomically across
+concurrent airportd threads.
+
+Co-Authored-By: Gemini 4 Neon High <noreply@google.com>
+---
+ drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h | 21 ++++++++++++++-----
+ .../soc/wifi/Sm8750Wifi/Sm8750Wifi80211Uc.h   | 20 +++++++++++-------
+ .../wifi/Sm8750Wifi/Sm8750WifiUcTransport.h   | 15 +++++++++++++
+ drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h  | 12 +++++++++++
+ .../wifi/Sm8750Wifi/tests/apple80211_host.cpp | 20 ++++++++++++++++++
+ .../soc/wifi/Sm8750Wifi/tests/iouc_host.cpp   | 21 +++++++++++++++++++
+ 6 files changed, 96 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+index a3d9126..9d02a77 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211.h
+@@ -100,6 +100,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   uint32_t fUcScanRecords = 0;     // records in the current selector-0 scan
+   bool fUcScanActive = false;
+   uint32_t fUcFailureLogs = 0;     // rate limit for raw user-client failure diagnostics
++  uint32_t fUcSelectorErrorLogs = 0;  // rate limit for unexpected selector error lines
+   uint32_t fScanLines = 0;   // the scans logged one by one (with the asking process), at most kScanLinesMax
+   uint64_t fScanSerial = 0;  // every SCAN_REQ gets one (ADOPTION.md 6.1 item 3): the 15 ms CoreWLAN scan is found by it
+   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
+@@ -182,9 +183,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
+   void stop(IOService *provider) override;
+   // the user client's side (Sm8750Wifi80211Uc.h)
+   IOReturn newUserClient(task_t owningTask, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
+-  IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType);
++  IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType,
++                     bool &expectedStatus);
+   uint32_t ucMode();
+   void noteUserClient(const char *what, task_t task, uint32_t type, uint64_t calls);
++  bool shouldLogSelector(bool first, bool success, bool expectedStatus)
++  {
++    return sm8750wifi::a80211::ucShouldLogSelector(first, success, expectedStatus, fUcSelectorErrorLogs);
++  }
+   void noteSelector(uint32_t selector, uint32_t inBytes, uint32_t inDescriptorBytes, uint32_t outBytes,
+                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
+                     IOReturn result, uint64_t calls);
+@@ -1526,10 +1532,12 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
+ 
+ // An apple80211 request through the client: the five fields of the structure read, the request answered by the same handler the
+ // ioctls use, and the driver's errno returned unchanged.  For a raw get, IO80211's variable structure output is the data buffer.
+-IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType)
++IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType,
++                                    bool &expectedStatus)
+ {
+   using namespace sm8750wifi::a80211;
+   requestType = ~0u;
++  expectedStatus = false;
+   uint32_t cmd = ~0u, length = ~0u, type = ~0u;
+   int32_t val = 0;
+   uint64_t data = 0;
+@@ -1716,10 +1724,12 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
+     records = fUcScanRecords;
+     fUcScanActive = false;
+     IOLockUnlock(fLock);
+-    note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
++    if (__atomic_load_n(&fScanLines, __ATOMIC_RELAXED) <= kScanLinesMax)
++      note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
+   }
+   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
+-  if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
++  expectedStatus = e > 0 && isExpectedStatusErrno(cmd == kUcSetCmd, int32_t(type), e);
++  if (!expectedStatus)
+     noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, result);
+   return result;
+ }
+@@ -1758,8 +1768,9 @@ void Sm8750Wifi80211::noteUcFailure(const char *reason, const IOExternalMethodAr
+ {
+   // A malformed caller can hit this path repeatedly while CoreWLAN retries. Keep enough evidence for the next boot without
+   // turning a retry loop into a console flood or logging raw payload bytes (inline SET 20/SET 3 carry credentials).
++  if (__atomic_load_n(&fUcFailureLogs, __ATOMIC_RELAXED) >= sm8750wifi::a80211::kUcFailureLogLimit) return;
+   const uint32_t serial = __atomic_fetch_add(&fUcFailureLogs, 1u, __ATOMIC_RELAXED);
+-  if (serial >= 32) return;
++  if (serial >= sm8750wifi::a80211::kUcFailureLogLimit) return;
+   auto contains = [](uint64_t pointer, const void *base, uint32_t bytes) {
+     if (!base || !bytes) return false;
+     const uint64_t begin = reinterpret_cast<uint64_t>(base);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211Uc.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211Uc.h
+index ad4735a..a37bddf 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211Uc.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi80211Uc.h
+@@ -125,7 +125,7 @@ bool Sm8750Wifi80211Uc::start(IOService *provider)
+ 
+ IOReturn Sm8750Wifi80211Uc::clientClose()
+ {
+-  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, fCalls);
++  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
+   terminate();
+   return kIOReturnSuccess;
+ }
+@@ -141,7 +141,7 @@ void Sm8750Wifi80211Uc::free()
+ // EventMonitoringInit falls back to it), so the port is only logged.
+ IOReturn Sm8750Wifi80211Uc::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
+ {
+-  if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), fCalls);
++  if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
+   const IOReturn result = IOUserClient::registerNotificationPort(port, type, refCon);
+   if (fOwner && result != kIOReturnSuccess)
+     fOwner->noteUcFailure("notification port registration failed", nullptr, ~0u, 0, 0, ~0u, 0, result);
+@@ -157,7 +157,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
+     fOwner->noteUcFailure("externalMethod arguments are null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNotReady);
+     return kIOReturnNotReady;
+   }
+-  ++fCalls;
++  const uint64_t call = __atomic_add_fetch(&fCalls, 1u, __ATOMIC_RELAXED);
+   const uint32_t inBytes = args->structureInputSize;
+   const uint32_t inDescriptorBytes = args->structureInputDescriptor
+                                          ? (args->structureInputDescriptor->getLength() > UINT32_MAX
+@@ -175,6 +175,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
+   IOReturn result = kIOReturnUnsupported;
+   uint32_t answered = 0;   // bytes of the structure output written
+   uint32_t requestType = ~0u;
++  bool expectedStatus = false;
+   switch (selector) {
+   case kUcSelRequest:
+   case kUcSelRequestBig:
+@@ -182,7 +183,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
+     // owner prepares input/output around the whole request before any
+     // readBytes/writeBytes (Sm8750Wifi80211.h::ucRequest), then completes them
+     // on every return path; this dispatch itself only selects the request.
+-    result = fOwner->ucRequest(args, selector == kUcSelRequestBig, answered, requestType);
++    result = fOwner->ucRequest(args, selector == kUcSelRequestBig, answered, requestType, expectedStatus);
+     break;
+   case kUcSelUseIouc:
+   case kUcSelDkSupport:
+@@ -206,10 +207,13 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
+     fOwner->noteUcFailure("unsupported user-client selector", args, ~0u, 0, 0, requestType, 0, result);
+     break;
+   }
+-  const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
+-  if (selector < kUcSelMax) fSeen |= 1u << selector;
+-  if (first || result != kIOReturnSuccess)
++  bool first = false;
++  if (selector < kUcSelMax) {
++    const uint32_t bit = 1u << selector;
++    first = (__atomic_fetch_or(&fSeen, bit, __ATOMIC_RELAXED) & bit) == 0;
++  }
++  if (fOwner->shouldLogSelector(first, result == kIOReturnSuccess, expectedStatus))
+     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
+-                         args->scalarOutputCount, requestType, answered, result, fCalls);
++                         args->scalarOutputCount, requestType, answered, result, call);
+   return result;
+ }
+diff --git a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiUcTransport.h b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiUcTransport.h
+index 9e3468d..597ddf8 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiUcTransport.h
++++ b/drivers/soc/wifi/Sm8750Wifi/Sm8750WifiUcTransport.h
+@@ -21,6 +21,21 @@ inline bool ucCommandAccepted(uint32_t command)
+   return command == kUcGetCmd || command == kUcSetCmd;
+ }
+ 
++// Per-boot cap for repeated IOUserClient failure diagnostics (shared with
++// Sm8750Wifi80211::noteUcFailure), preventing retry loops from flooding logs.
++constexpr uint32_t kUcFailureLogLimit = 32;
++
++// Log the first call to each selector on a client and up to kUcFailureLogLimit
++// unexpected selector errors; skip repeated successes and routine Apple80211
++// status errnos (already logged once per kind by Seen::first()).
++inline bool ucShouldLogSelector(bool first, bool success, bool expectedStatus, uint32_t &errorLogs)
++{
++  if (first) return true;
++  if (success || expectedStatus) return false;
++  if (__atomic_load_n(&errorLogs, __ATOMIC_RELAXED) >= kUcFailureLogLimit) return false;
++  return __atomic_fetch_add(&errorLogs, 1u, __ATOMIC_RELAXED) < kUcFailureLogLimit;
++}
++
+ // Apple80211IOCTLSetWrapper copies a SET payload into the IOUserClient's
+ // kernel input structure immediately after the command/length words.  The
+ // selector's `data` word at offset 0x08 is therefore the first eight payload
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+index fadcd4e..2d5d142 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiApple80211.h
+@@ -308,6 +308,18 @@ constexpr int kErrUnsupported = 102;  // EOPNOTSUPP on Darwin
+ constexpr int kErrInval = 22, kErrFault = 14;
+ constexpr int kErrAccess = 13;        // EACCES, IO80211's answer to a caller without the Wi-Fi entitlement
+ 
++// Routine Apple80211 status returns in normal operation (unassociated GETs,
++// end of SCAN_RESULT iteration, radio off, unsupported requests). Seen::first()
++// logs each distinct (type, set, length, error) once; these are not user-client
++// transport failures.
++inline bool isExpectedStatusErrno(bool set, int32_t type, int error)
++{
++  if (error == kErrUnsupported || error == kErrPowerOff) return true;
++  if (!set && error == kErrNotAssociated) return true;
++  if (!set && type == kScanResult && error == kErrEndOfResults) return true;
++  return false;
++}
++
+ // ---------------------------------------------------------------------------------------------------------- who may ask
+ // The Wi-Fi entitlement of IO80211Family 1200.13.1 (the pinned collection): IO80211APIUserClient::initWithTask refuses a task
+ // without it (checkEntitlement: copyClientEntitlement is true), and over the ioctls setCountryCode answers EACCES to a caller
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
+index 6d29783..3d0231f 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/apple80211_host.cpp
+@@ -1411,6 +1411,26 @@ int main()
+     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
+   }
+ 
++  // ---- Routine Apple80211 status errnos vs unexpected IOUC/driver failures
++  {
++    CHECK(isExpectedStatusErrno(false, kSsid, kErrNotAssociated));
++    CHECK(isExpectedStatusErrno(false, kBssid, kErrNotAssociated));
++    CHECK(isExpectedStatusErrno(false, kScanResult, kErrEndOfResults));
++    CHECK(isExpectedStatusErrno(false, kScanResult, kErrPowerOff));
++    CHECK(isExpectedStatusErrno(true, kScanReq, kErrPowerOff));
++    CHECK(isExpectedStatusErrno(false, 346, kErrUnsupported));
++    CHECK(isExpectedStatusErrno(true, kVirtualIfCreate, kErrUnsupported));
++    // Non-routine failures and SET-side EIO/ENOENT must remain unexpected.
++    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrNotAssociated));
++    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrEndOfResults));
++    CHECK(!isExpectedStatusErrno(false, kSsid, kErrEndOfResults));
++    CHECK(!isExpectedStatusErrno(false, kSsid, kErrFault));
++    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrInval));
++    CHECK(!isExpectedStatusErrno(true, kCipherKey, kErrAccess));
++    CHECK(!isExpectedStatusErrno(false, kSsid, 0));
++    CHECK(!isExpectedStatusErrno(false, kSsid, -1));
++  }
++
+   if (failures) {
+     std::printf("apple80211_host: %d failure(s)\n", failures);
+     return 1;
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/iouc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/iouc_host.cpp
+index e299762..438b08e 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/iouc_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/iouc_host.cpp
+@@ -61,10 +61,12 @@ struct FakeArguments {
+ int main()
+ {
+   using sm8750wifi::a80211::DescriptorPreparation;
++  using sm8750wifi::a80211::kUcFailureLogLimit;
+   using sm8750wifi::a80211::kUcGetCmd;
+   using sm8750wifi::a80211::kUcSetCmd;
+   using sm8750wifi::a80211::readDescriptor;
+   using sm8750wifi::a80211::ucCommandAccepted;
++  using sm8750wifi::a80211::ucShouldLogSelector;
+   using sm8750wifi::a80211::writeDescriptor;
+   constexpr uint32_t requestBytes = 0x3c30;
+   constexpr uint32_t replyBytes = 0x2720;
+@@ -123,6 +125,25 @@ int main()
+   assert(output.prepares == 1 && output.completes == 1 && !output.prepared);
+   assert(output.bytes[0x271c] == 0x22 && output.bytes[0x271f] == 0x55);
+   assert(!writeDescriptor(&output, args.structureOutputDescriptorSize, 0x271f, marker, sizeof marker));
++
++  // Selector log gating: first call per selector always logs without burning the
++  // failure budget; repeated successes and routine Apple80211 status errnos are
++  // silent; unexpected errors stop at kUcFailureLogLimit without wrapping.
++  uint32_t errorLogs = 0;
++  assert(ucShouldLogSelector(true, true, false, errorLogs) && errorLogs == 0);
++  assert(ucShouldLogSelector(true, false, true, errorLogs) && errorLogs == 0);
++  assert(ucShouldLogSelector(true, false, false, errorLogs) && errorLogs == 0);
++  assert(!ucShouldLogSelector(false, true, false, errorLogs) && errorLogs == 0);
++  for (uint32_t i = 0; i < 1000; ++i)
++    assert(!ucShouldLogSelector(false, false, true, errorLogs));
++  assert(errorLogs == 0);
++  uint32_t logged = 0;
++  for (uint32_t i = 0; i < kUcFailureLogLimit + 10; ++i)
++    if (ucShouldLogSelector(false, false, false, errorLogs)) ++logged;
++  assert(logged == kUcFailureLogLimit && errorLogs == kUcFailureLogLimit);
++  assert(ucShouldLogSelector(true, true, false, errorLogs));
++  assert(errorLogs == kUcFailureLogLimit);
++
+   std::puts("iouc_host: all checks passed");
+   return 0;
+ }
+-- 
+2.25.1

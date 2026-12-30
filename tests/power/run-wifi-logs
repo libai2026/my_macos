@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+wifi=drivers/soc/wifi/Sm8750Wifi
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$out/ErhaiWifiBoard.h"
+# Only log decisions run here. The transport and the logger are host stand-ins.
+python3 - "$wifi" "$out" <<'PY'
+from pathlib import Path
+import sys
+wifi, out = map(Path, sys.argv[1:])
+owner = (wifi / 'Sm8750Wifi80211.h').read_text()
+client = (wifi / 'Sm8750Wifi80211Uc.h').read_text()
+
+def block(source, start, stop):
+    if source.count(start) != 1:
+        raise ValueError('missing or ambiguous Wi-Fi log decision')
+    i = source.index(start)
+    return source[i:source.index(stop, i)]
+
+(out / 'failure.inc').write_text(block(owner, '  if (__atomic_load_n(&fUcFailureLogs,', '  auto contains ='))
+(out / 'result.inc').write_text(block(owner, '  const IOReturn result = e > 0 ?', '\n}'))
+(out / 'selector.inc').write_text(block(client, '  bool first = false;', '    fOwner->noteSelector(') +
+                                  '    ++selectors;\n')
+(out / 'gate.inc').write_text(block(owner, '  bool shouldLogSelector(', '  void noteSelector('))
+(out / 'ids.inc').write_text(block(client, 'enum : uint32_t {\n  kUcSelRequest =', '// The user-client switches'))
+PY
+c++ -std=c++20 -pthread -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$wifi" -Idrivers/soc/wifi/include -Idrivers/common/include "$here/wifi-logs.cpp" -o "$out/replay"
+"$out/replay"
