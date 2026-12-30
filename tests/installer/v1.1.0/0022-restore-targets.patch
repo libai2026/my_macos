@@ -1,0 +1,215 @@
+From 4c5f790dd13607493b10dc182a9d6802b75015b0 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:26:44 +0800
+Subject: [PATCH] installer: match tablet discard targets to the internal GPT
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Resolve each planned partition by number on the selected internal disk.
+Check its alias, kernel identity and extent before discard. Check both
+Android targets together on restore and keep host fastboot unchanged.
+Cover stale mappings, external duplicate names and Linux resume.
+
+平板按内置盘和分区号核对内核映射、起点及长度，避免按名称选到外接盘。
+恢复时先核对两个目标再擦除，覆盖映射过期、重名分区和 Linux 续装。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 77 ++++++++++++++++++++++++++++++++++
+ tools/installer/main.py        |  7 +++-
+ tools/installer/tablet.py      | 23 +++++++++-
+ tools/installer/transport.py   |  8 ++--
+ 4 files changed, 107 insertions(+), 8 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 149395f6..af78a1ee 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -103,6 +103,7 @@ class Tablet:
+         self.power(80, False)
+         for name, data in [('boot_a', boot), ('init_boot_a', aux[0]), ('vendor_boot_a', aux[1])]:
+             (self.root / 'dev/disk/by-partlabel' / name).write_bytes(data)
++        (self.root / CFG['disk'].lstrip('/')).symlink_to('../sda')
+         for number in range(1, 129):
+             (self.root / f'{CFG["disk"]}{number}'.lstrip('/')).symlink_to(f'../sda{number}')
+         self.sysfs()
+@@ -134,6 +135,7 @@ class Tablet:
+             node.mkdir(parents=True)
+             (node / 'uevent').write_text(f'MAJOR=8\nMINOR={p.number}\nDEVNAME=sda{p.number}\nDEVTYPE=partition\n'
+                                          f'PARTN={p.number}\nPARTNAME={p.name}\n')
++            (node / 'start').write_text(f'{p.first * CFG["sector_bytes"] // 512}\n')
+             (node / 'size').write_text(f'{p.size // 512}\n')
+             device = self.root / f'dev/sda{p.number}'
+             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+@@ -1265,6 +1267,81 @@ class TabletFlows(unittest.TestCase):
+             self.run_installer(self.installer(t, 'restore-android', run=2))
+         self.assertEqual(t.events, [])
+ 
++    def test_restore_checks_both_kernel_targets_before_either_discard(self):
++        t, _ = self.install('android-macos')
++        installed = t.table
++        stock = host.stock_table()
++        for target in ('userdata', 'metadata'):
++            number = stock.part(target).number
++            block = t.root / f'sys/class/block/sda{number}'
++            link = t.root / f'{CFG["disk"]}{number}'.lstrip('/')
++            for index, field in enumerate(('start', 'size', 'PARTN', 'PARTNAME', 'DEVNAME', 'DEVTYPE', 'link')):
++                with self.subTest(target=target, field=field):
++                    t.table = installed
++                    t.sysfs()
++                    t.events.clear()
++                    app = self.installer(t, 'restore-android', run=f'{target}-{index}')
++                    write = app.write_table
++
++                    def stale(*args):
++                        write(*args)
++                        if field == 'link':
++                            link.unlink()
++                            link.symlink_to(f'../sdb{number}')
++                        elif field in ('start', 'size'):
++                            (block / field).write_text('1\n')
++                        else:
++                            info = block / 'uevent'
++                            info.write_text(info.read_text().replace(field + '=', field + '=other'))
++
++                    app.write_table = stale
++                    with self.assertRaisesRegex(ValueError, target):
++                        self.run_installer(app)
++                    self.assertEqual(t.events, [('flash', name) for name in ('init_boot_a', 'vendor_boot_a', 'boot_a')]
++                                     + [('table', 'gpt')])
++                    self.assertFalse(any(c.startswith('blkdiscard ') for c in app.channel.commands))
++                    if field == 'link':
++                        link.unlink()
++                        link.symlink_to(f'../sda{number}')
++
++    def test_install_and_resume_recheck_linux_before_discard(self):
++        t = self.tablet()
++        for run in (0, 1):
++            app = self.installer(t, 'install', 'android-linux-macos', run=run)
++            if not run:
++                write = app.write_table
++
++                def stale(*args):
++                    write(*args)
++                    number = t.table.part('linux_rootfs').number
++                    (t.root / f'sys/class/block/sda{number}/start').write_text('1\n')
++
++                app.write_table = stale
++            with self.assertRaisesRegex(ValueError, 'linux_rootfs'):
++                self.run_installer(app)
++            self.assertEqual(app.resumed, bool(run))
++            self.assertEqual([event[1] for event in t.events if event[0] == 'erase'], ['userdata', 'metadata'])
++
++    def test_discard_ignores_duplicate_labels_on_an_external_disk(self):
++        t = self.tablet()
++        for mode in ('install', 'restore-android'):
++            with self.subTest(mode=mode):
++                app = self.installer(t, mode, 'android-linux-macos' if mode == 'install' else None)
++                write = app.write_table
++                names = ['userdata', 'metadata'] + (['linux_rootfs', 'linux_data'] if mode == 'install' else [])
++
++                def duplicate(*args):
++                    write(*args)
++                    for name in names:
++                        block = t.root / 'sys/class/block' / ('external-' + name)
++                        block.mkdir()
++                        (block / 'uevent').write_text(f'DEVNAME=sdb1\nPARTNAME={name}\n')
++
++                app.write_table = duplicate
++                self.run_installer(app)
++                self.assertEqual([c for c in app.channel.commands if c.startswith('blkdiscard ')],
++                                 ['blkdiscard /dev/sda' + str(t.table.part(n).number) for n in names])
++
+     def test_restore_android_writes_the_triplet_before_the_table(self):
+         t, _ = self.install('android-macos')
+         t.events.clear()
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 22f75e00..c0a5f928 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -1464,11 +1464,14 @@ class Installer:
+             self.fb.flash(name, images / (name + '.img'))
+         self.reconnect()
+ 
++    def erase_android(self, table):
++        for name in ('userdata', 'metadata'):
++            self.fb.run('erase', name)
++
+     def restore_table(self, original):
+         self.write_table(self.table, original, commands(self.table, original))
+         self.to_bootloader()
+-        for name in ('userdata', 'metadata'):
+-            self.fb.run('erase', name)
++        self.erase_android(original)
+         if self.android == 'b':
+             print('Original GPT restored. Android is in slot B: with the tablet in fastboot, run '
+                   'fastboot --set-active=b && fastboot reboot', flush=True)
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index b9d8ba9a..897a0af4 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -676,7 +676,7 @@ class TabletInstaller(main.Installer):
+         handlers = dict(
+             table=lambda name: self.write_table(original, new, cmd),
+             format=lambda name: self.format_esp(new, keep),
+-            erase=lambda name: self.fb.run('erase', name),
++            erase=lambda name: self.fb.discard(self.erase_device(new.part(name))),
+             flash=lambda name: self.flash_nvram(new),
+             environment=lambda name: self.fetch_env(new),
+             assemble=lambda name: self.assemble(new),
+@@ -949,6 +949,27 @@ class TabletInstaller(main.Installer):
+             self.fb.flash('boot_a', backup / 'boot_a.img')
+             raise
+ 
++    def erase_device(self, part):
++        # The kernel may still have the old layout. A USB disk may also carry the same partition label.
++        number = str(part.number)
++        node = self.path(CFG['disk']).resolve().name + number
++        device = '/dev/' + node
++        block = self.path('/sys/class/block') / node
++        info = dict(line.split('=', 1) for line in (block / 'uevent').read_text().splitlines())
++        # As in boot_slot.mark_live, sysfs counts in 512-byte units, even on a 4 KiB disk.
++        start, size = (int((block / key).read_text()) * 512 for key in ('start', 'size'))
++        need(self.path(CFG['disk'] + number).resolve() == self.path(device) and
++             info.get('DEVNAME') == node and info.get('DEVTYPE') == 'partition' and
++             info.get('PARTN') == number and info.get('PARTNAME') == part.name and
++             start == part.first * CFG['sector_bytes'] and size == part.size,
++             f'Kernel partition differs from the planned GPT: {part.name}')
++        return device
++
++    def erase_android(self, table):
++        devices = [self.erase_device(table.part(name)) for name in ('userdata', 'metadata')]
++        for device in devices:
++            self.fb.discard(device)
++
+     def restore_android(self):
+         self.events.step('check')
+         self.check_power()
+diff --git a/tools/installer/transport.py b/tools/installer/transport.py
+index 22f9b6a4..a33a07bc 100644
+--- a/tools/installer/transport.py
++++ b/tools/installer/transport.py
+@@ -357,9 +357,7 @@ class LocalFastboot:
+         print('LOCAL fastboot ' + shlex.join(args), flush=True)
+         if args[0] == 'getvar':
+             return f'{args[1]}: {self.variable(args[1])}\n'
+-        if args[0] == 'erase':
+-            self.erase(args[1])
+-        elif 'flash' in args:
++        if 'flash' in args:
+             self.flash(args[-2], args[-1])
+         elif args[0] != 'reboot':   # the setup server restarts the tablet once the user has seen the result
+             raise ValueError('Not available on the tablet: fastboot ' + args[0])
+@@ -407,9 +405,9 @@ class LocalFastboot:
+         node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
+         return '/dev/' + node
+ 
+-    def erase(self, name):
++    def discard(self, device):
+         self.shell.run('blockdev --setrw ' + self.disk)
+-        self.shell.run('blkdiscard ' + quote(self.device(name)))
++        self.shell.run('blkdiscard ' + quote(device))
+ 
+     def flash(self, name, path):
+         self.shell.run('blockdev --setrw ' + self.disk)

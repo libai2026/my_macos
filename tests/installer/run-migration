@@ -49,3 +49,13 @@ python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
     TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
     TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+
+echo "Installer candidate with downstream 0022"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0022-restore-targets.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_checks_both_kernel_targets_before_either_discard \
+    TabletFlows.test_discard_ignores_duplicate_labels_on_an_external_disk \
+    TabletFlows.test_install_and_resume_recheck_linux_before_discard \
+    TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others
