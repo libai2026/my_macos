@@ -1,0 +1,238 @@
+From c45afaec43785bc4f91bacf6960414304a43a211 Mon Sep 17 00:00:00 2001
+From: lester2pastm <25032501+lester2pastm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:53:56 +0800
+Subject: [PATCH] wifi: reject explicit peer association failures
+
+Read the status word emitted by WCN7860 and only accept a confirmation for the posted peer association. Let existing candidate teardown handle explicit firmware rejection; keep the no-confirmation timeout unchanged.
+
+Related to #1136; this corrects an independent STA defect and does not claim to fix the cross-band firmware crash.
+
+Co-Authored-By: GPT-6.2 Astra <noreply@openai.com>
+---
+ drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h       |  6 +-
+ drivers/soc/wifi/Sm8750Wifi/WifiSta.h         |  9 ++-
+ .../soc/wifi/Sm8750Wifi/tests/assoc_host.cpp  | 11 ++-
+ .../soc/wifi/Sm8750Wifi/tests/sta_host.cpp    | 79 ++++++++++++++++++-
+ drivers/soc/wifi/tests/he_assoc.cpp           | 11 ++-
+ 5 files changed, 105 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+index 444b2cc..89eec75 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
+@@ -763,16 +763,20 @@ struct PeerAssocConf {
+   bool seen = false;
+   uint32_t vdevId = 0;
+   uint8_t peer[6] = {};
++  uint32_t status = 0;
+ };
+ 
+ inline bool assocParsePeerAssocConf(PeerAssocConf &out, const uint8_t *payload, uint32_t length)
+ {
+   uint32_t size = 0;
+   const uint8_t *ev = wmiFind(payload, length, kWmiTagPeerAssocConfEvent, &size);
+-  if (!ev || size < 3 * 4) return false;
++  // OnePlusOSS SM8750 d50b305f7d fw-api/fw/wmi_unified.h:30422–30434, and C.34 amss20.bin at 0x17d2e88:
++  // the status word follows the VDEV and MAC (0: OK, 1: peer not present). A short event cannot confirm success.
++  if (!ev || size < 4 * 4) return false;
+   out.seen = true;
+   out.vdevId = wmiGet(ev, 0);
+   for (unsigned i = 0; i < 6; ++i) out.peer[i] = ev[4 + i];
++  out.status = wmiGet(ev, 3);
+   return true;
+ }
+ 
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+index 75e5b6b..403e1c1 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
+@@ -44,7 +44,7 @@ enum StaStep : int {
+ enum StaError : int {
+   kStaErrNone = 0, kStaErrNoProfile = -1, kStaErrNotFound = -2, kStaErrSecurity = -3, kStaErrTimeout = -4,
+   kStaErrStartRefused = -5, kStaErrAuthRefused = -6, kStaErrAssocRefused = -7, kStaErrNoAnswer = -8, kStaErrBuild = -9,
+-  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12,
++  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12, kStaErrPeerAssocRefused = -13,
+ };
+ 
+ // sm8750-wifi-l7 (a bitmask; a decimal value is always safe to write)
+@@ -166,6 +166,7 @@ inline const char *staErrorName(int error)
+   case kStaErrStartRefused: return "the firmware refused to start the device";
+   case kStaErrAuthRefused: return "the access point refused the authentication";
+   case kStaErrAssocRefused: return "the access point refused the association";
++  case kStaErrPeerAssocRefused: return "the firmware refused the peer's association";
+   case kStaErrNoAnswer: return "the access point did not answer";
+   case kStaErrBuild: return "a message could not be built";
+   case kStaErrDisconnected: return "the access point ended the association";
+@@ -1501,7 +1502,11 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
+   case kWmiEvtPeerAssocConf: {
+     PeerAssocConf c;
+     if (!assocParsePeerAssocConf(c, payload, length) || c.vdevId != s.options.vdevId) return false;
+-    if (s.step == kStaPeerAssoc && !s.peerAssocConf) {
++    if (s.step == kStaPeerAssoc && !s.peerAssocConf && s.peerAssocSent && !s.outLength && sameMac(c.peer, s.bssid)) {
++      if (c.status != 0) {
++        failCandidate(s, kStaErrPeerAssocRefused, nowMs);
++        return true;
++      }
+       s.peerAssocConf = true;
+       say(s, kStaRepPeerAssocConf, 1, uint32_t(nowMs - s.sentAt));
+     }
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+index c5d49ec..6732f0d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+@@ -447,11 +447,16 @@ static void testPeer()
+   }
+   {   // the association's confirmation, and a peer the firmware throws out
+     uint8_t event[64] = {};
+-    put32(event, (3 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
++    put32(event, (4 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
+     std::memcpy(event + 4 + 4, ap, 6);
+     PeerAssocConf conf;
+-    CHECK(assocParsePeerAssocConf(conf, event, 4 + 3 * 4));
+-    CHECK(conf.seen && conf.vdevId == 0 && std::memcmp(conf.peer, ap, 6) == 0);
++    CHECK(assocParsePeerAssocConf(conf, event, 4 + 4 * 4));
++    CHECK(conf.seen && conf.vdevId == 0 && std::memcmp(conf.peer, ap, 6) == 0 && conf.status == 0);
++    put32(event + 4 + 3 * 4, 1);
++    CHECK(assocParsePeerAssocConf(conf, event, 4 + 4 * 4) && conf.status == 1);
++    CHECK(!assocParsePeerAssocConf(conf, event, 4 + 3 * 4)); // truncated TLV
++    put32(event, (3 * 4) | uint32_t(kWmiTagPeerAssocConfEvent) << kWmiTlvTagShift);
++    CHECK(!assocParsePeerAssocConf(conf, event, 4 + 3 * 4)); // no status word
+     uint8_t kick[64] = {};
+     put32(kick, (4 * 4) | uint32_t(kWmiTagPeerStaKickoutEvent) << kWmiTlvTagShift);
+     std::memcpy(kick + 4, ap, 6);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
+index 3f603b9..811530d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
+@@ -727,7 +727,7 @@ struct Model {
+       const uint8_t *r = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
+       if (r) rates.assign(r, r + peerAssocRates);
+       if (confirmAssoc) {
+-        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0});
++        std::vector<uint8_t> conf = fixed(kWmiTagPeerAssocConfEvent, {0, 0, 0, 0});
+         macInto(conf, 1, bssid());
+         event(4, kWmiEvtPeerAssocConf, conf);
+       }
+@@ -1017,6 +1017,82 @@ static void testJoinWpa2()
+   CHECK(m.steps == steps);
+ }
+ 
++static void testPeerAssocConfirmation()
++{
++  const auto start = [](Model &m) {
++    m.networks();
++    m.confirmAssoc = false;
++    StaOptions o = fastOptions();
++    o.flags &= ~kStaFlagNextAp;
++    m.begin(o);
++    const uint64_t end = m.now + 10000;
++    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
++    CHECK(m.peerAssocAid && m.sta.step == kStaPeerAssoc && !m.sta.outLength && !m.sta.peerAssocConf);
++  };
++  const auto confirm = [](Model &m, uint32_t vdev, const uint8_t *mac, uint32_t status) {
++    auto ev = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0, status});
++    Model::macInto(ev, 1, mac);
++    return staOnEvent(m.sta, kWmiEvtPeerAssocConf, ev.data(), uint32_t(ev.size()), m.now);
++  };
++
++  {   // Firmware explicitly reports that the peer does not exist.
++    Model m;
++    start(m);
++    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
++    CHECK(!m.sta.peerAssocConf);
++    CHECK(m.run() == kStaStopped && m.sta.error != kStaErrNone);
++    CHECK(std::strcmp(staErrorName(m.sta.error), "the firmware refused the peer's association") == 0);
++    CHECK(m.upAid == 0 && m.peerDeleted && m.stopped && staAppleAssociateResult(m.sta) == 2u);
++  }
++  {   // The existing next-candidate policy still applies to a firmware refusal.
++    Model m;
++    m.networks();
++    m.confirmAssoc = false;
++    m.begin(fastOptions());
++    const uint64_t end = m.now + 10000;
++    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
++    CHECK(m.peerAssocAid && m.sta.candAt == 0 && !m.sta.outLength);
++    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 1));
++    m.confirmAssoc = true;
++    CHECK(m.run() == kStaDone && m.sta.candAt == 1 && m.sta.error == kStaErrNone);
++    CHECK(std::memcmp(m.upBssid, kAp24, 6) == 0 &&
++          std::strcmp(staErrorName(m.sta.candResult[0]), "the firmware refused the peer's association") == 0);
++  }
++  {   // A different peer's event, a different VDEV, or a truncated event is not this confirmation.
++    Model m;
++    start(m);
++    const uint32_t vdev = m.sta.options.vdevId;
++    CHECK(!confirm(m, vdev + 1, m.bssid(), 1));
++    (void)confirm(m, vdev, kOther, 1);
++    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
++    (void)confirm(m, vdev, kOther, 0);
++    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
++    auto shortEvent = Model::fixed(kWmiTagPeerAssocConfEvent, {vdev, 0, 0});
++    Model::macInto(shortEvent, 1, m.bssid());
++    CHECK(!staOnEvent(m.sta, kWmiEvtPeerAssocConf, shortEvent.data(), uint32_t(shortEvent.size()), m.now));
++    CHECK(!m.sta.peerAssocConf && m.sta.step == kStaPeerAssoc);
++    // No usable confirmation retains the existing timeout behaviour.
++    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 0));
++  }
++  {   // Success cannot be latched before the association command is sent.
++    Model m;
++    m.networks();
++    m.confirmAssoc = false;
++    m.notSendTurns = 2;
++    m.begin(fastOptions());
++    const uint64_t end = m.now + 10000;
++    while (!(m.sta.step == kStaPeerAssoc && m.sta.outLength && m.sta.peerAssocSent) &&
++           !staFinished(m.sta) && m.now < end) m.turn();
++    CHECK(m.sta.step == kStaPeerAssoc && m.sta.outLength && !m.peerAssocAid);
++    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0));
++    CHECK(!m.sta.peerAssocConf);
++    while (!m.peerAssocAid && !staFinished(m.sta) && m.now < end) m.turn();
++    CHECK(m.peerAssocAid && !m.sta.outLength && !m.sta.peerAssocConf);
++    CHECK(confirm(m, m.sta.options.vdevId, m.bssid(), 0) && m.sta.peerAssocConf);
++    CHECK(m.run() == kStaDone && m.upAid == 5 && m.hasReport(kStaRepPeerAssocConf, 1));
++  }
++}
++
+ static void testJoinOpen()
+ {
+   Model m;
+@@ -1678,6 +1754,7 @@ int main()
+   testScanAfterRejoin();
+   testJoinWpa2();
+   testJoinOpen();
++  testPeerAssocConfirmation();
+   testFailures();
+   testNameScan();
+   testLiveScans();
+diff --git a/drivers/soc/wifi/tests/he_assoc.cpp b/drivers/soc/wifi/tests/he_assoc.cpp
+index bf47bec..8c49464 100644
+--- a/drivers/soc/wifi/tests/he_assoc.cpp
++++ b/drivers/soc/wifi/tests/he_assoc.cpp
+@@ -410,12 +410,15 @@ void testStaHeJoinSequence()
+       std::memcpy(rxBuf + 4 + 12 * 4 + 4, ans.data(), ans.size());
+       staOnEvent(sta, kWmiEvtMgmtRx, rxBuf, 4 + 12 * 4 + 4 + paddedAns, t);
+     } else if (id == kWmiCmdPeerAssoc) {
+-      uint8_t conf[4 + 3 * 4] = {};
++      uint8_t conf[4 + 4 * 4] = {};
+       auto put32 = [](uint8_t *p, uint32_t v) {
+         for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
+       };
+-      put32(conf, (12u & kWmiTlvLenMask) | (kWmiTagPeerAssocConfEvent << kWmiTlvTagShift));
+-      staOnEvent(sta, kWmiEvtPeerAssocConf, conf, sizeof conf, t);
++      put32(conf, (16u & kWmiTlvLenMask) | (kWmiTagPeerAssocConfEvent << kWmiTlvTagShift));
++      put32(conf + 4, sta.options.vdevId);
++      std::memcpy(conf + 8, sta.bssid, 6);
++      assert(staOnEvent(sta, kWmiEvtPeerAssocConf, conf, sizeof conf, t));
++      assert(sta.peerAssocConf);
+     }
+   };
+ 
+@@ -429,7 +432,7 @@ void testStaHeJoinSequence()
+     }
+   }
+   assert(sta.step == kStaAssociated);
+-  assert(sta.heMuSent && sta.peerAssocSent);
++  assert(sta.heMuSent && sta.peerAssocSent && sta.peerAssocConf);
+   const uint32_t expectedVht = ownVhtCapFromFw(0x339b79f2u);
+   assert(sta.phy.ownVhtCap == expectedVht);
+   // Inspect serialized wire Assoc Request in assocBuf to verify VHT Capabilities Info carries heRadio->vht5.

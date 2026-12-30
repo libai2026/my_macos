@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+wifi=drivers/soc/wifi/Sm8750Wifi
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$out/ErhaiWifiBoard.h"
+c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$wifi" -Idrivers/soc/wifi/include -Idrivers/common/include "$here/peer.cpp" -o "$out/peer"
+"$out/peer"

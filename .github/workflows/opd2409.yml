@@ -236,6 +236,8 @@ jobs:
         run: tests/power/run-wifi-logs
       - name: Replay Wi-Fi waits, queued link changes and port failures
         run: tests/power/run-wifi-wait
+      - name: Replay peer receipts across candidate switches, deadlines and cancellation
+        run: tests/wifi/run-peer
       - name: Check first and last CPU idle latency holds around nested SCM calls
         working-directory: upstream
         run: |
@@ -435,6 +437,7 @@ jobs:
           check_patch 0091-wifi-logging wifi-logging
           check_patch 0092-wifi-wait wifi-wait
           check_patch 0093-awdl-rates awdl-rates
+          check_patch 0094-wifi-peer wifi-peer
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

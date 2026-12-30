@@ -113,7 +113,7 @@ tests/power/run-policy-review /path/to/upstream
 
 ### 无线与供电复查 · 2026-12-30
 
-- [上游 #1153](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1153) 的 `c45afaec` 检查固件关联回执中的设备、对端和状态。用 v1.0.1 加前 64 份补丁单独运行候选的 sta_host，旧实现有 13 项断言失败，完整候选的 sta_host、assoc_host、he_assoc、awdl_bridge_host 通过。这些是主机模型。没有有效回执时仍会沿用原来的超时行为，同一对端快速重连的迟到回执缺少代号。需复核旧请求迟到、驱动入网期限和下一候选切换，本轮未引入。
+- [上游 #1153](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1153) 的 `c45afaec` 检查固件关联回执中的设备、对端和状态。用 v1.0.1 加前 64 份补丁单独运行候选的 sta_host，旧实现有 13 项断言失败，完整候选的 sta_host、assoc_host、he_assoc、awdl_bridge_host 通过。这些是主机模型。没有有效回执时仍会沿用原来的超时行为，同一对端快速重连的迟到回执缺少代号。后续在 [0094](wifi-peer.md) 中验证了切换、取消和入网期限并回移。同一对端的旧拒绝若在新命令发出后才到达，仍会使新候选失败。未观察到真实固件乱序。
 - [上游 #1155](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1155) 报告蓝牙耳机通话时无线连接异常，缺少项目构建号和同步日志。不能归因于 0092 的等待或 0093 的速率转换。[Pad Mini #412](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/412) 把蓝牙串口轮询改成中断等待，目标板不同，通话和音频还缺少实测，不迁移其中断号和等待上限。
 - [Pad Mini #365](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/365) 的 `4cc26f97` 在拔线后核对 USB 配置会话与网卡状态。可借鉴迟到回调的会话检查，无法用来判定 #1117 的睡眠唤醒条件。[Y700 #76](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/76) 报告深睡插电和长睡断充，使用双接口机型，保留本机现有 USB 和充电策略。
 - #1106 和 #1107 的提交仍分别是 `28e962f1` 与 `d9624bd3`。#1148、TurnipMetal #56 暂无补充评论。已给 [GPU 对照](thermal.md#播放视频时-gpu-长时间处于高频档)增加区间忙时微秒数，未调低 CPU 或 GPU 频率。
