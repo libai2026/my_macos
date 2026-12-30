@@ -163,3 +163,18 @@ python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_resume_checks_gpt_before_using_saved_state \
     TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
     Protocol.test_resume_after_assemble_completed_when_esp_files_fail
+
+echo "Installer candidate with downstream 0030"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0030-host-resume-inputs.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions \
+    Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents \
+    Acceptance.test_resume_a_keeping_installation \
+    Acceptance.test_resume_rejects_changed_table_and_bundle \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+    Acceptance.test_restore_and_readonly_restore \
+    Acceptance.test_256gb_and_custom_android_linux_allocations \
+    Acceptance.test_install_refuses_an_android_that_would_not_start_afterwards
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_resume_rechecks_slot_and_auxiliary_images_before_erase
