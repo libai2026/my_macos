@@ -434,6 +434,7 @@ jobs:
           check_patch 0090-gpu-residency gpu-residency
           check_patch 0091-wifi-logging wifi-logging
           check_patch 0092-wifi-wait wifi-wait
+          check_patch 0093-awdl-rates awdl-rates
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

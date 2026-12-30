@@ -1,0 +1,74 @@
+From 11b4bbf8bce71cea978fb42e490442a98945d0ee Mon Sep 17 00:00:00 2001
+From: lester2pastm <25032501+lester2pastm@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:13:49 +0800
+Subject: [PATCH] wifi: encode AWDL peer legacy rates for WMI
+
+The AWDL BSS peer currently sends 802.11 basic-rate flags verbatim in
+the WMI legacy rate set. Bit 7 in that ABI denotes CCK, not basic OFDM.
+Reuse the existing STA conversion and verify all eight wire rates on
+both bands.
+
+Related to #1136; this corrects the independent encoding defect, not
+the cross-band VDEV/peer lifecycle or the reported firmware crash.
+
+Co-Authored-By: OpenAI ChatGPT Dot (model version not exposed) <noreply@openai.com>
+Co-Authored-By: GPT-6.2 Astra <noreply@openai.com>
+---
+ drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h      |  3 ++-
+ .../wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp    | 15 +++++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h b/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
+index ab8697e..d5e8f9e 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiAwdlBridge.h
+@@ -12,6 +12,7 @@
+ #include "Sm8750WifiRadio.h"
+ #include "WifiAssoc.h"
+ #include "WifiAwdlFrame.h"
++#include "WifiDot11.h"
+ #include "WifiDp.h"
+ #include "WifiHtt.h"
+ #include "WifiHw.h"
+@@ -1328,7 +1329,7 @@ struct WifiAwdlBridge {
+     const bool is5g = freqMhz >= 4900;
+     static constexpr uint8_t kRates5g[8] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+     static constexpr uint8_t kRates2g[8] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c};
+-    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = is5g ? kRates5g[i] : kRates2g[i];
++    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = dot11RateForFirmware(is5g ? kRates5g[i] : kRates2g[i]);
+     pa.legacyRateCount = 8;
+     const uint32_t c80 = is5g && bwMhz >= 80 ? awdlCenter80OfChannel(ch) : 0u;
+     if (is5g && c80) {
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
+index 51f9a31..38b6dbb 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/awdl_bridge_host.cpp
+@@ -205,6 +205,18 @@ static void testFullLifecycleAndData()
+   assert(radio.maxWmiPerStep == 1u);
+   assert(radio.chanChanges == 1 && bridge->stats.vdev_up == 1 && bridge->stats.freq_mhz == 5745);
+ 
++  // WMI uses bit 7 for CCK, never for a basic OFDM rate.
++  const uint8_t expected5g[] = {0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c};
++  bool checked5gRates = false;
++  for (const auto &pkt : radio.wmiPayloads) {
++    if (wmiGet(pkt.data(), 0) != kWmiCmdPeerAssoc) continue;
++    uint32_t sz = 0;
++    const uint8_t *rates = wmiFind(pkt.data() + 4, uint32_t(pkt.size()) - 4, kWmiTagArrayByte, &sz);
++    assert(rates && sz == sizeof expected5g && std::memcmp(rates, expected5g, sz) == 0);
++    checked5gRates = true;
++  }
++  assert(checked5gRates);
++
+   // Set sync template (PSF with TLV 0x04) and observe TSF + SyncParams timing stamping using HW TSF anchor.
+   bridge->observeHwTsf(0x12340000ull, t * 1000);
+   uint8_t tmpl[98] = {};
+@@ -509,6 +521,9 @@ static void testTwoCreditHtcBudget()
+     assert(pa && sz >= 19 * 4);
+     assert((wmiGet(pa, 5) & kWmiPeerFlagHt) != 0u);
+     assert(wmiGet(pa, 18) == 16u);
++    const uint8_t expected2g[] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c};
++    const uint8_t *rates = wmiFind(pkt.data() + 4, uint32_t(pkt.size()) - 4, kWmiTagArrayByte, &sz);
++    assert(rates && sz == sizeof expected2g && std::memcmp(rates, expected2g, sz) == 0);
+     checked2gPeerAssoc = true;
+   }
+   assert(checked2gPeerAssoc);

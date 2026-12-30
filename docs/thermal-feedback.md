@@ -111,6 +111,13 @@ tests/power/run-policy-review /path/to/upstream
 - **高温**　[#1148](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1148) 报告 OPD2413 插移动硬盘、看状态栏或亮屏后显示 104°C。所附内核片段在 1342 秒时记录两簇 69.2°C、62.9°C，温控状态 0。缺少同一时刻的峰值对照，既无法排除短时高温，也无法将原因归给 UFS 或无线日志。
 - **兄弟项目**　[Y700 #73](https://github.com/chenyuhao0628/legion-y700-gen4-macos/pull/73) 记录节能上限可能抵消触控提频。[Pad Mini #427](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/427) 区分请求频率和实际功率。[TurnipMetal #56](https://github.com/yzddmr6/TurnipMetal/issues/56) 记录相近提交率下浏览器视频的 GPU 忙时差异。后续测量需同时记录应用、视频、亮度、温度、忙时和能耗，不按提交率直接调频。
 
+### 无线与供电复查 · 2026-12-30
+
+- [上游 #1153](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1153) 的 `c45afaec` 检查固件关联回执中的设备、对端和状态。用 v1.0.1 加前 64 份补丁单独运行候选的 sta_host，旧实现有 13 项断言失败，完整候选的 sta_host、assoc_host、he_assoc、awdl_bridge_host 通过。这些是主机模型。没有有效回执时仍会沿用原来的超时行为，同一对端快速重连的迟到回执缺少代号。需复核旧请求迟到、驱动入网期限和下一候选切换，本轮未引入。
+- [上游 #1155](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1155) 报告蓝牙耳机通话时无线连接异常，缺少项目构建号和同步日志。不能归因于 0092 的等待或 0093 的速率转换。[Pad Mini #412](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/412) 把蓝牙串口轮询改成中断等待，目标板不同，通话和音频还缺少实测，不迁移其中断号和等待上限。
+- [Pad Mini #365](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/365) 的 `4cc26f97` 在拔线后核对 USB 配置会话与网卡状态。可借鉴迟到回调的会话检查，无法用来判定 #1117 的睡眠唤醒条件。[Y700 #76](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/76) 报告深睡插电和长睡断充，使用双接口机型，保留本机现有 USB 和充电策略。
+- #1106 和 #1107 的提交仍分别是 `28e962f1` 与 `d9624bd3`。#1148、TurnipMetal #56 暂无补充评论。已给 [GPU 对照](thermal.md#播放视频时-gpu-长时间处于高频档)增加区间忙时微秒数，未调低 CPU 或 GPU 频率。
+
 ### 笔与面板
 
 [上游 #1072](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1072)涉及 OPD2409 12+512、v1.0.0。摘录中 6 轮 144 → 120 → 144 Hz 切换均跟随色彩矩阵重写。[该日志分支](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp#L464-L508)只在目标矩阵与上次相同、强制重写且读回成功时输出。切到 120 Hz 时锁存耗时为 5726–6845 微秒，切回 144 Hz 时为 4528–4682 微秒。未记录闪红帧对应的事件。
