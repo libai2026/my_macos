@@ -86,3 +86,20 @@ python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp \
     TabletFlows.test_restore_checks_both_kernel_targets_before_either_discard
 python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+
+echo "Installer candidate with downstream 0026"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_restore_requires_whole_live_partition_lengths_and_stock_records \
+    Acceptance.test_non_original_archives_are_refused_at_capture_and_restore \
+    Acceptance.test_restore_and_readonly_restore \
+    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+    Acceptance.test_install_with_host_android_backup \
+    Acceptance.test_rerun_after_parking_refuses_installer_or_stage0_as_android \
+    Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_refuses_a_short_original_even_when_the_record_agrees \
+    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
