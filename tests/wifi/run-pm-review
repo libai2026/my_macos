@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Isolated upstream experiments only. No network, driver load or live register access.
+set -euo pipefail
+repo=$(cd "${1:?provide the path to a Git repository containing the five review commits}" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+base=9bd3b25923d43fef3424bdd710253df9bbc68564
+probe=ff3fd1aac3cc6e21321e27af2ca812d218254787
+shadow=32acea606c3b629ed8d7d60beed6e9362aebc303
+multi=79fdcdf0a478a4b0cb2a1933f072e206dadb384d
+blocker=19c41927c3ac503dacbd217dce0eb8f03e6cb3bd
+wifi=drivers/soc/wifi/Sm8750Wifi
+flags=(-Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -I. -I"$wifi"
+       -Idrivers/soc/wifi/include -Idrivers/common/include)
+case ${2:-targeted} in
+    targeted) revisions=("$base" "$probe" "$shadow" "$multi" "$blocker") ;;
+    --bringup) revisions=("$base" "$multi") ;;
+    *) exit 2 ;;
+esac
+failed=0
+for rev in "${revisions[@]}"; do
+    echo "$rev"
+    mkdir "$out/$rev"
+    cd "$out/$rev"
+    git --no-replace-objects -C "$repo" archive "$rev" drivers/soc/wifi drivers/common/include boards/erhai/board.toml | tar -xf -
+    python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml ErhaiWifiBoard.h
+    # Preserve original assertions. Compare both full suites even if the first one fails.
+    if [[ ${2:-} == --bringup ]]; then
+        c++ -std=c++20 -pthread "${flags[@]}" "$wifi/tests/bringup_host.cpp" -o bringup
+        ./bringup || failed=1
+        continue
+    fi
+    case $rev in
+        "$base") tests=(rails) ;;
+        "$probe") tests=(pcie_pm) ;;
+        "$shadow") tests=(qmi dp wmi) ;;
+        "$multi") tests=(irq rails) ;;
+        "$blocker") tests=(pcie_pm rails) ;;
+    esac
+    for name in "${tests[@]}"; do
+        src="$wifi/tests/${name}_host.cpp"
+        extra=()
+        if [[ $name == rails ]]; then
+            src="$here/rails.cpp"
+        elif [[ $name == qmi ]]; then
+            cc -std=c11 "${flags[@]}" -c "$wifi/WifiQrtr.c" -o WifiQrtr.o
+            extra+=(WifiQrtr.o)
+        fi
+        c++ -std=c++20 -pthread "${flags[@]}" "$src" "${extra[@]}" -o test-host
+        ./test-host
+    done
+done
+exit "$failed"
