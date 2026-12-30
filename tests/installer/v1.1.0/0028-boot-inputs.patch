@@ -1,0 +1,181 @@
+From e72c50974c886690ac12f004c56ae4539c5f8e9b Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:24:34 +0800
+Subject: [PATCH] installer: check selected tablet boot inputs before partition
+ work
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Check the board capacity and selected Android kernel before writes.
+Share the builder's Stage 0 reach check. Repeat slot checks on resume
+and compare auxiliary boot images when resuming or repairing an update.
+Exercise failure before erase and keep valid cut recovery working.
+
+写入前核对平板启动分区容量和选中内核，复用构建器的跳转距离检查。
+续装复核槽位，并在续装及断写更新时核对辅助镜像。覆盖异常拒绝和正常恢复。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py | 69 ++++++++++++++++++++++++++++++++++
+ tools/boot-hook.py             |  8 ++--
+ tools/installer/tablet.py      | 15 ++++++--
+ 3 files changed, 85 insertions(+), 7 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 2cced7c8..ca94f0fc 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1022,6 +1022,75 @@ class TabletFlows(unittest.TestCase):
+         self.run_installer(self.installer(t, 'update', run=2))
+         self.assertIn(('flash', 'boot_a'), t.events)
+ 
++    def test_resume_rechecks_slot_and_auxiliary_images_before_erase(self):
++        for fault, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'),
++                              ('init_boot_a', 'Live init_boot_a differ'), ('vendor_boot_a', 'Live vendor_boot_a differ')):
++            with self.subTest(fault=fault):
++                t = self.tablet(name=fault)
++                self.stop_after(self.installer(t, 'install', 'android-macos'), 'format:macos_esp')
++                if fault in ('b', 'updating'):
++                    t.slots = host.slots_line(self.aux[1], android=fault)
++                else:
++                    path = t.root / 'dev/disk/by-partlabel' / fault
++                    path.write_bytes(bytes(path.stat().st_size))
++                self.refuse_boot_input(t, 'install', reason, 1)
++
++    def test_interrupted_update_rechecks_live_auxiliary_images(self):
++        t, _ = self.install('android-macos')
++        live = t.root / 'dev/disk/by-partlabel'
++        boot = live / 'boot_a'
++        boot.write_bytes(boot.read_bytes()[:-60] + bytes(60))
++        vendor = live / 'vendor_boot_a'
++        vendor.write_bytes(bytes(vendor.stat().st_size))
++        self.refuse_boot_input(t, 'update', 'Live vendor_boot_a differ', 1)
++
++    def test_install_checks_board_capacity_and_selected_kernel_before_partitioning(self):
++        for delta in (-BLOCK, BLOCK):
++            with self.subTest(delta=delta):
++                t = self.tablet(name=f'capacity-{delta}')
++                boot = t.root / 'dev/disk/by-partlabel/boot_a'
++                size = boot.stat().st_size + delta
++                boot.write_bytes(boot.read_bytes()[:size].ljust(size, b'\0'))
++                app = self.installer(t, 'install', 'android-macos')
++                with self.assertRaisesRegex(ValueError, 'boot_a size differs'):
++                    self.run_installer(app)
++                self.assertEqual(t.events, [])
++                self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++        oversized = host.make_arm64_image(image_size=HOOK['BRANCH_LIMIT'] + HOOK['PAGE'])
++        for index, (kernel, reason) in enumerate(((bytes(HOOK['PAGE']), 'Android kernel'), (oversized, 'Stage 0 placement'))):
++            with self.subTest(reason=reason):
++                t, app = self.install('android-macos', self.tablet(name=f'kernel-{index}'))
++                directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++                image = directory / 'android/boot_a.img'
++                HOOK['seal_boot_image'](host.make_v4_android_raw(kernel), host.BOOT_BYTES, None, host.AVBTOOL, image)
++                self.assertEqual(HOOK['read_android_v4'](image.read_bytes())['kernel'], kernel)
++                manifest = directory / tablet.RECORD
++                record = json.loads(manifest.read_text())
++                for group in ('current', 'android'):
++                    record[group]['boot_a']['sha256'] = main.digest(image)
++                manifest.write_text(json.dumps(record))
++                self.refuse_boot_input(t, 'install', reason, 1)
++
++    def test_cut_standalone_boot_checks_the_saved_version_source_before_install(self):
++        t, app = self.install('macos')
++        directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++        image = directory / 'android/boot_a.img'
++        live = t.root / 'dev/disk/by-partlabel/boot_a'
++        for path in (image, live):
++            path.write_bytes(path.read_bytes()[:-60] + bytes(60))
++        manifest = directory / tablet.RECORD
++        record = json.loads(manifest.read_text())
++        for group in ('current', 'android'):
++            record[group]['boot_a']['sha256'] = main.digest(image)
++        manifest.write_text(json.dumps(record))
++        self.refuse_boot_input(t, 'install', 'invalid AVB footer', 1, layout='macos')
++
++    def test_missing_original_does_not_turn_a_standalone_boot_into_android(self):
++        t, app = self.install('macos')
++        directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++        shutil.rmtree(directory)
++        self.refuse_boot_input(t, 'install', 'Android boot image|no-Android', 1)
++
+     def test_a_later_installation_keeps_the_first_backup(self):
+         first, _ = self.install('android-macos', self.tablet(name='first'))
+         for stop in (None, 'flash:macos_nvram'):
+diff --git a/tools/boot-hook.py b/tools/boot-hook.py
+index c65952bb..77507190 100755
+--- a/tools/boot-hook.py
++++ b/tools/boot-hook.py
+@@ -391,7 +391,9 @@ def inspect_android_kernel(kernel):
+         imm -= 0x04000000
+     target = 4 + imm * 4
+     need(64 <= target <= len(kernel) - 4, 'Android kernel primary_entry branch target outside kernel')
+-    return code1, image_size
++    stage0_off = align(image_size, PAGE)
++    need(stage0_off - 4 < BRANCH_LIMIT, 'Stage 0 placement exceeds arm64 unconditional branch range')
++    return code1, image_size, stage0_off
+ 
+ 
+ def read_android_v4(data):
+@@ -722,9 +724,7 @@ def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android,
+ 
+ 
+ def compose_with_android(kernel, stage0, meta_pos, shim, board, ramdisk_len):
+-    orig_code1, orig_img_size = inspect_android_kernel(kernel)
+-    stage0_off = align(orig_img_size, PAGE)
+-    need(stage0_off - 4 < BRANCH_LIMIT, 'Stage 0 placement exceeds arm64 unconditional branch range')
++    orig_code1, orig_img_size, stage0_off = inspect_android_kernel(kernel)
+     uefi_off = align(stage0_off + len(stage0), SHIM_ALIGN)
+     end = uefi_off + len(shim)
+     total_img_size = align(end, PAGE)
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 3208cc7d..4450f345 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -584,6 +584,9 @@ class TabletInstaller(main.Installer):
+     def prepare_backup(self, esp):
+         """Check the first backup before copying or reusing it. Only boot from the checked RAM copy."""
+         info = self.boot_info()
++        hook = runpy.run_path(str(main.HOOK_TOOL))
++        board = hook['load_board_config'](self.board_toml, self.gop_toml)
++        need(info['boot_a']['bytes'] == board['boot_bytes'], 'boot_a size differs from this board')
+         record = esp.get('backup')
+         if 'backup' in esp or esp.get('state') or self.mode == 'update':
+             need(isinstance(record, dict) and 'android_source' in record, 'Missing or invalid ESP backup record')
+@@ -606,12 +609,18 @@ class TabletInstaller(main.Installer):
+             renewed = current['android_source'] == 'current-stock-layout' and source and current['android'] != record['android']
+             self.backup_source = source if source and not renewed else made
+             source, record = made, current
+-            if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
+-                self.check_aux_boot(info, record)
+         self.original_image = source / 'android/boot_a.img' if record['android_source'] else None
+         if not self.original_image:
+             need(self.inspect_boot(self.live_boot())[0],
+                  'Writing boot_a was cut short, and the ESP holds no original Android backup')
++        if 'android' in LAYOUT_SYSTEMS[self.args.layout]:
++            if self.original_image:
++                self.check_aux_boot(info, record)
++            image = hook['read_android_v4']((self.original_image or self.live_boot()).read_bytes())
++            hook['inspect_android_kernel'](image['kernel'])
++        elif self.original_image:
++            # If boot_a is cut short, the saved footer supplies the boot version.
++            hook['parse_avb_footer'](self.original_image.read_bytes())
+ 
+     # The transactions.
+ 
+@@ -660,6 +669,7 @@ class TabletInstaller(main.Installer):
+         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
+         need(self.region in REGIONS, 'Choose a region')
+         self.manifest['layout'] = self.args.layout
++        self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
+         if resumed:
+             self.prepare_backup(esp)
+             self.state = state
+@@ -679,7 +689,6 @@ class TabletInstaller(main.Installer):
+                 self.state.update(region=self.region, account=bool(self.account))
+                 self.save_state()
+         else:
+-            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
+             new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
+                                                linux_gib=self.args.linux_gib)
+             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
