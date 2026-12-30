@@ -118,6 +118,12 @@ tests/power/run-policy-review /path/to/upstream
 - [Pad Mini #365](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/365) 的 `4cc26f97` 在拔线后核对 USB 配置会话与网卡状态。可借鉴迟到回调的会话检查，无法用来判定 #1117 的睡眠唤醒条件。[Y700 #76](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/76) 报告深睡插电和长睡断充，使用双接口机型，保留本机现有 USB 和充电策略。
 - #1106 和 #1107 的提交仍分别是 `28e962f1` 与 `d9624bd3`。#1148、TurnipMetal #56 暂无补充评论。已给 [GPU 对照](thermal.md#播放视频时-gpu-长时间处于高频档)增加区间忙时微秒数，未调低 CPU 或 GPU 频率。
 
+### 无线省电与视频负载 · 2026-12-30
+
+- **无线省电**　[上游维护者](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1091#issuecomment-8216528241)计划在 1.2.0 先用同一台设备在 Ubuntu 下开关链路省电，测出收益再决定是否推进。[作者复盘](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1091#issuecomment-8217764831)记录旧组合发生四次看门狗重启，#1115 和 #1116 已关闭。新方案 [#1164](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1164) 依赖 #1113、#1114、#1161 和 #1163，PCIe 只启用 L1，排除 L1.1 和 L1.2。作者报告一加平板 2 Pro 连续运行超过 32 分钟未重启，但 MHI 的 M1、M2 计数均为零。两组背景流量约为每秒 73 和 159 个包，功率中位数分别为 5005 和 5943 mW，负载不同，不能据此计算节电量。本仓暂不启用。
+- **无线吞吐**　[#1166](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1166) 报告 OPD2409 在 v1.1.0 下 AirDrop 发送约 1.5–2.3 Mbps、接收约 15 Mbps。[0095](awdl-reoq.md) 仅修复部分提交后的队列复用，未验证传输速率。[Y700 #80](https://github.com/chenyuhao0628/legion-y700-gen4-macos/pull/80) 减少中断合并、扩大队列并在流量较高时避开扫描，尚无本机待机功耗对照，未移植。
+- **调频与视频**　Pad Mini 的 [59c1c816](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/59c1c816d2ec4b20b33f50baf72779baf4cfa706) 在无输入 3 秒后将合成节奏降至 30 fps，媒体场景保留至少 60 fps，并收窄 CPU 和 GPU 提频条件。[9c67c72a](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/9c67c72a39b078828c0c043f045ad305bb67ac07) 按活跃核心数分档。OPD2515 使用 SM8845P，不能将其阈值或温降外推到 OPD2409 的 SM8750。针对 [#1167](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1167)，本仓给[热快照](thermal.md#远控时的-cpu-占用)增加匿名单进程最高占用，未改帧率或调频策略。
+
 ### 笔与面板
 
 [上游 #1072](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1072)涉及 OPD2409 12+512、v1.0.0。摘录中 6 轮 144 → 120 → 144 Hz 切换均跟随色彩矩阵重写。[该日志分支](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp#L464-L508)只在目标矩阵与上次相同、强制重写且读回成功时输出。切到 120 Hz 时锁存耗时为 5726–6845 微秒，切回 144 Hz 时为 4528–4682 微秒。未记录闪红帧对应的事件。

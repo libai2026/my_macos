@@ -59,6 +59,10 @@ sh pad-thermal --cpu
 
 `_processes` 为匹配数。`_cpu_pct` 取自系统的进程 CPU 估计值，100% 约为一个核心，多核工作可超过 100%。例如两条合成数据 195.7 和 10.1 合计 205.8%。未匹配时输出 0 个进程和 `unknown`，与已匹配到 0.0% 有区别。若读取失败或行不完整，整组进程数据不输出，保留可读的温度字段，退出码为 2。
 
+`other_max_cpu_pct` 是同一次 `ps` 中 `other` 组里单个进程的最高 CPU 占用。同名进程分开比较，表中单列的进程不参与。没有其他进程时为 `unknown`，全部空闲时为 `0.0`，多核负载可以超过 100%。例如 `other_cpu_pct` 同为 84%，80% 加 4% 时最高值为 80%，两个 42% 时最高值为 42%。
+
+[上游 #1167](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1167) 报告 OPD2413 在 v1.1.0 上用 Marco Movie 打开视频时卡死，主进程 CPU 占用 75–87%，主线程采样集中在 Flutter 的 RunLoop 回调。这个匿名指标可判断负载是否集中在一个进程，无法识别应用、定位线程，或证明 GPU 或软件解码导致卡死。
+
 `mtlcompiler_max_rss_kib` 是本次采样中单个 MTLCompilerService 最大的常驻内存（KiB）。没有匹配时为 `unknown`。多个进程可能共享内存页，因此不累加。该值不能代替整个任务的峰值或独占内存。
 
 [上游 #1020 的 v1.0.1 对照](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1020#issuecomment-8172215123)记录了一次 2,207,740 KiB 的 RSS 读数，测试程序随后按预设的内存阈值停止。[#997](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/997)报告开盖后锁屏卡住时 loginwindow 持续占用一个核心。两者均来自 OPD2413。分组是为了在相同时间观察编译、锁屏和合成负载，不能据此判定某个进程导致发热。

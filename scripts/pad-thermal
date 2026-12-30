@@ -356,6 +356,7 @@ cpu_load() {
             i=($0 in group) ? group[$0] : n+1
             seen[i]++
             load[i]+=pct
+            if (i==n+1 && pct>other_max) other_max=pct
             # Adding resident sizes could count the same shared pages more than once.
             if (i==group["MTLCompilerService"] && rss>largest) largest=rss
         }
@@ -365,6 +366,7 @@ cpu_load() {
                 printf "%s_processes=%d\n", keys[i], seen[i]
                 printf "%s_cpu_pct=%s\n", keys[i], seen[i] ? sprintf("%.1f", load[i]) : "unknown"
             }
+            printf "other_max_cpu_pct=%s\n", seen[n+1] ? sprintf("%.1f", other_max+0) : "unknown"
             printf "mtlcompiler_max_rss_kib=%s\n", seen[group["MTLCompilerService"]] ? sprintf("%.0f", largest+0) : "unknown"
         }'
 }

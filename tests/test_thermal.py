@@ -79,6 +79,27 @@ EOF''')
         self.assertEqual((got['cpu_c'], got['thermal_state']), ('105.00', '0'))
         self.assertEqual(got['mtlcompiler_max_rss_kib'], 'unknown')
 
+    def test_cpu_other_max_separates_concentrated_and_distributed_load(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        for loads, peak in ((('80.0', '4.0'), '80.0'), (('42.0', '42.0'), '42.0')):
+            with self.subTest(loads=loads):
+                self.command('ps', f"""echo called >> ps_calls
+echo '130.0 1943 WindowServer'
+echo '{loads[0]} 4321 /PRIVATE App/Player'
+echo '{loads[1]} 4321 /PRIVATE App/Player'""")
+                got = self.sample('--cpu')
+                self.assertEqual(got['other_cpu_pct'], '84.0')
+                self.assertEqual(got['other_max_cpu_pct'], peak)
+        self.assertEqual((self.root / 'ps_calls').read_text().splitlines(), ['called', 'called'])
+
+    def test_cpu_other_max_distinguishes_missing_idle_and_multicore(self):
+        self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
+        for line, peak in (('32 120 loginwindow', 'unknown'), ('0 44 PRIVATE', '0.0'),
+                           ('207.5 55 PRIVATE', '207.5')):
+            with self.subTest(line=line):
+                self.command('ps', f'echo "{line}"')
+                self.assertEqual(self.sample('--cpu')['other_max_cpu_pct'], peak)
+
     def test_metal_compilers_and_loginwindow_are_separate_from_compositing(self):
         self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
         self.command('ps', '''echo called >> ps_calls
