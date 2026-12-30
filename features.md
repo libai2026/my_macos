@@ -17,6 +17,7 @@
 | UFS 存储加速 · implemented | [0088](docs/storage-boost.md) 保留 Perf 的中断处理下限，Prime 参与时才加入。 | 八核主机回放。Prime 每次提交的锁开销待测，跨注册的旧句柄不重建下限。 |
 | 键盘释放 · implemented | [0089](docs/cover-boost.md) 跳过空报告的 CPU 和 GPU 加速请求，仍发送释放和重试。 | 模拟报告分配、HID 拒绝及重发。未测松键响应。 |
 | GPU 档位计时 · implemented | [0090](docs/gpu-residency.md) 先结算再切换，零档含恢复与设备不可用时间。 | 模拟休眠、预唤醒和恢复，未记录服务线程外的精确切换时刻。 |
+| 温度读数完整性 · implemented | [0098](docs/thermal-readings.md) 缺少整簇读数时撤下普通 CPU 峰值，各域独立更新。 | 主机回放缺失、恢复与临界阈值。未验证真实 HID 和状态栏。 |
 | CPU 目标与反馈配对 · implemented | [0086](docs/thermal-feedback.md) 复用快速 SET 的域锁采集快速 GET 和目标，保留反馈滞后。 | 仅实验分支。邮箱路径仍可跨提交，未测时间片取锁失败次数和真机负载。 |
 | GPU 桌面环采样 · implemented | [0087](docs/gpu-ring-reads.md) 移植 #1076 的短路判断，桌面环每次 turn 少读一组序号。 | 2304 组静态输入。未测并发时序和能耗，未改跟踪和 IFPC。 |
 | 外设与显存回放 · implemented | [同轮复核](docs/thermal-feedback.md#同轮复核)覆盖 USB 连续采样、刷新率与色彩恢复，另可选对比 TurnipMetal #36 与按实际大小缓存的分配容量。 | 不包含面板实拍同步和 GPU 实际耗电。缓存候选未合入。 |
@@ -120,6 +121,7 @@
 
 ## Change Log
 
+- 2026-12-31 移植 #1181 的温度发布逻辑，保留逐簇升频保护和临界关机顺序。
 - 2026-12-31 增加 GPU 原设置、单项变更与恢复后的离线对照，验证短区间和零基线。
 - 2026-12-31 回放类型 9 的一次性探测、超时与重分类，补充快充快照和旧驱动兼容测试。
 - 2026-12-30 新增 Perf 和 Prime 频率驻留对照，在 Linux 和 macOS 检查合成快照。

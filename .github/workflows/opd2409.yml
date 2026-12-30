@@ -447,6 +447,7 @@ jobs:
           check_patch 0095-awdl-reoq awdl-reoq
           check_patch 0096-display-mmcx display-mmcx
           check_patch 0097-charge-probe charge-probe
+          check_patch 0098-thermal-readings thermal-readings
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
