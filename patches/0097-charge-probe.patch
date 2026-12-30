@@ -1,0 +1,37 @@
+From 0f8473420d6301702bc832718ab852e7d9dd0e69 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:20:08 +0800
+Subject: [PATCH] power: expose SUPERVOOC probe state separately from contract
+ backoff
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+普通合约的 BackoffMS 无法解释类型 9 只探测一次的情况。发布当前闪充
+退避剩余毫秒、应答、BrickID 探测与预留标记，保留原字段与端口策略。
+
+Report serial retry time, evidence, BrickID attempt and reservation in the
+existing decision snapshot. Preserve contract telemetry and all charging
+gates. Replay silent and responding sources without device interaction.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/power/ErhaiPower.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
+index f4c9a372..2638fc95 100644
+--- a/drivers/soc/power/ErhaiPower.cpp
++++ b/drivers/soc/power/ErhaiPower.cpp
+@@ -614,6 +614,11 @@ static void telemetry(uint64_t clock) {
+         put("PPSMinMV", want.ppsMinMv); put("PPSMaxMV", want.ppsMaxMv); put("PPSLimitMA", want.ppsLimitMa);
+     }
+     put("BackoffMS", m.supply.backoffUntil > clock ? m.supply.backoffUntil - clock : 0);
++    const PumpRoute &route = m.supply.pump;
++    put("SvoocBackoffMS", route.backoff && route.retryAt > clock ? route.retryAt - clock : 0);
++    d->setObject("SvoocEvidence", route.evidence ? kOSBooleanTrue : kOSBooleanFalse);
++    d->setObject("BrickIdTried", route.brickIdTried ? kOSBooleanTrue : kOSBooleanFalse);
++    d->setObject("SvoocReserved", route.reserved ? kOSBooleanTrue : kOSBooleanFalse);
+     put("Rearms", m.cell.rearms);
+     put("PumpOpenTimeouts", m.pumpOpenTimeouts);
+     put("PumpCloseTimeouts", m.pumpCloseTimeouts);

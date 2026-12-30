@@ -81,10 +81,16 @@ sh pad-thermal --charge
 | --- | --- |
 | adapter_w、input_mv、input_ma、input_w | 第一项是系统报告的适配器瓦数，可能取自额定值、协商上限或默认值。其余为输入侧的毫伏、毫安和驱动估算瓦数，可能使用电荷泵数据。没有有效遥测、未接外电或电压电流非正时，脚本不据此判定输入瓦数。 |
 | path、path_reason、usb_adapter_type | 驱动路径 0 为基础供电，1 为固定 9 V，2 为电荷泵，3 为 PPS，4 为 QC 9 V。后两项是策略原因和固件类型原始编号。路径 0 不能单独证明协商失败。 |
+| usb_input_limit_raw、pump_open_timeouts、pump_close_timeouts | 固件的输入限流原值和电荷泵开关累计超时次数。无效限流哨兵显示为 unknown。不能用限流值推算实时电流或功率。 |
+| contract_backoff_ms、svooc_backoff_ms | 前者为普通升压退避，后者为 [0097](charge-probe.md) 新增的 SUPERVOOC 退避。均为上次驱动决策时的剩余毫秒数。零不保证立即重试。 |
+| svooc_evidence、brick_id_tried、svooc_reserved | [0097](charge-probe.md) 新增。依次表示保留了对端应答或供电证据、尝试过 BrickID 探测、为重试预留了路径。旧版缺字段时显示 unknown。 |
+| last_path、last_path_reason、last_peak_mw、last_duration_ms | 上次结束的充电会话中曾达到的最佳路径、最近记录的异常或回退原因、输入峰值毫瓦和持续毫秒数。路径、原因与峰值可能来自不同时间点。 |
 | contract_known、contract_mv、contract_ma、connector_known | 已知的协议值是协商参数。未知时不沿用旧值。私有闪充可能没有可用的 PD 合约。 |
 | ucsi_age_at_refresh_ms、ucsi_error、ucsi_timeouts、ucsi_quarantined、ucsi_relinks | 状态时间距驱动上次刷新相差多少毫秒、带符号错误码、累计超时、隔离状态和重连次数。时间差不代表距现在的时间，重启会重置计数。 |
 | charge_cpu_assertion | 0049 起，1 表示充电驱动持有阻止 CPU 深睡的请求，便于监控电池温度和充满状态。0 仅表示它自己未持有，其他服务仍可能阻止休眠。旧驱动或属性缺失时显示 `unknown`。 |
 | held、suspended、charging | 分清策略保持、暂停输入和实际充电状态。电池接近充电上限时，低输入可能符合预期。 |
+
+[上游 #1174](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1174) 的当前路径为 0，但上次路径为 2，输入峰值为 25556 mW。不要将这笔峰值归入本次。按本分支模型，类型 9 可能是数据口。若探测未获应答，即便等待结束也可能不再探测。原因 8 可能在未确认应答时持续出现，原因 9 也可能来自 PPS 回退。上述读数无法判断充电器、线材或驱动哪一环出错。
 
 脚本顺次各读一次 ErhaiPower 和 AppleSmartBattery。两组数据可能跨越一次状态切换。缺值显示 unknown，两项服务均缺关键字段时返回 2。诊断不会提高电流、重置协议或改变温控。数据来源见 [ErhaiPower.cpp](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/ErhaiPower.cpp#L382-L448) 和 [PowerSourceMap.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/power/PowerSourceMap.h#L78-L104)。
 

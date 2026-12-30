@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前六十八份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前六十九份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -72,6 +72,7 @@
 | 0094 | lester2pastm · [#1153](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1153) · `c45afaec` | [Wi-Fi 关联回执](../docs/wifi-peer.md)检查状态、发送时机与对端，明确拒绝后清理候选。 |
 | 0095 | lester2pastm · [#1168](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1168) · `0e1b3be9` | [AWDL 接收重排队列](../docs/awdl-reoq.md)首次提交即预留该对，保留四槽循环。 |
 | 0096 | yzddmr6 · [d6c852eb](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/d6c852eb28cb635e5d2bac477246c8e5b548b42f) · 下游适配 | [显示启动供电](../docs/display-mmcx.md)使用共享锁默认等待预算，保留休眠和唤醒上限。 |
+| 0097 | 下游 · [#1174](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1174) | [快充探测](../docs/charge-probe.md)区分闪充应答、预留和两种退避时间。保持原端口及温控策略。 |
 
 [0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 

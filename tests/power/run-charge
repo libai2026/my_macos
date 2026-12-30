@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=${1:-"$here/../../upstream"}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+cd "$root"
+power=drivers/soc/power
+python3 "$power/compile.py" --header boards/erhai/board.toml "$out/ErhaiPowerBoard.h"
+python3 - "$power" "$out" <<'PY'
+from pathlib import Path
+import sys
+power, out = map(Path, sys.argv[1:])
+fixture = (power / 'tests/charge.cpp').read_text()
+(out / 'sim.inc').write_text(fixture[:fixture.index('int main()')])
+src = (power / 'ErhaiPower.cpp').read_text()
+start = src.index('    put("BackoffMS"', src.index('static void telemetry('))
+end = src.index('    put("Rearms"', start)
+(out / 'publish.inc').write_text(src[start:end])
+PY
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$power" -Idrivers/board/erhai/charge -I"$power/protocol" "$here/charge.cpp" -o "$out/check"
+"$out/check"

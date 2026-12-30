@@ -232,6 +232,8 @@ jobs:
         run: tests/power/run-feedback
       - name: Replay UFS submissions across CPU clusters and hold transitions
         run: tests/power/run-storage
+      - name: Replay SUPERVOOC probe state and independent retry timers
+        run: tests/power/run-charge
       - name: Check keyboard and media boost requests across HID retries
         run: tests/keyboard/run-boost
       - name: Replay overlapping UFS and fast-charge CPU idle constraints
@@ -444,6 +446,7 @@ jobs:
           check_patch 0094-wifi-peer wifi-peer
           check_patch 0095-awdl-reoq awdl-reoq
           check_patch 0096-display-mmcx display-mmcx
+          check_patch 0097-charge-probe charge-probe
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

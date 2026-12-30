@@ -282,6 +282,18 @@ if [ "${1-}" = --charge ]; then
         field usb_adapter_type USBAdapterType
         field path ChargeModel.Path
         field path_reason ChargeModel.PathReason
+        field usb_input_limit_raw USBInputLimitRaw
+        field contract_backoff_ms ChargeModel.BackoffMS
+        field svooc_backoff_ms ChargeModel.SvoocBackoffMS
+        field svooc_evidence ChargeModel.SvoocEvidence bool
+        field brick_id_tried ChargeModel.BrickIdTried bool
+        field svooc_reserved ChargeModel.SvoocReserved bool
+        field pump_open_timeouts ChargeModel.PumpOpenTimeouts
+        field pump_close_timeouts ChargeModel.PumpCloseTimeouts
+        field last_path LastCharge.Path
+        field last_path_reason LastCharge.PathReason
+        field last_peak_mw LastCharge.PeakMW
+        field last_duration_ms LastCharge.DurationMS
         field suspended ChargeModel.InputSuspended bool
         field held ChargeModel.Held bool
         field charge_cpu_assertion ChargeCpuAssertion bool
@@ -310,6 +322,7 @@ if [ "${1-}" = --charge ]; then
             if (v=="true") v=1
             if (v=="false") v=0
             if (NF!=2 || v !~ /^-?[0-9]+$/ || v+0 > 9007199254740991) v="unknown"
+            else if (key=="usb_input_limit_raw" && v+0>=4294967295) v="unknown"
             else if (key=="ucsi_error") {
                 if (v+0 < -2147483648 || v+0 > 4294967295) v="unknown"
                 else if (v+0 >= 2147483648) v=sprintf("%.0f",v-4294967296)

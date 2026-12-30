@@ -281,6 +281,35 @@ EOF''')
         self.assertEqual((got['charge_cpu_assertion'], got['held']), ('0', '1'))
         self.assertEqual((got['ucsi_error'], got['ucsi_quarantined']), ('-5', '1'))
 
+    def test_charge_type9_separates_contract_probe_and_last_session(self):
+        self.service('ErhaiPower', {
+            'PMICChannelUp': True, 'USBAdapterType': 9, 'USBInputLimitRaw': 500000,
+            'ChargeModel': {'Path': 0, 'PathReason': 8, 'InputLimitUA': -1, 'BackoffMS': 0,
+                            'SvoocBackoffMS': 27100, 'SvoocEvidence': False, 'BrickIdTried': True,
+                            'SvoocReserved': False, 'PumpOpenTimeouts': 0, 'PumpCloseTimeouts': 2},
+            'LastCharge': {'Path': 2, 'PathReason': 8, 'PeakMW': 25556, 'DurationMS': 348389}})
+        got = self.sample('--charge')
+        self.assertEqual((got['usb_adapter_type'], got['usb_input_limit_raw'], got['input_w']),
+                         ('9', '500000', 'unknown'))
+        self.assertEqual((got['path'], got['path_reason'], got['contract_backoff_ms'],
+                          got['svooc_backoff_ms']), ('0', '8', '0', '27100'))
+        self.assertEqual((got['brick_id_tried'], got['svooc_evidence'], got['svooc_reserved']), ('1', '0', '0'))
+        self.assertEqual((got['pump_open_timeouts'], got['pump_close_timeouts']), ('0', '2'))
+        self.assertEqual((got['last_path'], got['last_path_reason'], got['last_peak_mw'],
+                          got['last_duration_ms']), ('2', '8', '25556', '348389'))
+
+    def test_charge_legacy_probe_and_invalid_fields_stay_unknown(self):
+        for raw in (-1, 2**32 - 1, 2**64 - 1):
+            with self.subTest(raw=raw):
+                self.service('ErhaiPower', {'PMICChannelUp': True, 'USBInputLimitRaw': raw,
+                    'ChargeModel': {'Path': 0, 'PathReason': 9, 'BackoffMS': 0, 'InputLimitUA': 2000000,
+                                    'SvoocEvidence': 1, 'SvoocReserved': 'PRIVATE', 'PumpOpenTimeouts': -1}})
+                got = self.sample('--charge')
+                self.assertEqual((got['path_reason'], got['contract_backoff_ms']), ('9', '0'))
+                for key in ('usb_input_limit_raw', 'svooc_backoff_ms', 'svooc_evidence', 'brick_id_tried',
+                            'svooc_reserved', 'pump_open_timeouts', 'last_path', 'last_peak_mw'):
+                    self.assertEqual(got[key], 'unknown', key)
+
     def test_charge_missing_or_zero_current(self):
         self.assertTrue(all(v == 'unknown' for v in self.sample('--charge', code=2).values()))
         self.service('ErhaiPower', {'PMICChannelUp': True, 'TelemetryValid': True})
