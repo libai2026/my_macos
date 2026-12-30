@@ -4,7 +4,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#if REQUIRE_VBUS
+#include "usb-vbus.h"
+#else
 #include "sm8750_pm_policy.h"
+#endif
 
 enum role { NONE, SINK, SOURCE };
 
@@ -14,7 +18,8 @@ static enum role role_of(uint8_t status)
 {
     switch (status & 0x61u) {
     case 0x21: return SINK;
-    case 0x41: case 0x61: return SOURCE;
+    case 0x41: return REQUIRE_VBUS ? NONE : SOURCE;
+    case 0x61: return SOURCE;
     default: return NONE;
     }
 }
@@ -55,7 +60,7 @@ static void histories(void)
 {
     /* Pick one representative of each role plus a transport error.
      * Stop at the first wake, as sm8750_s2idle_loop does. */
-    const int sample[] = {0x60, 0x21, 0x41, -1};
+    const int sample[] = {0x60, 0x21, 0x61, -1};
     unsigned inbound = 0, removed = 0, quiet = 0;
     for (unsigned path = 0; path < 256; ++path) {
         struct sm8750_pm_wake b = arm(0, true);
@@ -90,18 +95,52 @@ static void histories(void)
            inbound, removed, quiet);
 }
 
+static void port_samples(void)
+{
+    /* OPD2409 #1117 v1 captured the baseline and last two good bytes.
+     * Replay those bytes only. The v2 table omits intermediate reads. */
+    for (unsigned i = 0; i < 2; ++i) {
+        struct sm8750_pm_wake b = arm(i ? 0x01 : 0x41, true);
+        port = 0x41;
+        assert(!sm8750_wake_poll(&b));
+        port = 0x01;
+        assert(sm8750_wake_poll(&b) == (REQUIRE_VBUS ? 0 : SM8750_PM_WAKE_USB));
+    }
+    /* Synthetic controls: VBUS drops before role, a failed read
+     * between powered source and detach, and reversal to a charger. */
+    struct sm8750_pm_wake b = arm(0x61, true);
+    assert(check(&b, 0x41, true) == (REQUIRE_VBUS ? SM8750_PM_WAKE_USB : 0));
+    b = arm(0x61, true);
+    assert(!check(&b, 0, false) && check(&b, 0, true) == SM8750_PM_WAKE_USB);
+    b = arm(0x41, true);
+    assert(check(&b, 0x29, true) == SM8750_PM_WAKE_USB);
+    b = arm(0x29, true);
+    assert(!check(&b, 0x29, true));
+}
+
 int main(void)
 {
     /* Columns and rows: no power, receiving power, supplying a partner.
      * An incoming charger needs the system up. A departing load needs power off. */
     const bool wake[3][3] = {{false, true, false}, {false, false, false}, {true, true, false}};
-    unsigned empty = 0, transitions = 0;
+    unsigned empty = 0, transitions = 0, added = 0, removed = 0;
     for (unsigned from = 0; from <= UINT8_MAX; ++from) {
         for (unsigned to = 0; to <= UINT8_MAX; ++to) {
             struct sm8750_pm_wake b = arm(from, true);
             assert(!check(&b, to, false));
             const int reason = check(&b, to, true);
             assert(reason == (wake[role_of(from)][role_of(to)] ? SM8750_PM_WAKE_USB : 0));
+            const enum role old_from = (from & 0x61) == 0x41 ? SOURCE : role_of(from);
+            const enum role old_to = (to & 0x61) == 0x41 ? SOURCE : role_of(to);
+            if (!!reason != wake[old_from][old_to]) {
+                if (reason) {
+                    assert((from & 0x61) == 0x61 && (to & 0x61) == 0x41);
+                    ++added;
+                } else {
+                    assert((from & 0x61) == 0x41 && old_to == NONE);
+                    ++removed;
+                }
+            }
             if (!(from & 1) && !(to & 1)) {
                 assert(!reason);
                 ++empty;
@@ -111,6 +150,11 @@ int main(void)
             assert(!check(&b, to, true));
         }
     }
+    assert(added == (REQUIRE_VBUS ? 1024u : 0u));
+    assert(removed == (REQUIRE_VBUS ? 5120u : 0u));
+    port_samples();
+    printf("usb-vbus: required=%d, #1117 wakes=%d/2, added=%u removed=%u\n",
+           REQUIRE_VBUS, REQUIRE_VBUS ? 0 : 2, added, removed);
     histories();
     /* #787 did not capture these bytes. These are alternative synthetic histories. */
     struct sm8750_pm_wake b = arm(0, true);

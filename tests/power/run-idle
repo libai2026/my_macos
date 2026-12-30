@@ -35,6 +35,16 @@ pm = (Path(sys.argv[1]) / pm_source).read_text()
 _, poll = pm.split('static int\nsm8750_wake_poll(')
 (Path(sys.argv[1]) / 'wake-poll.inc').write_text('static int\nsm8750_wake_poll(' + poll.split('\n}', 1)[0] + '\n}\n')
 
+# #1117, comment 8212779455. Change only the output predicate for
+# a second host binary. Neither the kernel series nor the input changes.
+header = Path(sys.argv[1]) / sources[0]
+policy = header.read_text()
+old = 'b->power_out = attached && source;'
+if policy.count(old) != 1:
+    raise ValueError('review the USB source predicate before comparing VBUS')
+(header.parent / 'usb-vbus.h').write_text(policy.replace(
+    old, 'b->power_out = attached && source && (typec_misc & SM8750_TYPEC_VBUS) != 0;'))
+
 def section(start, end):
     _, body = source.split('\n+' + start)
     body, _ = body.split('\n+' + end)
@@ -51,6 +61,8 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
     -I"$out" -I"$out/osfmk/arm64" -Idrivers/soc/ufs -Idrivers/board/erhai/pump -Idrivers/soc/power \
     "$here/idle.cpp" -o "$out/idle"
 "$out/idle"
-cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I"$out" -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
-"$out/usb-wake"
+for vbus in 0 1; do
+    cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -DREQUIRE_VBUS="$vbus" -I"$out" -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
+    "$out/usb-wake"
+done
