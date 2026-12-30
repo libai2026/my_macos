@@ -59,3 +59,15 @@ python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
     TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
     TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others
+
+echo "Installer candidate with downstream 0023"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0023-install-preflight.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp \
+    TabletFlows.test_resume_checks_gpt_before_using_saved_state \
+    SelfUpdate.test_failed_constructor_cannot_flush_with_a_previous_installer \
+    Protocol.test_server_with_owned_work_flushes_log_and_cleans_probe \
+    Protocol.test_an_error_shows_the_step_and_retry_carries_on \
+    SelfUpdate.test_an_old_log_does_not_describe_a_new_failure

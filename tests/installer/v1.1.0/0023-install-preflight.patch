@@ -1,0 +1,220 @@
+From 435ac183958f97f87ee6b6ec7f39c3d9cd200c5e Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:29:50 +0800
+Subject: [PATCH] installer: verify GPT before install and defer setup log
+ writes
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Verify before host planning and tablet assembly or resume. Keep setup
+logs in memory for restore and until the current installation can use
+its ESP. Drop stale transaction references and exercise refusal, retry,
+update and shutdown with the real setup server and fake disks.
+
+电脑规划和平板安装、重装或续装前核验 GPT。恢复时日志仅保留在内存，
+安装等待本次 ESP 就绪。清理上次操作引用，覆盖拒绝、关机和正常日志。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 22 +++++++++
+ tests/installer/test_tablet.py  | 86 ++++++++++++++++++++++++++++++++-
+ tools/installer/main.py         |  1 +
+ tools/installer/setup_server.py |  7 ++-
+ tools/installer/tablet.py       |  1 +
+ 5 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index c867468a..92c4eb0d 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -2945,6 +2945,28 @@ class Acceptance(unittest.TestCase):
+         with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
+             inventory(root)
+ 
++    def test_install_requires_healthy_gpt_before_backup_and_boot(self):
++        for keep in (False, True):
++            for apply in (False, True):
++                with self.subTest(keep=keep, apply=apply):
++                    if keep:
++                        app = self.keep_app(f'check-{apply}', installed_table(), self.hooked_android_boot, apply=apply)
++                    else:
++                        app = self.app(apply=apply, table=stock_table())
++                    run = app.channel.run
++
++                    def damaged(command, **kwargs):
++                        if command.startswith('sgdisk --verify '):
++                            return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, **kwargs)
++
++                    app.channel.run = damaged
++                    with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                        self.run_app(app)
++                    self.assertFalse(self.writes(app))
++                    self.assertFalse((app.work / 'backup').exists())
++                    self.assertFalse(any('--backup=' in cmd for cmd in app.channel.commands))
++
+     def test_mixed_gpt_diagnostics_stop_restore_and_resume(self):
+         installed = self.app(apply=True, table=stock_table())
+         self.run_app(installed)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index af78a1ee..f589aa86 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1267,6 +1267,72 @@ class TabletFlows(unittest.TestCase):
+             self.run_installer(self.installer(t, 'restore-android', run=2))
+         self.assertEqual(t.events, [])
+ 
++    def test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp(self):
++        t, app = self.install('android-macos')
++        log = app.channel.esp_store(app.esp_device(t.table)) / tablet.LOG
++        log.write_bytes(b'previous log')
++        for index, (mode, after) in enumerate((('install', False), ('reinstall-macos', False),
++                                               ('restore-android', False), ('restore-android', True))):
++            with self.subTest(mode=mode, after=after):
++                sent, power = [], []
++                t.events.clear()
++
++                def make(action, **kw):
++                    app = self.installer(t, action, run=f'{index}-{bool(kw)}', **kw)
++                    run = app.channel.run
++
++                    def damaged(command, *args, **kwargs):
++                        if command.startswith('sgdisk --verify ') and (not after or t.table == host.stock_table()):
++                            return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, *args, **kwargs)
++
++                    if kw.get('events'):
++                        app.channel.run = damaged
++                    return app
++
++                server = setup.Server(lambda line: sent.append(json.loads(line)), installer=make,
++                                      mark=lambda: None, reboot=power.append, release=MACOS)
++                server.online = lambda: True
++                server.start()
++                self.assertTrue(server.esp_ready)
++                server.mode, server.layout = mode, 'android-macos' if mode == 'install' else None
++                server.run()
++                action = 'reboot' if after else 'poweroff'
++                server.handle(dict(action=action))
++                self.assertEqual(power, [action])
++                self.assertEqual(sent[-1]['screen'], 'error', sent[-1])
++                self.assertIn('GPT verification failed', sent[-1]['detail'])
++                self.assertIsNone(sent[-1]['log'])
++                self.assertIn('ERROR ', server.log.text())
++                self.assertEqual(log.read_bytes(), b'previous log')
++                self.assertEqual(t.events, [('flash', 'init_boot_a'), ('flash', 'vendor_boot_a'), ('flash', 'boot_a'),
++                                            ('table', 'gpt')] if after else [])
++                commands = server.installer.channel.commands
++                self.assertFalse([c for c in commands if 'fsck.fat' in c or 'mount -t vfat -w' in c or 'blkdiscard' in c])
++                if not after:
++                    self.assertFalse([c for c in commands if '--setrw' in c or '--backup=' in c])
++
++    def test_resume_checks_gpt_before_using_saved_state(self):
++        t = self.tablet()
++        self.stop_after(self.installer(t, 'install', 'android-macos'), 'format:macos_esp')
++        before = t.esp()
++        self.assertIn(tablet.STATE, before)
++        t.events.clear()
++        app = self.installer(t, 'install', 'android-macos', run=1)
++        run = app.channel.run
++
++        def damaged(command, *args, **kwargs):
++            if command.startswith('sgdisk --verify '):
++                return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
++            return run(command, *args, **kwargs)
++
++        app.channel.run = damaged
++        with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++            self.run_installer(app)
++        self.assertEqual(t.events, [])
++        self.assertEqual(t.esp(), before)
++        self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++
+     def test_restore_checks_both_kernel_targets_before_either_discard(self):
+         t, _ = self.install('android-macos')
+         installed = t.table
+@@ -2502,14 +2568,30 @@ class SelfUpdate(unittest.TestCase):
+             shown = self.press(server, action='mode', value='update')
+             self.assertEqual((shown['screen'], shown['download_mib']), ('wifi', mib))
+ 
+-    def test_an_old_log_does_not_describe_a_new_failure(self):
++    def server_with_update(self):
+         server = self.server(lambda: None)
+-        server.installer = server.probe
++        server.installer = server.make('update-installer', **dict(server.options, work=self.dir / 'update'))
++        with contextlib.redirect_stdout(self.log):
++            server.installer.connect()
++        return server
++
++    def test_an_old_log_does_not_describe_a_new_failure(self):
++        server = self.server_with_update()
+         for failure, log in ((None, tablet.LOG), (OSError('No space left on device'), None)):
+             with mock.patch.object(server.installer, 'put_bytes', side_effect=failure):
+                 server.fail('download', RuntimeError('HTTP 404'))
+             self.assertEqual(self.sent[-1], dict(screen='error', step='download', detail='HTTP 404', log=log))
+ 
++    def test_failed_constructor_cannot_flush_with_a_previous_installer(self):
++        server = self.server_with_update()
++        server.mode = 'restore-android'
++        with mock.patch.object(server, 'make', side_effect=ValueError('constructor failed')), \
++                mock.patch.object(server.installer, 'esp') as mount:
++            server.run()
++            server.handle(dict(action='poweroff'))
++        self.assertEqual(self.sent[-1]['detail'], 'constructor failed')
++        mount.assert_not_called()
++
+     def test_a_check_that_the_user_left_does_not_change_the_screen(self):
+         answer = threading.Event()
+ 
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index c0a5f928..8fbbd088 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -529,6 +529,7 @@ class Installer:
+         keep = getattr(self.args, 'keep_android_linux', False)
+         self.validate_bundle()
+         self.check_memory()
++        self.verify_gpt()
+         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
+         self.validate_next_boot()
+         new = plan(self.table, self.args.layout, self.manifest['disk_bytes'],
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 22b90f1c..24a85290 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -490,10 +490,12 @@ class Server(tablet.Events):
+     def flush_log(self):
+         """Copy the log to the ESP once it holds the installer's directory. Returns its path there, None when it was not copied."""
+         installer = getattr(self, 'installer', None)
+-        if installer is None or not installer.has_esp():
++        # Restore removes the ESP. Installation may replace it, even when the probe found an old one.
++        if installer is None or installer.mode == 'restore-android':
+             return None
+         state = getattr(installer, 'state', None) or {}
+-        if not (state.get('esp') or self.esp_ready):
++        ready = state.get('esp') if installer.mode in ('install', 'reinstall-macos') else self.esp_ready
++        if not ready or not installer.has_esp():
+             return None
+         try:
+             with installer.esp(write=True) as root:
+@@ -508,6 +510,7 @@ class Server(tablet.Events):
+     # The transaction.
+ 
+     def run(self):
++        self.installer = None
+         self.progress = self.new_progress()
+         self.show_progress()
+         try:
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 897a0af4..7b33a276 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -618,6 +618,7 @@ class TabletInstaller(main.Installer):
+         self.events.step('check')
+         self.check_power()
+         self.check_memory()
++        self.verify_gpt()
+         self.assembly()['preflight']()
+         esp = self.read_esp()
+         self.state = self.start(esp)
