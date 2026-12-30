@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Optional replay of upstream #1106 and #1107. Read local objects only.
+set -euo pipefail
+repo=${1:?provide the path to a Git checkout with the three review commits}
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+base=bc8648cf157f2a3b3cdc978e5368f149bd5bd361
+cpu=28e962f16624bed156946a45262554a9cd1afec2
+wifi=d9624bd33dbc3dcfae876ccbb7c03338166079d2
+for rev in "$base" "$cpu" "$wifi"; do
+    git --no-replace-objects -C "$repo" cat-file -e "$rev^{commit}"
+done
+git --no-replace-objects -C "$repo" diff --quiet "$base" "$cpu" -- drivers/common/include
+git --no-replace-objects -C "$repo" diff --quiet "$base" "$wifi" -- drivers/common/include
+flags=(-Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all)
+for variant in base candidate; do
+    root="$out/$variant"
+    mkdir "$root"
+    cpu_rev=$base
+    wifi_rev=$base
+    if [[ $variant == candidate ]]; then
+        cpu_rev=$cpu
+        wifi_rev=$wifi
+        flags+=(-DCANDIDATE)
+    fi
+    git --no-replace-objects -C "$repo" archive "$cpu_rev" drivers/soc/thermal drivers/common/include | tar -x -C "$root"
+    git --no-replace-objects -C "$repo" archive "$wifi_rev" drivers/soc/wifi boards/erhai/board.toml | tar -x -C "$root"
+    (
+        cd "$root"
+        echo "$variant"
+        radio=drivers/soc/wifi/Sm8750Wifi
+        python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml ErhaiWifiBoard.h
+        if [[ $variant == base ]]; then
+            grep -E '^  static constexpr unsigned kAssociationTickMs = [0-9]+;' "$radio/Sm8750Wifi80211.h" > interval.inc
+        fi
+        for src in "$radio/tests/apple80211_host.cpp" "$here/association-review.cpp"; do
+            c++ -std=c++20 "${flags[@]}" -I. -I"$radio" -Idrivers/soc/wifi/include -Idrivers/common/include \
+                "$src" -o radio
+            ./radio
+        done
+        c++ -std=c++17 -O1 "${flags[@]}" -Idrivers/soc/thermal -Idrivers/common/include \
+            "$here/handoff-review.cpp" -o handoff
+        ./handoff
+    )
+done
