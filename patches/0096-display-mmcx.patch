@@ -1,0 +1,41 @@
+From fba6c894f9cead43ad7db8465c67035226adf31c Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:08:50 +0800
+Subject: [PATCH] display: wait for the shared MMCX vote at startup only
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+显示启动请求使用共享锁的默认等待预算，避免短时竞争导致本次开机放弃显示深度断电。保留平台睡眠和唤醒的等待方式。
+
+Adapt yzddmr6's d6c852eb28cb635e5d2bac477246c8e5b548b42f for the older
+display service. Use the shared vote's normal thread sleep budget at
+initialization. Keep the 100-delay platform sleep and wake lock unchanged.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/display/Sm8750Dpu/DpuSlices.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+index ed7e8ff1..71f2cec9 100644
+--- a/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
++++ b/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp
+@@ -1304,9 +1304,15 @@ void coldInit()
+     gColdVotes.floor[SM8750_MM_MMCX] = kMmcxNeed;
+     gColdVotes.ops = &gColdMmOps;
+     const uint32_t need[SM8750_MM_RESOURCES] = {0, kMmcxNeed, 0};
+-    const int rc = sm8750_mm_votes_update(&gColdVotes, 1u << SM8750_MM_MMCX, need);
++    // Only startup can sleep for the shared lock. Preserve the platform actions' short IODelay bound.
++    auto ops = gColdMmOps;
++    ops.sleep_ms = [](void *, uint32_t ms) { IOSleep(ms); };
++    auto initial = gColdVotes;
++    initial.ops = &ops;
++    initial.bound_ms = Sm8750MmDefaultBoundMs;
++    const int rc = sm8750_mm_votes_update(&initial, 1u << SM8750_MM_MMCX, need);
+     note("cold: the display's MMCX need %#x: %s, hlvl %u, %u command(s) sent", kMmcxNeed, rc ? "FAILED" : "ok",
+-         gColdVotes.level[SM8750_MM_MMCX], gColdVotes.count);
++         initial.level[SM8750_MM_MMCX], initial.count);
+     if (rc) why = "the display's MMCX vote failed";
+   }
+   if (why) {

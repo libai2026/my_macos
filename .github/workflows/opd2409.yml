@@ -222,6 +222,8 @@ jobs:
         run: tests/display/run-displayid
       - name: Replay panel rate changes and four colour units
         run: tests/display/run-panel-color
+      - name: Check display startup contention and platform wait limits
+        run: tests/display/run-mmcx
       - name: Compare desktop and application ring reads against v1.0.1
         run: tests/gpu/run-ring-reads
       - name: Pair fast-channel CPU feedback and targets under scheduler updates
@@ -439,6 +441,7 @@ jobs:
           check_patch 0093-awdl-rates awdl-rates
           check_patch 0094-wifi-peer wifi-peer
           check_patch 0095-awdl-reoq awdl-reoq
+          check_patch 0096-display-mmcx display-mmcx
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
