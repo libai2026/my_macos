@@ -175,6 +175,20 @@ python3 scripts/sleep-wakes.py sleep.log
 
 [内核策略回放](../tests/power/usb-wake.c)使用实际补丁序列生成的头文件，覆盖 65536 对端口状态字节、首次读取失败和中途读取失败。两次都未置连接位的 16384 对均未唤醒。开始接收外部供电、停止向外供电均能产生同一唤醒原因。该报告缺失休眠中相邻两次 PMIC 读数，不能判断触发路径，暂不改变唤醒策略。
 
+### 只有 pmset 日志时
+
+从同一次开机的 `pmset -g log` 文本中取连续片段，保留带日期、时区的完整 `Sleep`、`Wake` 和已有的 `WakeDetails` 行。在电脑上运行以下命令。
+
+```sh
+python3 scripts/sleep-wakes.py --pmset pmset.log
+```
+
+工具只统计由 `piano.*` 直接唤醒的配对记录。按时区计算起止时间差，必须与入睡行标出的秒数相等。若有 `WakeDetails`，其时间和原因也要吻合。截断的配对、时长不符、重复唤醒、取消、`DarkWake` 或跨启动标记会使本次分析失败，退出码为 2。时间取整或校时也可能造成不符，保留原文供复查。工具无法检测整段被删掉的记录。
+
+[上游 #1117](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117) 的 OPD2413 日志得到 `source=pmset`、`pairs=1`、`wake_reasons.usb=1`，`sleep_seconds_by_wake_reason.usb` 的最短、最长和累计均为 12 秒。睡前断言、定时唤醒请求、Wi-Fi 驱动应答延迟和 `WakeTime` 都不参与计数。同一轮内核和 pmset 记录不能相加。只分享汇总，原文可能包含应用名、设备信息和日程。
+
+[一位 OPPO Pad 4 Pro 16+512 用户](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1117#issuecomment-8208935758)也反馈了 `piano.usb`，没有附上独立的时长或端口数据。两台设备的报告均不能推断 OPD2409 12+256 的发生率。详见[待机与调频复核](thermal-feedback.md#待机与调频复核)。
+
 ## 唤醒前后逐核对照
 
 [离线工具](../scripts/cpu-idle.py)读取同一台 OPD2409 在同一次开机内的两份 `sysctl -n machdep.sm8750_cpuidle` 纯文本输出。仅适用于已有项目版 macOS 的设备，不能分析 ColorOS。在电脑上运行以下命令。

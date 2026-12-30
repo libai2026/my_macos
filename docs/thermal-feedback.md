@@ -64,6 +64,31 @@ Sm8750Thermal.cpp 保留原有许可与来源。下游主机回放采用 GPL-2.0
 
 要区分这两种唤醒，仍缺最后一次有效状态与触发时状态。保留端口和充电策略。
 
+### 待机与调频复核
+
+2026-12-30，分别按 v1.0.1、v1.1.0 的内核补丁顺序重建 USB 唤醒代码。两版提取的 `sm8750_wake_poll` 相同，[端口回放](../tests/power/usb-wake.c)均通过 65,536 对状态和上述 256 组连续采样。两次都没有连接位的 16,384 对没有触发唤醒。这个结论只覆盖输入字节，实际空口是否曾短暂置位仍待测。[pmset 摘录](thermal.md#只有-pmset-日志时)没有这些读数。保留接电和移除供电负载时的唤醒。
+
+[可选对照脚本](../tests/power/run-policy-review)读取本地上游 Git 对象，在临时目录运行两版的 apple80211、调频主机测试与相同的额外输入。它不会下载源码或替换子模块。复核用 Linux、Python 3.12、GCC 14、ASan 和 UBSan。在另备的上游仓库中准备以下三个对象后，从本仓执行。
+
+```sh
+git -C /path/to/upstream fetch --no-tags --depth=1 origin \
+  bc8648cf157f2a3b3cdc978e5368f149bd5bd361 \
+  d9624bd33dbc3dcfae876ccbb7c03338166079d2 \
+  28e962f16624bed156946a45262554a9cd1afec2
+tests/power/run-policy-review /path/to/upstream
+```
+
+| 场景 | 上游开发基线 bc8648cf | 对应候选 | 仍需核对 |
+| --- | --- | --- | --- |
+| [#1107](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1107) 已授权、无扫描、状态稳定，首轮在 250 ms | 60 秒检查 240 次 | d9624bd3 检查 34 次 | 不计回调耗时和系统调度。一次检查不等于一次整机唤醒。 |
+| 稳态检查后 1 ms 发生未主动通知的变化 | 距下次检查 249 ms | 距下次检查 1,999 ms | 逐毫秒回放 2,000 个活动时点，主动通知只提前较晚的截止时间。未覆盖内核取消回调与停止的并发时序。 |
+| [#1106](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1106) 两个轻载普通线程每隔 200 微秒切换 | 交互下限 1,689,600 kHz | 28e962f1 交互下限为 0 | 0 表示没有这项下限。实际负载、输入、存储请求和热限制仍参与选频。普通线程也可能处在界面响应路径上。 |
+| 相同交接换成其他线程类别 | UI、内核、实时均为 1,689,600 kHz，后台、实用类均为 0 | 五类结果相同 | 未测音频、打字延迟和整机功耗。 |
+
+另查 [#1122](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1122) 的 2f78b85a。普通 en0 发送入队成功后由工作线程持包，写入 DMA 时复制，队满可重试时仍由网络栈持包。单独跑过 net_host、dp_host 和 datapath。该改动需要同时更新两个驱动的私有接口到 v4，当前预构建驱动不能单独替换其中一端。尚缺内存压力、重连、休眠恢复和同条件每 GB 能耗对照。
+
+以上均为离线审查。三项候选未进入正式补丁队列。[PCIe 省电草稿](upstream-1.1.0-review.md#待机线索)仍缺修订版整机对照。Pad Mini 的 [5509463e](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commit/5509463e)涉及熄屏后的密码宽限期，Pad 4 Pro 兄弟仓的 [ecde2856](https://github.com/cescqh-cloud/pad4pro-macos/commit/ecde2856)记录升级经过，均未改变这里的 USB 唤醒判定。
+
 ### 笔与面板
 
 [上游 #1072](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1072)涉及 OPD2409 12+512、v1.0.0。摘录中 6 轮 144 → 120 → 144 Hz 切换均跟随色彩矩阵重写。[该日志分支](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/display/Sm8750Dpu/DpuSlices.cpp#L464-L508)只在目标矩阵与上次相同、强制重写且读回成功时输出。切到 120 Hz 时锁存耗时为 5726–6845 微秒，切回 144 Hz 时为 4528–4682 微秒。未记录闪红帧对应的事件。
