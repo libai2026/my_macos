@@ -103,3 +103,19 @@ python3 tests/installer/test_tablet.py -v \
     TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
     TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
 python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+
+echo "Installer candidate with downstream 0027"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0027-retained-originals.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_first_backup_is_checked_before_install_or_reinstall \
+    TabletFlows.test_resume_checks_originals_before_any_saved_progress_or_erase \
+    TabletFlows.test_only_interrupted_update_needs_the_originals \
+    TabletFlows.test_reinstall_can_repeat_a_cut_first_backup_without_originals \
+    TabletFlows.test_a_backup_cut_short_is_made_again \
+    TabletFlows.test_android_installed_again_gets_a_new_backup \
+    TabletFlows.test_a_later_installation_keeps_the_first_backup \
+    TabletFlows.test_reinstall_macos_from_computer_linux_layout_without_esp_backup \
+    TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
+    TabletFlows.test_the_bootloader_partitions_are_kept_with_the_backup \
+    TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
+    SelfUpdate.test_an_old_log_does_not_describe_a_new_failure
