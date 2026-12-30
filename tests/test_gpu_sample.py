@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the ten-second GPU comparison against synthetic driver counters."""
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -59,6 +61,64 @@ esac''')
         values = dict(line.split('=') for line in lines)
         self.assertEqual(len(lines), len(values), 'duplicate metric name')
         return values
+
+    def compare(self, *samples, code=0):
+        files = []
+        for i, fields in enumerate(samples):
+            path = self.root / f'PRIVATE_{i}'
+            path.write_text(''.join(f'{k}={v}\n' for k, v in fields.items()))
+            files.append(path)
+        result = subprocess.run([sys.executable, SCRIPT.with_name('gpu-compare.py'), *files],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertNotIn('PRIVATE', result.stdout + result.stderr)
+        if code:
+            self.assertEqual(result.stdout, '')
+        else:
+            return json.loads(result.stdout)
+
+    def test_compare_motion_uses_accounted_time_and_reports_baseline_drift(self):
+        # Synthetic rates from #1170, with a separate, deliberately different recovery interval.
+        def window(ms, busy, submits):
+            return self.sample(FIRST.replace('3500000', str(3500000 + busy))
+                               .replace('123', str(123 + submits)).replace('342:2000', f'342:{2000 + ms}'))
+        result = self.compare(window(10000, 3770000, 2302), window(50000, 910000, 541),
+                              window(5000, 1800000, 1100))
+        self.assertAlmostEqual(result['a1']['busy_pct'], 37.70)
+        self.assertAlmostEqual(result['b']['busy_pct'], 1.82)
+        self.assertAlmostEqual(result['b']['submits_per_s'], 10.82)
+        self.assertAlmostEqual(result['a2']['submits_per_s'], 220)
+        self.assertAlmostEqual(result['b_vs_a1_pct']['submits_per_s'], -95.30, places=2)
+        self.assertAlmostEqual(result['b_vs_a1_pct']['busy_us_per_submit'], 2.71, places=1)
+        self.assertAlmostEqual(result['a2_vs_a1_pct']['busy_pct'], -4.51, places=2)
+        self.assertIsNone(result['a2_vs_a1_pct']['bursts_per_s'])
+
+    def test_compare_unrounded_busy_and_no_submissions(self):
+        tiny = self.sample(FIRST.replace('3500000', '3500001').replace('342:2000', '342:12000'))
+        self.assertEqual(tiny['gpu_busy_pct'], '0.00')
+        idle = self.sample(FIRST.replace('0:300', '0:10300'))
+        result = self.compare(tiny, idle, self.sample())
+        self.assertEqual(result['a1']['busy_pct'], 0.00001)
+        self.assertIsNone(result['a1']['busy_us_per_submit'])
+        self.assertEqual(result['b_vs_a1_pct']['busy_pct'], -100)
+        self.assertIsNone(result['a2_vs_a1_pct']['submits_per_s'])
+        self.assertIsNone(result['a2_vs_a1_pct']['busy_us_per_submit'])
+
+    def test_compare_rejects_partial_duplicate_or_incompatible_reports(self):
+        data = self.sample()
+        other = data.copy()
+        other['gpu_vote_900_mhz_ms'] = other.pop('gpu_vote_967_mhz_ms')
+        for invalid in (other, {k: v for k, v in data.items() if k != 'gpu_busy_us'},
+                        dict(data, gpu_awake_ms=9999), dict(data, gpu_submits=2**32),
+                        dict(data, gpu_accounted_ms=0), dict(data, gpu_busy_us=10000001),
+                        dict(data, gpu_busy_us='3\ngpu_busy_us=2'), dict(data, gpu_submits='PRIVATE')):
+            with self.subTest(invalid=invalid):
+                self.compare(data, invalid, data, code=2)
+        path = self.root / 'PRIVATE_0'
+        run = subprocess.run([sys.executable, SCRIPT.with_name('gpu-compare.py'), path, path, path],
+                             text=True, capture_output=True)
+        self.assertEqual((run.returncode, run.stdout), (2, ''))
+        self.assertNotIn('PRIVATE', run.stderr)
 
     def test_interval_separates_busy_time_sleep_and_votes(self):
         self.assertEqual(self.sample(), dict(
