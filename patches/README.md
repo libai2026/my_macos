@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前七十五份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，0100 的内核差异和内核测试保留 [APSL-2.0](APSL-2.0.txt)，0102 中的 ChargeCell.h 保留 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前七十六份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，0100 的内核差异和内核测试保留 [APSL-2.0](APSL-2.0.txt)，0102 中的 ChargeCell.h 保留 [GPL-2.0-only](../LICENSE)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -79,6 +79,7 @@
 | 0101 | yzddmr6 · [a2d64448](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/a2d6444822a8b5c88adf31a597f6dda3f78aadcc) · 下游适配 | [充电休眠限制](../docs/charge-hold.md)在充电服务离线时释放原 CPU 断言，保留 USB 电量通知。 |
 | 0102 | yzddmr6 · [6bf26fb2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6bf26fb2fa319ac6b2ba8455ee24c455028e4bcd) · 下游适配 | [弱供电判定](../docs/charge-current.md)放电超过 50 mA 时中断停充计时，保留重试退避。 |
 | 0103 | cyq1017 · [5ca0ded7](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/5ca0ded726a402a8f78321958702d403033ed025) · 下游适配 | [多媒体共享供电](../docs/mm-floors.md)仅在请求成功后提交供电下限。 |
+| 0104 | cyq1017 · [7c34fc4d](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/7c34fc4d31b78f6a5b77116eb7c055a50ada9368) · 下游适配 | [UFS 重置](../docs/ufs-reset.md)把查询耗时计入初始化轮询预算。 |
 
 [0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 
