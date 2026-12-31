@@ -1,0 +1,93 @@
+From 258edc7eaf101833a8b5a333cf2546918fc74e65 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:20:53 +0000
+Subject: [PATCH] power: a source weaker than the load is no stopped charge
+
+The charger firmware ends a charge on timers of its own, and the model starts
+it again by taking the enable away and giving it back once the cell has had no
+current for 60 s. It counted every current up to 50 mA as none, a discharge
+too. A computer port or a dock that gives less than the tablet uses has the
+cell give the rest, so charging was switched off and on after 60 s, then after
+2, 4, 8 and 16 minutes, although nothing had stopped it: three runs on a
+computer port ended with 2 or 3 such cycles, with a fast charge as the
+firmware's charge type at the end.
+
+A charge the firmware has ended leaves the cell with no current either way
+while the input carries the load, so only that counts now. Under a load the
+input does not cover, the wait starts over: the cell would not charge then
+anyway.
+
+In one report a dock's charger was lost 64.9 s after it was attached, and
+another charger 65.4 s after, with the battery discharging meanwhile, which is
+when this first cycle came. That the cycle makes the dock change the direction
+is not shown, and it does not explain a second report, whose battery was still
+charging at 1775 mA when the charger was lost after 61.7 s and 63.4 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/power/ChargeCell.h     | 13 +++++++++----
+ drivers/soc/power/tests/charge.cpp | 19 +++++++++++++++++++
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/power/ChargeCell.h b/drivers/soc/power/ChargeCell.h
+index cf9b7bb5..3c99188c 100644
+--- a/drivers/soc/power/ChargeCell.h
++++ b/drivers/soc/power/ChargeCell.h
+@@ -226,10 +226,11 @@ struct Cell {
+     // timers: the ADSP battery manager's ChargeTimeoutTimer (7.8 h in the
+     // signed adsp_dtb) and the PMIC fast-charge safety timer it programs. AP
+     // reboots do not restart them; a charge-enable cycle restarts charging.
+-    // Re-apply the AP decision once the cell has taken no current for two
+-    // firmware charging heartbeats (30 s each) while charging is wanted below
+-    // the full threshold and inside the firmware JEITA window (0..55 C,
+-    // regions 2..7). Repeated cycles in one stall back off up to 16 minutes.
++    // Re-apply the AP decision once no current has gone into or out of the
++    // cell for two firmware charging heartbeats (30 s each) while charging is
++    // wanted below the full threshold and inside the firmware JEITA window
++    // (0..55 C, regions 2..7). Repeated cycles in one stall back off up to 16
++    // minutes. A cell that gives current has a source weaker than the load.
+     static constexpr int stallMa = 50;
+     static constexpr uint64_t stallMs = 60000;
+     static constexpr unsigned stallMaxShift = 4;
+@@ -242,6 +243,10 @@ struct Cell {
+             stallRetries = 0;
+             return false;
+         }
++        if (s.ma < -stallMa) {
++            stallTiming = false;
++            return false;
++        }
+         if (!stallTiming) {
+             stallTiming = true;
+             stallSince = now;
+diff --git a/drivers/soc/power/tests/charge.cpp b/drivers/soc/power/tests/charge.cpp
+index 0c62e273..982ffcbe 100644
+--- a/drivers/soc/power/tests/charge.cpp
++++ b/drivers/soc/power/tests/charge.cpp
+@@ -377,6 +377,25 @@ int main() {
+         s.run(30000); assert(s.find(ChgEn, 0, at) >= 0 && s.m.cell.rearms == 2);
+         at = s.mark(); s.f.battery.ma = 800; s.run(300000); assert(s.find(ChgEn, 0, at) < 0);
+     }
++    { // A dock's 9 V below the load: the cell gives the rest, and charging was never stopped.
++        Sim s; s.f.battery.ma = -740; s.raise(); size_t at = s.mark();
++        s.run(300000); assert(s.find(ChgEn, 0, at) < 0 && s.m.cell.rearms == 0);
++        // Under a load that comes and goes a stopped charge is found once the load is gone, and still backs off.
++        s.f.battery.ma = 0; s.run(68000); assert(s.m.cell.rearms == 1);
++        at = s.mark(); s.f.battery.ma = -740; s.run(8000); s.f.battery.ma = 0; s.run(100000);
++        assert(s.find(ChgEn, 0, at) < 0);
++    }
++    { // Both edges of the no-current band count. One discharge sample restarts the entire wait.
++        for (int ma : {-51, -50, 50, 51}) {
++            Sim s; s.dcp(); s.tick(); s.f.battery.ma = ma;
++            s.run(68000);
++            assert(s.m.cell.rearms == unsigned(ma == -50 || ma == 50));
++        }
++        Sim s; s.dcp(); s.tick(); s.f.battery.ma = 0; s.run(56000);
++        s.f.battery.ma = -51; s.tick();
++        s.f.battery.ma = 0; s.run(56000); assert(s.m.cell.rearms == 0);
++        s.run(12000); assert(s.m.cell.rearms == 1);
++    }
+     { // 80 % stop, 75 % resume, and the input stays at 9 V meanwhile.
+         Sim s; s.raise(); s.f.limit = 80; size_t at = s.mark();
+         s.f.battery.capacity = 8000; s.tick(); assert(s.find(ChgEn, 0, at) >= 0);
