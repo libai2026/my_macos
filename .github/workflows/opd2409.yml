@@ -232,7 +232,7 @@ jobs:
         run: tests/power/run-feedback
       - name: Replay UFS submissions across CPU clusters and hold transitions
         run: tests/power/run-storage
-      - name: Replay SUPERVOOC probe state and independent retry timers
+      - name: Replay charge holds, USB notifications and SUPERVOOC retry timers
         run: tests/power/run-charge
       - name: Check keyboard and media boost requests across HID retries
         run: tests/keyboard/run-boost
@@ -450,6 +450,7 @@ jobs:
           check_patch 0098-thermal-readings thermal-readings
           check_patch 0099-sensor-stop sensor-stop
           check_patch 0100-usb-debounce usb-debounce
+          check_patch 0101-charge-hold charge-hold
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

@@ -18,7 +18,20 @@ src = (power / 'ErhaiPower.cpp').read_text()
 start = src.index('    put("BackoffMS"', src.index('static void telemetry('))
 end = src.index('    put("Rearms"', start)
 (out / 'publish.inc').write_text(src[start:end])
+
+# Keep the branch around the wake notification intact. Only the service reset
+# prefix before firmware state restoration is needed to exercise the hold.
+start = src.index('static void keepAwake(bool want) {')
+(out / 'keep-awake.inc').write_text(src[start:src.index('\n}', start)+2])
+start = src.index('static void reset(uint32_t epoch, uint32_t pd, bool ready) {')
+start = src.index('\n', start)
+(out / 'service-reset.inc').write_text(src[start:src.index('    // A new charger service', start)])
+start = src.index('        // A charger plugged in asleep woke')
+(out / 'usb-hold.inc').write_text(src[start:src.index('        if (dropped)', start)])
 PY
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I"$out" -I"$power" -Idrivers/board/erhai/charge -I"$power/protocol" "$here/charge.cpp" -o "$out/check"
 "$out/check"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" "$here/charge-hold.cpp" -o "$out/hold"
+"$out/hold"
