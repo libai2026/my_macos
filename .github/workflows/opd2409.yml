@@ -448,6 +448,7 @@ jobs:
           check_patch 0096-display-mmcx display-mmcx
           check_patch 0097-charge-probe charge-probe
           check_patch 0098-thermal-readings thermal-readings
+          check_patch 0099-sensor-stop sensor-stop
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]

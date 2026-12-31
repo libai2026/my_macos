@@ -1,0 +1,124 @@
+From 2dd0c46462c40ce4735f3297de28e4fe9fe4c881 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:13:40 +0000
+Subject: [PATCH] sensors: keep stream dirty when sleep disable is refused
+
+Clearing dirty on a refused disable lets ss_idle() report idle and skip
+forced port closure at the sleep deadline. Keep dirty set on refusal.
+Retry the disable after backoff while awake, or close the unresolved
+port at the existing sleep deadline.
+
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/sensors/Sm8750Rotate/AutoStream.c |  4 +-
+ drivers/soc/sensors/Sm8750Rotate/AutoStream.h |  2 +-
+ .../soc/sensors/Sm8750Sensors/tests/streams.c | 51 ++++++++++++++++++-
+ 3 files changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/sensors/Sm8750Rotate/AutoStream.c b/drivers/soc/sensors/Sm8750Rotate/AutoStream.c
+index 9d67da79..dd8fb2c1 100644
+--- a/drivers/soc/sensors/Sm8750Rotate/AutoStream.c
++++ b/drivers/soc/sensors/Sm8750Rotate/AutoStream.c
+@@ -101,8 +101,8 @@ void pas_response(PasStream *s, int ok, uint64_t now_ms)
+         }
+         return;
+     }
+-    s->state = PAS_OFF;                          /* a refused disable counts as off too: its late samples are dropped */
+-    s->dirty = 0;
++    s->state = PAS_OFF;
++    s->dirty = !ok;                              /* after a refusal the hub may still be streaming */
+     s->rearm = 0;
+     if (ok) success(s);
+     else failure(s, now_ms);
+diff --git a/drivers/soc/sensors/Sm8750Rotate/AutoStream.h b/drivers/soc/sensors/Sm8750Rotate/AutoStream.h
+index 2852ae41..ca9d652e 100644
+--- a/drivers/soc/sensors/Sm8750Rotate/AutoStream.h
++++ b/drivers/soc/sensors/Sm8750Rotate/AutoStream.h
+@@ -47,7 +47,7 @@ typedef struct {
+     int want;                        /* the consumer's conditions want the stream */
+     int outstanding;                 /* the request out (PAS_ACT_*), PAS_ACT_NONE when none */
+     int rearm;                       /* a re-arm is due (state ON) or under way (its disable out) */
+-    int dirty;                       /* a request timed out: the hub's state is unknown */
++    int dirty;                       /* the hub may still stream after a timeout, error or refused disable */
+     int got_event;                   /* this session had its first event */
+     int waiting;                     /* the first-event watchdog runs (ON, no event yet) */
+     uint32_t rearms_left;
+diff --git a/drivers/soc/sensors/Sm8750Sensors/tests/streams.c b/drivers/soc/sensors/Sm8750Sensors/tests/streams.c
+index 4a0b5af1..9bf5f6be 100644
+--- a/drivers/soc/sensors/Sm8750Sensors/tests/streams.c
++++ b/drivers/soc/sensors/Sm8750Sensors/tests/streams.c
+@@ -806,6 +806,46 @@ static void test_guard(void)
+            "tokens\n");
+ }
+ 
++static void test_light_disable_refused(void)
++{
++    SsConfig cfg;
++    ss_defaults(&cfg);
++    fresh(&cfg);
++    bring_up(0);
++    conditions(1, 1, 1, 1, 0);
++    run(100);
++    CHECK(out.light_valid && hub[SS_LIGHT].enabled);
++
++    // While awake, a refusal backs off. Reopening must first clear the old request.
++    hub[SS_LIGHT].refuse = 1;
++    conditions(0, 1, 1, 1, 0);
++    run(800);
++    CHECK(eng.light.stream.dirty && hub[SS_LIGHT].disables == 1 && eng.light.stream.retry_at > clock_ms);
++    set_lux(50.0f);
++    CHECK(!out.light_valid);
++    hub[SS_LIGHT].refuse = 0;
++    conditions(1, 1, 1, 1, 0);
++    ss_tick(&eng);
++    CHECK(eng.light.stream.outstanding == PAS_ACT_DISABLE && hub[SS_LIGHT].enables == 1);
++    run(100);
++    CHECK(!eng.light.stream.dirty && out.light_valid && out.lux == 50 && clean() == 0);
++
++    // At the sleep deadline close only the unresolved client. On wake a new port gets a fresh sample.
++    hub[SS_LIGHT].refuse = 1;
++    ss_sleep(&eng, 1);
++    run(800);
++    CHECK(!ss_idle(&eng) && hub[SS_LIGHT].enabled && !hub[SS_ACCEL].enabled);
++    ss_force_off(&eng);
++    CHECK(ss_idle(&eng) && closes[SS_LIGHT] == 1 && !closes[SS_ACCEL]);
++    hub[SS_LIGHT].enabled = hub[SS_LIGHT].refuse = 0;
++    hub_lux = 300.0f;
++    ss_sleep(&eng, 0);
++    ss_port_opened(&eng, SS_LIGHT);
++    ss_service(&eng, SS_LIGHT, 1, 1);
++    run(100);
++    CHECK(out.light_valid && out.lux == 300 && hub[SS_ACCEL].enabled && clean() == 0);
++}
++
+ // ---------------------------------------------------------------- sleep
+ static void test_sleep(void)
+ {
+@@ -848,7 +888,15 @@ static void test_sleep(void)
+     }
+     run(700);
+     CHECK(hub[0].enabled && hub[1].enabled && out.edge == PS_EDGE_TOP && clean() == 0);
+-    printf("PASS sleep: disables before the sleep, idle in time; unanswered: ports closed, fresh clients after the wake\n");
++    // The hub refuses only the accelerometer disable and keeps streaming through the sleep wait.
++    hub[SS_ACCEL].refuse = 1;
++    ss_sleep(&eng, 1);
++    run(800);
++    CHECK(hub[SS_ACCEL].enabled && eng.ch[SS_ACCEL].refused_hub == 1);
++    CHECK(!ss_idle(&eng) && eng.accel.dirty && eng.accel.outstanding == PAS_ACT_NONE);
++    ss_force_off(&eng);
++    CHECK(closes[SS_ACCEL] == 2 && !eng.ch[SS_ACCEL].open && eng.ch[SS_LIGHT].open && ss_idle(&eng));
++    printf("PASS sleep: idle in time, ports closed for unanswered or refused disables, fresh clients after wake\n");
+ }
+ 
+ // ---------------------------------------------------------------- service, the level-3 list end to end
+@@ -1061,6 +1109,7 @@ int main(int argc, char **argv)
+     test_accel_cover_acquisition();
+     test_guard();
+     test_sleep();
++    test_light_disable_refused();
+     test_service();
+     test_log();
+     printf("PASS Sm8750Sensors stream tests: %u checks\n", checks);
