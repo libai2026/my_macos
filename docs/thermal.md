@@ -57,6 +57,10 @@ sh pad-thermal --cpu
 | `kernel` | kernel_task，不能据此推断特定驱动的耗时 |
 | `mtlcompiler` | MTLCompilerService，Metal 编译服务 |
 | `loginwindow` | loginwindow，包含登录和锁屏相关工作 |
+| `corebrightnessd` | corebrightnessd，自动亮度和色彩调整 |
+| `perfpower` | PerfPowerServices，系统性能和电源服务 |
+| `controlcenter` | ControlCenter，控制中心 |
+| `logd` | logd，系统日志服务，包含其他应用产生的日志负载 |
 | `other` | 其他可见进程，包括名称不同的辅助程序 |
 
 `_processes` 为匹配数。`_cpu_pct` 取自系统的进程 CPU 估计值，100% 约为一个核心，多核工作可超过 100%。例如两条合成数据 195.7 和 10.1 合计 205.8%。未匹配时输出 0 个进程和 `unknown`，与已匹配到 0.0% 有区别。若读取失败或行不完整，整组进程数据不输出，保留可读的温度字段，退出码为 2。
@@ -68,6 +72,12 @@ sh pad-thermal --cpu
 `mtlcompiler_max_rss_kib` 是本次采样中单个 MTLCompilerService 最大的常驻内存（KiB）。没有匹配时为 `unknown`。多个进程可能共享内存页，因此不累加。该值不能代替整个任务的峰值或独占内存。
 
 [上游 #1020 的 v1.0.1 对照](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1020#issuecomment-8172215123)记录了一次 2,207,740 KiB 的 RSS 读数，测试程序随后按预设的内存阈值停止。[#997](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/997)报告开盖后锁屏卡住时 loginwindow 持续占用一个核心。两者均来自 OPD2413。分组是为了在相同时间观察编译、锁屏和合成负载，不能据此判定某个进程导致发热。
+
+### 自动亮度与亮屏功耗
+
+[上游 #1184](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1184) 报告 OPD2409 16+512 在 v1.1.0、144 Hz、自动亮度开启时，照度读数波动，以上四项服务与显示合成同时活跃。报告中的 6.0–8.6 W 包含前台应用和 GPU，不能整笔归给自动亮度。已有系统的对照应保持环境光、实际屏幕亮度、刷新率、外电状态和前台任务尽量一致，交替开启和关闭自动亮度，稳定后分别取多次快照。比较同一脚本版本的数据，旧版将这四项计入 `other`。
+
+`sm8750-sensors-seq` 在[方向、光感有效性、照度或色温变化](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/SensorsStream.c#L95-L139)时都可能递增。[光感服务另有派发条件](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp#L654-L675)，不能用序号差推算 HID 事件数或面板刷新率。
 
 可对照正常使用和任务结束后两份读数中的 `cpu_c`、`skin_c`、`system_w` 和降频档位。进程估计可能滞后，温度也由驱动异步刷新。进程名不能证明调用关系，单次数据不能证明软件解码或线程空转。若已有结束会话的日志，还可以[核对视频拷贝量](#离线统计解码拷贝)。
 
@@ -89,6 +99,7 @@ sh pad-thermal --charge
 | last_path、last_path_reason、last_peak_mw、last_duration_ms | 上次结束的充电会话中曾达到的最佳路径、最近记录的异常或回退原因、输入峰值毫瓦和持续毫秒数。路径、原因与峰值可能来自不同时间点。 |
 | contract_known、contract_mv、contract_ma、connector_known | 已知的协议值是协商参数。未知时不沿用旧值。私有闪充可能没有可用的 PD 合约。 |
 | ucsi_age_at_refresh_ms、ucsi_error、ucsi_timeouts、ucsi_quarantined、ucsi_relinks | 状态时间距驱动上次刷新相差多少毫秒、带符号错误码、累计超时、隔离状态和重连次数。时间差不代表距现在的时间，重启会重置计数。 |
+| channel_up、charger_service_ready | 分别表示 PMIC 通道在线、充电服务就绪。通道在线时服务仍可能不可用。[0101](charge-hold.md) 在服务离线时撤销充电 CPU 请求。缺字段时显示 unknown，单次快照无法确认状态切换的顺序。 |
 | charge_cpu_assertion | 0049 起，1 表示充电驱动持有阻止 CPU 深睡的请求，便于监控电池温度和充满状态。0 仅表示它自己未持有，其他服务仍可能阻止休眠。旧驱动或属性缺失时显示 `unknown`。 |
 | held、suspended、charging | 分清策略保持、暂停输入和实际充电状态。电池接近充电上限时，低输入可能符合预期。 |
 

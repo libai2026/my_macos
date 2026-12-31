@@ -120,6 +120,30 @@ EOF''')
         self.command('ps', 'echo "0.0 0 MTLCompilerService"')
         self.assertEqual(self.sample('--cpu')['mtlcompiler_max_rss_kib'], '0')
 
+    def test_brightness_services_are_separate_from_compositor_and_other_load(self):
+        self.service('Sm8750Thermal', {'thermal-state': 0, 'cpu0-temp-deci-c': 621})
+        self.command('ps', '''echo called >> ps_calls
+cat <<'EOF'
+  17.3 1024 /usr/libexec/corebrightnessd
+   5.1 1024 /PRIVATE/PerfPowerServices
+   2.5 1024 PerfPowerServices
+   8.2 1024 /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+   0.0 1024 logd
+  13.1 1024 WindowServer
+   0.7 1024 /PRIVATE/corebrightnessd Helper
+   2.8 1024 /PRIVATE/NotControlCenter
+EOF''')
+        got = self.sample('--cpu')
+        self.assertEqual((self.root / 'ps_calls').read_text().splitlines(), ['called'])
+        self.assertEqual((got['corebrightnessd_cpu_pct'], got['controlcenter_cpu_pct']), ('17.3', '8.2'))
+        self.assertEqual((got['perfpower_processes'], got['perfpower_cpu_pct']), ('2', '7.6'))
+        self.assertEqual((got['logd_cpu_pct'], got['windowserver_cpu_pct']), ('0.0', '13.1'))
+        self.assertEqual((got['other_cpu_pct'], got['other_max_cpu_pct']), ('3.5', '2.8'))
+        self.command('ps', 'echo "1.0 100 WindowServer"')
+        got = self.sample('--cpu')
+        for name in ('corebrightnessd', 'perfpower', 'controlcenter', 'logd'):
+            self.assertEqual((got[name + '_processes'], got[name + '_cpu_pct']), ('0', 'unknown'))
+
     def test_bad_rss_cannot_publish_partial_compiler_totals(self):
         self.service('Sm8750Thermal', {'hottest-cpu-deci-c': 570})
         for rss in ('?', '-1', '1.5', '9007199254740992', ''):
@@ -269,7 +293,8 @@ EOF''')
 
     def test_charge_rejects_stale_contract_and_unavailable_input(self):
         self.service('ErhaiPower', {
-            'PMICChannelUp': True, 'TelemetryValid': False, 'AdapterContractKnown': False,
+            'PMICChannelUp': True, 'ChargerServiceReady': False,
+            'TelemetryValid': False, 'AdapterContractKnown': False,
             'ContractMillivolts': 9000, 'ContractMilliamps': 2000, 'UCSIError': -5,
             'UCSIStatusUptimeMS': 1001, 'LastRefreshUptimeMS': 1000,
             'ChargeCpuAssertion': False, 'ChargeModel': {'Held': True, 'UCSIQuarantined': True, 'Path': 'PRIVATE'}})
@@ -278,17 +303,21 @@ EOF''')
         got = self.sample('--charge')
         for key in ('contract_mv', 'contract_ma', 'ucsi_age_at_refresh_ms', 'path', 'input_w'):
             self.assertEqual(got[key], 'unknown')
+        self.assertEqual((got['channel_up'], got['charger_service_ready']), ('1', '0'))
         self.assertEqual((got['charge_cpu_assertion'], got['held']), ('0', '1'))
         self.assertEqual((got['ucsi_error'], got['ucsi_quarantined']), ('-5', '1'))
 
     def test_charge_type9_separates_contract_probe_and_last_session(self):
         self.service('ErhaiPower', {
-            'PMICChannelUp': True, 'USBAdapterType': 9, 'USBInputLimitRaw': 500000,
+            'PMICChannelUp': True, 'ChargerServiceReady': True, 'ChargeCpuAssertion': False,
+            'USBAdapterType': 9, 'USBInputLimitRaw': 500000,
             'ChargeModel': {'Path': 0, 'PathReason': 8, 'InputLimitUA': -1, 'BackoffMS': 0,
                             'SvoocBackoffMS': 27100, 'SvoocEvidence': False, 'BrickIdTried': True,
                             'SvoocReserved': False, 'PumpOpenTimeouts': 0, 'PumpCloseTimeouts': 2},
             'LastCharge': {'Path': 2, 'PathReason': 8, 'PeakMW': 25556, 'DurationMS': 348389}})
         got = self.sample('--charge')
+        self.assertEqual((got['channel_up'], got['charger_service_ready'], got['charge_cpu_assertion']),
+                         ('1', '1', '0'))
         self.assertEqual((got['usb_adapter_type'], got['usb_input_limit_raw'], got['input_w']),
                          ('9', '500000', 'unknown'))
         self.assertEqual((got['path'], got['path_reason'], got['contract_backoff_ms'],
@@ -307,6 +336,7 @@ EOF''')
                 got = self.sample('--charge')
                 self.assertEqual((got['path_reason'], got['contract_backoff_ms']), ('9', '0'))
                 for key in ('usb_input_limit_raw', 'svooc_backoff_ms', 'svooc_evidence', 'brick_id_tried',
+                            'charger_service_ready',
                             'svooc_reserved', 'pump_open_timeouts', 'last_path', 'last_peak_mw'):
                     self.assertEqual(got[key], 'unknown', key)
 

@@ -55,3 +55,5 @@ stmtc233 的 [1e69cfe2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/
 [上游 #1178](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1178) 的 [e78bca2e](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/e78bca2ef90f434be84a5387636ffe3170b92353) 允许非中断簇在 I/O 结束后的短暂等待期重新进入保留态。作者在 8 ms 间隔下观察到 CPU6、7 的保留态进入次数增加。20 ms 间隔下，前两批的读取 P99 为 3089、1380 µs，高于原版 1020 µs，后两批回落到 888、729 µs。后台存储活动也在变化，尚不能确定尾延迟影响或整机节电量。
 
 在本分支 70 份补丁组合上执行 `git apply --check`，NativeUfs.cpp、async_queue.cpp 和内核补丁序列均有冲突。0088 已在提交入口按簇传入布尔参数，候选使用同名双参数入口并依赖新的内核接口。暂缓合入。后续需同时验证新提交打断等待、跨簇并发、充电限延迟请求重叠及休眠恢复，再对照读取尾延迟。现有[存储回放](../tests/power/run-storage)不覆盖候选内核行为。
+
+再次核对 [00a2fc68](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/00a2fc68fa14ee519dc9302f2548b04197d38033)。在应用 74 份补丁的干净源码上运行同一检查，仍无法直接应用到 NativeUfs.cpp、async_queue.cpp 和内核 series。此次只检查补丁兼容性，未运行该候选。

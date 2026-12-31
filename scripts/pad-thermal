@@ -277,6 +277,7 @@ if [ "${1-}" = --charge ]; then
     {
         data=$power
         field channel_up PMICChannelUp bool
+        field charger_service_ready ChargerServiceReady bool
         field telemetry_valid TelemetryValid bool
         field usb_online ExternalOnline
         field usb_adapter_type USBAdapterType
@@ -353,8 +354,8 @@ cpu_load() {
     # A failed ps may already have produced some rows. Reject that sample.
     { ps -A -ww -o pcpu= -o rss= -o comm= 2>/dev/null || printf '\nfailed\n'; } | awk '
         BEGIN {
-            n=split("ToDesk WindowServer VTDecoderXPCService kernel_task MTLCompilerService loginwindow", names, " ")
-            split("todesk windowserver vtdecoder kernel mtlcompiler loginwindow other", keys, " ")
+            n=split("ToDesk WindowServer VTDecoderXPCService kernel_task MTLCompilerService loginwindow corebrightnessd PerfPowerServices ControlCenter logd", names, " ")
+            split("todesk windowserver vtdecoder kernel mtlcompiler loginwindow corebrightnessd perfpower controlcenter logd other", keys, " ")
             for (i=1; i<=n; i++) group[names[i]]=i
         }
         # The target has eight logical CPUs. Process load is per core.

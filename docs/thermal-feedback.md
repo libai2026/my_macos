@@ -157,3 +157,21 @@ tests/power/run-policy-review /path/to/upstream
 ```sh
 tests/gpu/run-whole-cache /path/to/TurnipMetal
 ```
+
+## 2026-12-31 休眠与亮屏功耗复核
+
+保留 v1.0.1 基线，逐项回移上游已审查的改动。这里只验证源码与主机模拟，安装环境仍使用原预构建内核、驱动。
+
+| 已回移 | 主机回放结果 |
+| --- | --- |
+| [0099 传感器停流](sensor-stop.md) | 停流被拒后保留待清理状态，休眠截止时关闭未清理端口。 |
+| [0100 USB 误醒](usb-debounce.md) | 上游 #1117 的两个 OPD2409 空口序列触发次数从 2 降至 0，仍保留确认受电和停止向外供电时的唤醒。 |
+| [0101 充电服务](charge-hold.md) | 服务离线后释放阻止 CPU 深睡的请求，保留 USB 电量通知。 |
+| [0102 弱供电](charge-current.md) | 模拟电池持续补足 740 mA，300 秒内未重启充电。扩展坞断连与闪充识别仍需单独验证。 |
+
+亮屏发热另见 [#1184 的进程对照方法](thermal.md#自动亮度与亮屏功耗)。现有证据不足以确定照度滤波参数，暂不更改正常采样。其他候选的取舍如下。
+
+- [Pad Mini #432](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/432) 减少未连接电脑时的 USB 线程唤醒，[#412](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/412) 改用 UART 中断唤醒蓝牙线程。两项在 OPD2515 默认关闭。移植前需要核对 OPD2409 中断路径并验证反复热插拔、休眠恢复。
+- [TurnipMetal 1.2.0](https://github.com/yzddmr6/TurnipMetal/commit/13d1782c9) 对空闲表面[保留内存页](https://github.com/yzddmr6/TurnipMetal/commit/a82d47bb0cdfce022b9c986cbe7ed1fb04ecc60a)，并[缩短大表面映射时的单次持锁时间](https://github.com/yzddmr6/TurnipMetal/commit/f4c0168197f3cb89e9c5e87784514024919cb3ca)。需验证 12 GB 设备上的内存压力和内核配套，暂不单换图形驱动。
+- [Pad 4 Pro 同机型仓库](https://github.com/cescqh-cloud/pad4pro-macos/commit/53c69bed9) 跟进 v1.1.0，仍有 [fastboot 反馈](https://github.com/cescqh-cloud/pad4pro-macos/issues/3)。[Y700 启动选择](https://github.com/chenyuhao0628/legion-y700-gen4-macos/commit/fb72446d5) 和[分体键盘](https://github.com/chenyuhao0628/legion-y700-gen4-macos/pull/102) 未针对本轮电源问题。
+- [UFS 等待期省电](storage-boost.md) 仍与本分支冲突。[上游重装风险更正](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/f54fbf6c57a8a744725562eb211d82712d6c9869) 指出，Ubuntu 已替换 Android 启动镜像且重装又需移动分区时，原始镜像可能暂时只在内存中。此时断电会丢失备份。本轮未移植分区写入及扩容改动。
