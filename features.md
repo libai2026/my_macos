@@ -14,6 +14,7 @@
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
 | 安装环境依赖下载 · implemented | [fetch-ui-inputs.py](scripts/fetch-ui-inputs.py) 的 `--installer` 模式预取 Ubuntu 软件包。仅在 Ubuntu 仓库下载失败时尝试滑铁卢大学镜像，两处都使用上游固定的 SHA-256。 | [构建记录](https://github.com/libai2026/my_macos/actions/runs/52951908150) 两次在 BusyBox 返回 403。摘要不符时立即停止，保留原文件。 |
+| 续装与更新冲突 · in progress | [#1249 回放](docs/installer-comparison.md#esp-与续装检查) 验证普通更新保留中断记录和原厂备份，续装完成后才清除记录。 | 尚不能自动区分旧记录与真实中断，未改写设备状态处理逻辑。 |
 | 安装器重试与关机 · implemented | [0081–0082](docs/gpu-and-installer-review.md) 在启动安装线程前裁剪历史，Wi-Fi 与确认页按状态显示返回。重启与关机按键立即反馈。 | 模拟下载中断、查询超时、换网续装及双语按键。未做设备断电测试。 |
 | UFS 存储加速 · implemented | [0088](docs/storage-boost.md) 保留 Perf 的中断处理下限，Prime 参与时才加入。 | 八核主机回放。Prime 每次提交的锁开销待测，跨注册的旧句柄不重建下限。 |
 | 键盘释放 · implemented | [0089](docs/cover-boost.md) 跳过空报告的 CPU 和 GPU 加速请求，仍发送释放和重试。 | 模拟报告分配、HID 拒绝及重发。未测松键响应。 |
@@ -129,6 +130,7 @@
 
 ## Change Log
 
+- 2026-12-31 模拟重装中断后更新、重开欢迎页及完成续装，核对记录和首份备份。
 - 2026-12-31 为 #1257 增加 734 MHz 三组对照，区分休眠和升档，保留现有调频策略。
 - 2026-12-31 移植上游 #1234，联合回放四个客户端的共享供电请求、失败与释放。
 - 2026-12-31 为 #1184 增加只读的亮度与背光计数增量，对照时不依赖日志抽样或共享序号。

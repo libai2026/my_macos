@@ -667,6 +667,29 @@ class StockRecovery(unittest.TestCase):
         self.assertIn(('flash', 'boot_a'), self.pad.events)
         self.assertIn(b'STEP boot', self.pad.esp()[sim.tablet.LOG])
 
+    def test_update_preserves_interrupted_reinstall_and_first_backup(self):
+        first = self.flow.installer(self.pad, 'reinstall-macos', run=50)
+        self.flow.stop_after(first, 'files:macos_esp')
+
+        def recovery_files():
+            return {k: v for k, v in self.pad.esp().items()
+                    if k == sim.tablet.STATE or k.startswith(sim.tablet.BACKUP + '/')}
+
+        saved = recovery_files()
+        self.assertEqual(json.loads(saved[sim.tablet.STATE])['mode'], 'reinstall-macos')
+        self.assertEqual(saved[sim.tablet.BACKUP + '/android/boot_a.img'], self.original['boot_a'])
+        self.pad.events.clear()
+        self.start_ui(selected='update')
+        self.confirm_ui('done')
+        self.assertEqual(recovery_files(), saved)
+        self.start_ui(selected='reinstall-macos')
+        self.assertEqual(self.sent[0]['installed']['version'], 'test-update')
+        self.assertEqual(self.server.stopped, json.loads(saved[sim.tablet.STATE]))
+        self.assertEqual(recovery_files(), saved)
+        self.flow.run_installer(self.flow.installer(self.pad, 'reinstall-macos', run=51))
+        del saved[sim.tablet.STATE]
+        self.assertEqual(recovery_files(), saved)
+
     def test_normal_update_does_not_consume_original(self):
         (self.backup / 'android/boot_a.img').unlink()
         self.start_ui(selected='update')

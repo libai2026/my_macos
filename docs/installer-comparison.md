@@ -72,7 +72,9 @@ python3 scripts/save-android-backup.py /private/second-disk/android-copy
 
 **更新成功后仍显示上次未装完。** [上游 #1249](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1249) 记录了一次旧的 `reinstall-macos` 状态在普通更新后仍然存在的情况。对应本分支的 75 份补丁组合，`tools/installer/setup_server.py` 的 `welcome()` 根据续装状态是否为空设置 `finished`，`boot/installer/ui/ui.c` 仅在该值为真时显示「检查新版本」。`tools/installer/tablet.py` 的 `finish()` 会移除记录，普通 `update()` 走另一条路径。
 
-因此，更新入口消失时不要为找回按钮而选择重装，也不要直接删除或改名 `EFI/erhai-installer/state.json`。仅凭版本相同、布局一致或更新完成，无法排除真实的中断任务。当前保留原记录和备份，尚未实现自动区分。以上为源码核对，未在 OPD2409 上重现。
+因此，更新入口消失时不要为找回按钮而选择重装，也不要直接删除或改名 `EFI/erhai-installer/state.json`。仅凭版本相同、布局一致或更新完成，无法排除真实的中断任务。当前保留原记录和备份，尚未实现自动区分。未在真机验证。
+
+[回归测试](../tests/installer/test_opd2409_restore.py)在 OPD2409 12+256 模拟分区上执行双系统安装，保留布局重装时在写入 ESP 文件后中断。普通更新成功后重新打开欢迎页，现场观察到版本为 `test-update`，`finished` 为假。续装记录与原厂备份逐字节不变。继续完成重装后记录清除，备份仍与中断前一致。测试保护续装和备份，不要求界面永远隐藏检查入口。此实验没有模拟真实启动，不能判定报告者的旧记录是否仍可续装。
 
 0028 和 0029 针对触屏安装器。只读标记检查限于触屏端的 `TabletInstaller.esp()`。更新流程沿用电脑端代码写入部分文件时，仍走原有的挂载路径。电脑端的挂载方式和续装流程未改。模拟使用临时文件、合成启动镜像和模拟挂载，未验证真实 FAT、UFS 掉电或特定 ColorOS 与 OTA 版本。
 
