@@ -1,0 +1,149 @@
+From 3ba12c948d0a1f34f9db3cb0c399c74ae31c0ff6 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:50:20 +0000
+Subject: [PATCH] common: keep shared RPMh rail floors unchanged on rejected
+ votes
+
+Rollback restored client needs but left raised shared floors behind,
+breaking later releases after a rejected request. Compute proposed floors
+locally and publish them only after a successful update.
+
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/common/include/Sm8750MmVotes.h        | 11 ++--
+ .../common/include/tests/mm_votes_host.cpp    | 52 +++++++++++++++++++
+ 2 files changed, 59 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/common/include/Sm8750MmVotes.h b/drivers/common/include/Sm8750MmVotes.h
+index 0633e8ff..40758c8a 100644
+--- a/drivers/common/include/Sm8750MmVotes.h
++++ b/drivers/common/include/Sm8750MmVotes.h
+@@ -33,7 +33,7 @@
+ //            and y the maximum of the needs' x/y, commit set; off = commit only) and is sent when it differs from what was sent, or
+ //            when nothing was sent yet and some client needs the resource (a resource never voted by us is not voted only to say
+ //            "nothing": the boot's vote stays until a client needs it). All the changed resources go in one transaction. A failed
+-//            transaction leaves the client's needs as they were before the call (and sent[] unchanged): the words describe what
++//            update leaves the client's needs, shared floors and sent[] unchanged: the words describe what
+ //            DRV-2 was last told, successfully.
+ //   one user the vote is exactly what that client alone would send: its need with its floor, only what changes, nothing for a
+ //            resource it never needed (the rule Sm8750Video's VideoRpmh.h had before this helper).
+@@ -231,9 +231,8 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const
+     for (unsigned r = 0; r < SM8750_MM_RESOURCES; ++r) {
+         before[r] = sm8750_mm_load(&w[sm8750_mm_need_index(r, v->client)]);
+         if (mask & (1u << r)) sm8750_mm_store(&w[sm8750_mm_need_index(r, v->client)], need[r]);
+-        if ((mask & (1u << r)) && r != SM8750_MM_MM1 && v->floor[r] > sm8750_mm_load(&w[SM8750_MM_FLOOR0 + r]))
+-            sm8750_mm_store(&w[SM8750_MM_FLOOR0 + r], v->floor[r]);
+     }
++    uint32_t raisedFloor[SM8750_MM_RESOURCES] = {0, 0, 0};
+     const uint32_t valid = sm8750_mm_load(&w[SM8750_MM_SENT_VALID]);
+     for (unsigned r = 0; r < SM8750_MM_RESOURCES && !rc; ++r) {
+         if (!(mask & (1u << r))) continue;
+@@ -253,7 +252,8 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const
+         if (r == SM8750_MM_MM1) {
+             vote = level = sm8750_mm_bcm_vote(needs, SM8750_MM_CLIENTS);
+         } else {
+-            const uint32_t floor = sm8750_mm_load(&w[SM8750_MM_FLOOR0 + r]);
++            uint32_t floor = sm8750_mm_load(&w[SM8750_MM_FLOOR0 + r]);
++            if (v->floor[r] > floor) floor = raisedFloor[r] = v->floor[r];
+             vote = highest > floor ? highest : floor;
+             if (v->ops->arc_level(v->ops->context, r, vote, &level)) rc = Sm8750MmNoLevel;
+         }
+@@ -289,6 +289,9 @@ static inline int sm8750_mm_votes_update(Sm8750MmVotes *v, uint32_t mask, const
+         sm8750_mm_store(&w[SM8750_MM_LAST_ERROR], (uint32_t)rc);
+         v->failed++;
+         v->error = rc;
++    } else {
++        for (unsigned r = 0; r < SM8750_MM_RESOURCES; ++r)
++            if (raisedFloor[r]) sm8750_mm_store(&w[SM8750_MM_FLOOR0 + r], raisedFloor[r]);
+     }
+     sm8750_mm_store(&w[SM8750_MM_UPDATES], sm8750_mm_load(&w[SM8750_MM_UPDATES]) + 1);
+     v->updates++;
+diff --git a/drivers/common/include/tests/mm_votes_host.cpp b/drivers/common/include/tests/mm_votes_host.cpp
+index 0162697e..387be54b 100644
+--- a/drivers/common/include/tests/mm_votes_host.cpp
++++ b/drivers/common/include/tests/mm_votes_host.cpp
+@@ -264,6 +264,48 @@ static void testTwoUsers()
+   }
+ }
+ 
++// One shared table, with the display and DP voting only MMCX and the camera needing only MXC.
++static void testFourClients()
++{
++  for (int failure : {Sm8750MmNoResource, Sm8750MmSend}) {
++    volatile uint32_t words[SM8750_MM_WORDS] = {}, lock = 0;
++    Drv2 d;
++    Client panel, dp, camera, video;
++    setup(panel, d, words, &lock, 0x44495350u, SM8750_MM_DISPLAY, kVlvlNomL1); // DpuSlices.cpp: DISP
++    setup(dp, d, words, &lock, 0x44505458u, SM8750_MM_DP, kVlvlNomL1);        // Sm8750Dp.cpp: DPTX
++    setup(camera, d, words, &lock, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
++    constexpr uint32_t higher = 0x180; // highest entry in kMmcxTable
++    setup(video, d, words, &lock, Sm8750MmTagVideo, SM8750_MM_VIDEO, higher);
++    auto screen = [](Client &client, bool on) {
++      const uint32_t need[SM8750_MM_RESOURCES] = {0, on ? kVlvlNomL1 : 0, 0};
++      return sm8750_mm_votes_update(&client.v, 1u << SM8750_MM_MMCX, need);
++    };
++    CHECK(screen(panel, true) == 0 && screen(dp, true) == 0);
++    CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, 0) == 0);
++    const size_t before = d.log.size();
++    const auto held = d.held;
++    const uint32_t valid = words[SM8750_MM_SENT_VALID];
++    video.noAddress[SM8750_MM_MMCX] = failure == Sm8750MmNoResource; // inject at the shared helper
++    d.failNext = failure == Sm8750MmSend;
++    CHECK(sm8750_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs) == failure);
++    CHECK(lock == 0 && words[sm8750_mm_floor_index(SM8750_MM_MMCX)] == kVlvlNomL1);
++    CHECK(sm8750_mm_holders(&panel.v, SM8750_MM_MMCX) == ((1u << SM8750_MM_DISPLAY) | (1u << SM8750_MM_DP)));
++    CHECK(sm8750_mm_holders(&panel.v, SM8750_MM_MXC) == (1u << SM8750_MM_CAMERA));
++    CHECK(words[SM8750_MM_SENT_VALID] == valid && d.log.size() == before && d.held == held);
++    CHECK(words[sm8750_mm_sent_index(SM8750_MM_MXC)] == held.at(kMxcAddr));
++    CHECK(words[sm8750_mm_sent_index(SM8750_MM_MMCX)] == held.at(kMmcxAddr));
++    CHECK(screen(dp, false) == 0 && d.log.size() == before);
++    CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0);
++    CHECK(sm8750_mm_holders(&panel.v, SM8750_MM_MMCX) == (1u << SM8750_MM_DISPLAY));
++    CHECK(d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
++
++    video.noAddress[SM8750_MM_MMCX] = false;
++    CHECK(sm8750_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs) == 0);
++    CHECK(words[sm8750_mm_floor_index(SM8750_MM_MMCX)] == higher);
++    CHECK(sm8750_mm_votes_rails(&video.v, 0, 0) == 0 && d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, higher));
++  }
++}
++
+ static void testFailures()
+ {
+   volatile uint32_t words[SM8750_MM_WORDS] = {};
+@@ -275,15 +317,24 @@ static void testFailures()
+   // A refused transaction: the words as they were, nothing recorded as sent; the retry sends.
+   d.failNext = 1;
+   CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == Sm8750MmSend);
++  CHECK(words[sm8750_mm_floor_index(SM8750_MM_MMCX)] == 0);
+   CHECK(words[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_CAMERA)] == 0 && words[SM8750_MM_SENT_VALID] == 0 && d.log.empty());
+   CHECK(words[SM8750_MM_LAST_ERROR] == uint32_t(Sm8750MmSend) && camera.v.failed == 1 && lock == 0);
+   // After a failure that never sent, a release sends nothing (nothing of ours is held).
+   CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.log.empty());
++  CHECK(words[sm8750_mm_floor_index(SM8750_MM_MMCX)] == kVlvlNomL1);
+   CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == 0 && d.log.size() == 1 && d.log[0].size() == 2);
+   // A failed release keeps the need (and the vote): the next release retries.
+   d.failNext = 1;
+   CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == Sm8750MmSend && words[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_CAMERA)] == kVlvlLowSvs);
+   CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0);
++  // A rejected video floor must not prevent the camera from releasing MXC.
++  CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, 0) == 0);
++  video.v.floor[SM8750_MM_MMCX] = 0x400;
++  CHECK(sm8750_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs) == Sm8750MmNoLevel);
++  CHECK(words[sm8750_mm_floor_index(SM8750_MM_MMCX)] == kVlvlNomL1);
++  CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0);
++  video.v.floor[SM8750_MM_MMCX] = kVlvlNomL1;
+   // No level reaches the need: nothing sent, the needs unchanged.
+   const size_t n = d.log.size();
+   CHECK(sm8750_mm_votes_rails(&video.v, 0x400, kVlvlLowSvs) == Sm8750MmNoLevel && d.log.size() == n);
+@@ -410,6 +461,7 @@ int main()
+         (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 0x3fffu << 14 | 7u));
+   testOneUser();
+   testTwoUsers();
++  testFourClients();
+   testFailures();
+   testThreads();
+   testCmdDb();

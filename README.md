@@ -14,7 +14,7 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.1](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c19de4b5e850b762a1ce3d471b4d2b8133ddfad8)，保留完整来源和许可。
 
-开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 74 份下游补丁。近期修复包括[USB 空口误醒](docs/usb-debounce.md)、[传感器拒绝停流](docs/sensor-stop.md)、[充电服务离线后未释放休眠限制](docs/charge-hold.md)和[弱供电时反复切换充电开关](docs/charge-current.md)。安装环境构建不会重编归档中的内核和驱动。
+开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 75 份下游补丁。近期修复包括[多媒体供电请求失败后残留过高下限](docs/mm-floors.md)、[USB 空口误醒](docs/usb-debounce.md)、[传感器拒绝停流](docs/sensor-stop.md)、[充电服务离线后未释放休眠限制](docs/charge-hold.md)和[弱供电时反复切换充电开关](docs/charge-current.md)。安装环境构建不会重编归档中的内核和驱动。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
