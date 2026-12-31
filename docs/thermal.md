@@ -79,6 +79,23 @@ sh pad-thermal --cpu
 
 `sm8750-sensors-seq` 在[方向、光感有效性、照度或色温变化](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/SensorsStream.c#L95-L139)时都可能递增。[光感服务另有派发条件](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp#L654-L675)，不能用序号差推算 HID 事件数或面板刷新率。
 
+在已经运行项目版 macOS 的设备上，可在画面稳定后取一次只读对照。保持内屏点亮，不拖动亮度滑块。两次快照之间等待 10 秒，各服务按顺序读取一次。对照前后的 `--cpu` 可观察亮度服务占用与整机功耗。
+
+```sh
+sh pad-thermal --brightness
+```
+
+| 增量 | 能说明什么 |
+| --- | --- |
+| `brightness_swaps_delta` | [内屏成功交给背光服务的亮度变化](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp#L2152-L2184)。相同的定点亮度值会跳过，手动调节也可能计入。 |
+| `backlight_request_delta` | [背光工作线程公布的请求序号](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/board/erhai/backlight/Backlight.cpp#L187-L202)变化。[相同硬件目标可以合并](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/board/erhai/backlight/BacklightLogic.h#L37-L51)，电源变化也会递增序号。不能换算成 I²C 写入次数。 |
+| `light_samples_delta` | [光感流接受的有效样本](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/SensorsStream.c#L460-L475)，不要求照度变化。 |
+| `dpu_frames_delta`、`dpu_flips_delta` | [内屏帧计数和显示缓冲区切换计数](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/display/Sm8750Dpu/DpuFlip.cpp#L1067-L1083)。驱动默认约每 10 秒发布一次，空闲时可能停更。零增量也可能是两次读到同一份数据，不能直接除以 10 当作帧率。 |
+
+例如模拟输入中，亮度交接增加 1,280 次，背光序号只增加 22，光感样本增加 100。这个组合说明业务层调用与硬件目标更新可以相差很大。若关掉自动亮度后前者和相关进程占用都明显下降，再核对多轮功耗差异。样本不会自动记录开关状态，不能仅凭计数判断发热原因。
+
+仅选择唯一的内屏。内屏亮度计数缺失、倒退、越界或无法区分显示器时，退出码为 2，不输出部分结果。旧驱动或首次成功交接前可能没有该计数。其他计数缺失、倒退或超出精确范围时各自显示 `unknown`。中途切换显示模式、息屏或重启服务会影响对照，应丢弃该组数据。
+
 可对照正常使用和任务结束后两份读数中的 `cpu_c`、`skin_c`、`system_w` 和降频档位。进程估计可能滞后，温度也由驱动异步刷新。进程名不能证明调用关系，单次数据不能证明软件解码或线程空转。若已有结束会话的日志，还可以[核对视频拷贝量](#离线统计解码拷贝)。
 
 ## 带线重启后显示 USB 5 W

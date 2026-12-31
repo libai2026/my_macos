@@ -3,9 +3,9 @@
 # One read per service per snapshot. Keep registry data in memory and emit only typed scalars.
 set -eu
 export LC_ALL=C
-usage='Usage: pad-thermal [--cpu | --standby | --charge | --bluetooth | --pen]'
+usage='Usage: pad-thermal [--cpu | --standby | --charge | --bluetooth | --pen | --brightness]'
 case "$#:${1-}" in
-    0:|1:--cpu|1:--standby|1:--charge|1:--bluetooth|1:--pen) ;;
+    0:|1:--cpu|1:--standby|1:--charge|1:--bluetooth|1:--pen|1:--brightness) ;;
     1:--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
 esac
@@ -158,6 +158,61 @@ field() {
     printf '%s %s\n' "$1" "${value:-unknown}"
 }
 
+# A connected external display may precede the panel in either snapshot.
+# The driver has at most two outputs. Do not choose among ambiguous panels.
+panel_field() {
+    data=$(snapshot NativeGopDisplay) || return 1
+    if printf '%s' "$data" | plutil -type 2 - >/dev/null 2>&1; then return 1; fi
+    for i in 0 1; do
+        if printf '%s' "$data" | plutil -type "$i.NativeGopDisplayRole" - >/dev/null 2>&1; then continue; fi
+        case "$(field external external bool "$i")" in
+            'external false'|'external 0') field "$1" "$2" integer "$i" ;;
+        esac
+    done
+}
+
+if [ "${1-}" = --brightness ]; then
+    brightness_sample() {
+        panel_field brightness_swaps erhai-swap-brightness-count || return 1
+        data=$(snapshot ErhaiBacklight) || data=
+        field backlight_request erhai-backlight-request
+        data=$(snapshot Sm8750Sensors) || data=
+        field light_samples sm8750-sensors-light-valid-samples
+        data=$(snapshot Sm8750Dpu) || data=
+        field dpu_frames sm8750-dpu-frames
+        field dpu_flips sm8750-dpu-flips
+    }
+    brightness_unavailable() {
+        echo 'Built-in brightness counter missing, ambiguous or reset. No interval reported.' >&2
+        exit 2
+    }
+    before=$(brightness_sample) || brightness_unavailable
+    sleep 10 || brightness_unavailable
+    after=$(brightness_sample) || brightness_unavailable
+    # The drivers refresh these counters independently. Report changes only,
+    # not a frame rate or a count of physical backlight writes.
+    printf '%s\n%s\n%s\n' "$before" next_sample "$after" | awk '
+        BEGIN {
+            s=0
+            n=split("brightness_swaps backlight_request light_samples dpu_frames dpu_flips", keys, " ")
+        }
+        $1=="next_sample" { s=1; next }
+        {
+            maxval=($1=="backlight_request" || $1=="dpu_flips") ? 9007199254740991 : 4294967295
+            if (++seen[s,$1]==1 && $2 ~ /^[0-9]+$/ && $2+0<=maxval) v[s,$1]=$2+0
+        }
+        END {
+            for (i=1; i<=n; i++) {
+                k=keys[i]
+                if (seen[0,k]!=1 || seen[1,k]!=1 || !((0,k) in v) || !((1,k) in v) || v[1,k]<v[0,k]) {
+                    if (k=="brightness_swaps") exit 1
+                    print k "_delta=unknown"
+                } else printf "%s_delta=%.0f\n", k, v[1,k]-v[0,k]
+            }
+        }' || brightness_unavailable
+    exit 0
+fi
+
 # The survey is taken once at startup. DPTimingModeId is the selected mode,
 # not the scan rate of an idle panel. External displays reuse the same IDs.
 if [ "${1-}" = --pen ]; then
@@ -185,13 +240,7 @@ if [ "${1-}" = --pen ]; then
         field pen_in_use ErhaiPenInUse bool
         field pen_type ErhaiPenType
         field pen_scan_error ErhaiPenScanError bool
-        data=$(snapshot NativeGopDisplay) || data=
-        for i in 0 1; do
-            if printf '%s' "$data" | plutil -type "$i.NativeGopDisplayRole" - >/dev/null 2>&1; then continue; fi
-            case "$(field external external bool "$i")" in
-                'external false'|'external 0') field panel_mode DPTimingModeId integer "$i" ;;
-            esac
-        done
+        panel_field panel_mode DPTimingModeId || :
     }
     pen_unavailable() {
         echo 'Touch counters missing or reset. No interval reported.' >&2

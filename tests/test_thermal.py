@@ -353,6 +353,55 @@ EOF''')
     panel = {'external': False, 'DPTimingModeId': 1001}
     external = {'external': True, 'NativeGopDisplayRole': 'external', 'DPTimingModeId': 1000}
 
+    def brightness(self, first, last, *, code=0):
+        self.command('ioreg', '''echo "$4" >> calls
+if [ -f second ]; then cat "last-$4.plist"; else cat "first-$4.plist"; fi''')
+        self.command('sleep', '[ "$1" = 10 ] && touch second')
+        for name in ('second', 'calls'):
+            (self.root / name).unlink(missing_ok=True)
+        for group, services in [('first', first), ('last', last)]:
+            for name, items in services.items():
+                (self.root / f'{group}-{name}.plist').write_bytes(plistlib.dumps(items))
+        return self.sample('--brightness', code=code)
+
+    def test_brightness_separates_swaps_requests_samples_and_frames(self):
+        key = 'erhai-swap-brightness-count'
+        panel = dict(self.panel, **{key: 400})
+        external = dict(self.external, **{key: 6000})
+        first = {'NativeGopDisplay': [external, panel],
+                 'Sm8750Sensors': [{'sm8750-sensors-light-valid-samples': 80, 'sm8750-sensors-seq': 10}],
+                 'ErhaiBacklight': [{'erhai-backlight-request': 2**32 + 5}],
+                 'Sm8750Dpu': [{'sm8750-dpu-frames': 2, 'sm8750-dpu-flips': 14}]}
+        last = {'NativeGopDisplay': [dict(panel, **{key: 1680}), external],
+                'Sm8750Sensors': [{'sm8750-sensors-light-valid-samples': 180, 'sm8750-sensors-seq': 410}],
+                'ErhaiBacklight': [{'erhai-backlight-request': 2**32 + 27}],
+                'Sm8750Dpu': [{'sm8750-dpu-frames': 1402, 'sm8750-dpu-flips': 14}]}
+        self.assertEqual(self.brightness(first, last), dict(brightness_swaps_delta='1280',
+                         backlight_request_delta='22', light_samples_delta='100',
+                         dpu_frames_delta='1400', dpu_flips_delta='0'))
+        self.assertEqual(sorted((self.root / 'calls').read_text().splitlines()), sorted(list(first) * 2))
+
+    def test_brightness_preserves_idle_without_inventing_missing_counts(self):
+        panel = dict(self.panel, **{'erhai-swap-brightness-count': 0})
+        first = {'NativeGopDisplay': [panel], 'Sm8750Sensors': [{'sm8750-sensors-light-valid-samples': 5}],
+                 'ErhaiBacklight': [{'erhai-backlight-request': 2**53}],
+                 'Sm8750Dpu': [{'sm8750-dpu-frames': 2**32, 'sm8750-dpu-flips': True}]}
+        last = dict(first, Sm8750Sensors=[{'sm8750-sensors-light-valid-samples': 4}])
+        self.assertEqual(self.brightness(first, last), dict(brightness_swaps_delta='0',
+                         backlight_request_delta='unknown', light_samples_delta='unknown',
+                         dpu_frames_delta='unknown', dpu_flips_delta='unknown'))
+
+    def test_brightness_rejects_unidentified_panel_and_counter_reset(self):
+        key = 'erhai-swap-brightness-count'
+        panel = dict(self.panel, **{key: 9})
+        for displays in ([self.external], [panel, panel], [panel, self.external, panel],
+                         [dict(self.external, external=False, **{key: 11})], [self.panel],
+                         [dict(panel, **{key: 8})], [dict(panel, **{key: 2**32})],
+                         [dict(panel, **{key: 'PRIVATE'})]):
+            with self.subTest(displays=displays):
+                self.assertEqual(self.brightness({'NativeGopDisplay': [panel]},
+                                                {'NativeGopDisplay': displays}, code=2), {})
+
     def pen(self, before, after, displays, updated=None, *, code=0):
         self.command('sysctl', '''[ "$*" = "-n machdep.erhai_touch_native" ] || exit 1
 if [ -f second ]; then cat end; else cat start; fi''')
