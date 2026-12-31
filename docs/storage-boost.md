@@ -57,3 +57,11 @@ stmtc233 的 [1e69cfe2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/
 在本分支 70 份补丁组合上执行 `git apply --check`，NativeUfs.cpp、async_queue.cpp 和内核补丁序列均有冲突。0088 已在提交入口按簇传入布尔参数，候选使用同名双参数入口并依赖新的内核接口。暂缓合入。后续需同时验证新提交打断等待、跨簇并发、充电限延迟请求重叠及休眠恢复，再对照读取尾延迟。现有[存储回放](../tests/power/run-storage)不覆盖候选内核行为。
 
 再次核对 [00a2fc68](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/00a2fc68fa14ee519dc9302f2548b04197d38033)。在应用 74 份补丁的干净源码上运行同一检查，仍无法直接应用到 NativeUfs.cpp、async_queue.cpp 和内核 series。此次只检查补丁兼容性，未运行该候选。
+
+在 75 份补丁组合上，上述三个冲突仍存在。另将 #1178 与[显示延迟请求草稿 #1259](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1259) 的 [9b5df64c](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/9b5df64c3d6c2b9cc66b7464f7951d49c75d95c6) 分别放进临时目录，只回放空闲策略头和各自的 C 测试。
+
+1. 参照 [run-idle](../tests/power/run-idle)，按内核 series 顺序还原 `sm8750_pm_policy.h`。本基线用单独的 `ss3_ok` 检查 LLCC 保留条件。#1178 的测试没有设置它，最后期待进入第三级，实际只允许第二级。模拟该条件从假转真，依次验证二级、三级后通过。
+2. #1259 对策略头的修改假定最大等级已经包含 LLCC 条件，原补丁无法直接应用。临时保留本分支的判断，并在测试里显式满足该条件后，独立测试通过。
+3. 将以上两套策略头改动按两个顺序分别叠加，文本都能应用。用 `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only` 编译各自的 `test_cpuidle_level.c`，两次都报告重复定义 `sm8750_pm_hold`、`sm8750_pm_limits` 和 `sm8750_pm_outside_boot`。两套方案对非启动簇能否进入簇级休眠也有不同要求。后续须统一共享接口并验证并发约束。
+
+这些实验仅检验本分支的移植条件，未运行候选的完整内核。本次仅合入独立的 [0104 初始化轮询修复](ufs-reset.md)，不改变 CPU 空闲等级。

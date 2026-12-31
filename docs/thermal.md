@@ -96,6 +96,8 @@ sh pad-thermal --brightness
 
 对照期间也要保持键盘盖连接状态一致。[上游 #941 的后续记录](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/941#issuecomment-8250510952)显示，OPD2413 在两次吸附时都收到了 F14 键盘报告，即使关闭自动亮度也可能降亮度。这与 #1184 中未连接键盘盖时的持续变化要分开分析。[Pad Mini #489](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/489) 处理 OPDTouchControl 的偏好持久化，也无法解释同一会话内的连续变化。
 
+[Pad Mini #490](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/490) 根据 OPD2515 的 TCS3720 约一秒一次的实测样本，提亮等待 1.5 秒，变暗等待 2.5 秒。本分支[按变化接收光感事件](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/sensors/Sm8750Sensors/SensorsStream.h#L5-L12)，10 Hz 是加速度计的请求频率。需要先量出 OPD2409 的遮挡时长和背光往返次数，再决定是否延迟。可参考其在睡眠、手调和停流时取消待处理目标的测试。[Mini #492](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/492) 记忆不同光线下的亮度上限，无法直接解释静止时的高频更新。本轮均未移植。
+
 仅选择唯一的内屏。内屏亮度计数缺失、倒退、越界或无法区分显示器时，退出码为 2，不输出部分结果。旧驱动或首次成功交接前可能没有该计数。其他计数缺失、倒退或超出精确范围时各自显示 `unknown`。中途切换显示模式、息屏或重启服务会影响对照，应丢弃该组数据。
 
 可对照正常使用和任务结束后两份读数中的 `cpu_c`、`skin_c`、`system_w` 和降频档位。进程估计可能滞后，温度也由驱动异步刷新。进程名不能证明调用关系，单次数据不能证明软件解码或线程空转。若已有结束会话的日志，还可以[核对视频拷贝量](#离线统计解码拷贝)。
