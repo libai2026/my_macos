@@ -347,7 +347,7 @@ python3 scripts/gpu-compare.py original.txt reduced.txt restored.txt
 - 对照 #1170 比例构造的样本中，提交率下降约 95%，每次提交平均忙时反而上升约 3%。这种情况下优先核对动画和桌面合成。各计数独立刷新，跨区间的工作会影响单次均值。提交不等于帧，批次不等于硬件唤醒。
 - 文件缺少必需项、键重复、频率列表不同、驻留总和不一致或重复使用同一文件时返回 2。工具不回显文件名或原文，不能自动确认采样顺序、窗口内容、设备身份或设置是否相同。
 
-对 OPD2409 还需固定内屏刷新率、亮度、环境光、供电和低电量模式。[#1184](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1184) 在 16+512、144 Hz、自动亮度开启的环境记录了照度波动和频繁的亮度更新，亮屏放电约 6.0–8.6 W。可优先核对已有日志和相邻的 `pad-thermal --cpu` 快照。锁屏反复唤醒则参考 [#1187](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1187) 和[休眠对照](#待机前后对照)，分开调查。
+对 OPD2409 还需固定内屏刷新率、亮度、环境光、供电和低电量模式。[#1184](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1184) 在 16+512、144 Hz、自动亮度开启的环境记录了照度波动和频繁的亮度更新，亮屏放电约 6.0–8.6 W。可优先核对已有日志和相邻的 `pad-thermal --cpu` 快照。锁屏反复唤醒则参考 [#1187](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1187) 和[休眠对照](#待机前后对照)，分开调查。报告者在上游 v1.2.0 记录了 56 分钟空口休眠、零次 USB 误醒。本分支已[移植相应源码修复](usb-debounce.md)，效果尚未在 OPD2409 上确认。
 
 ## GPU 内存和页面请求
 

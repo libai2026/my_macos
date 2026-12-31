@@ -1,6 +1,6 @@
 # 本地源码补丁
 
-按编号应用到上游 v1.0.1。当前七十一份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
+按编号应用到上游 v1.0.1。当前七十二份差异逐文件沿用原许可。0021、0024、0025、0026、0030、0031、0032 和 0079 的 `tools/installer/main.py` 与 0089 的 `ErhaiKeyboard.cpp` 为 [GPL-2.0-only](../LICENSE)。0038、0039、0061 和 0090 中的 `adreno830/` 源码和测试、`hang-recovery.cpp` 以及 0059、0060、0080 和 0087 的全部文件保留 [MIT](NativeAdreno-MIT.txt)，0100 的内核差异和内核测试保留 [APSL-2.0](APSL-2.0.txt)，其余源码和测试沿用 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。不收录固件、镜像、设备信息或密钥。保留历史编号。
 
 | 编号 | 来源 | 验证范围 |
 | --- | --- | --- |
@@ -75,6 +75,7 @@
 | 0097 | 下游 · [#1174](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1174) | [快充探测](../docs/charge-probe.md)区分闪充应答、预留和两种退避时间。保持原端口及温控策略。 |
 | 0098 | lester2pastm · [#1181](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1181) · 下游适配 | [温度发布](../docs/thermal-readings.md)独立刷新各域，普通轮次缺少任一 CPU 簇时撤下汇总峰值。 |
 | 0099 | cyq1017 · [48da413e](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/48da413e3dddff7bfe8d80118c3dda7db2f0bbd9) · 下游适配 | [传感器停流](../docs/sensor-stop.md)在中枢拒绝停流时保留待清理标志。 |
+| 0100 | yzddmr6 · [0ce6e8e9](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/0ce6e8e9109339507550959577b5840d6e092875) · 下游适配 | [空口误醒](../docs/usb-debounce.md)要求已连接、CC 去抖完成和 VBUS 同时有效才确认供电。 |
 
 [0080–0082 审查与回归](../docs/gpu-and-installer-review.md)记录上游来源、下游修订和验证边界。
 

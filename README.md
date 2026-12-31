@@ -14,7 +14,7 @@
 
 本项目独立维护测试和构建流程。感谢 [yzddmr6 及原项目贡献者](https://github.com/yzddmr6/onepluspad-2pro-macos) 和 [cescqh-cloud 的 OPPO 实机记录](https://github.com/cescqh-cloud/pad4pro-macos)。上游源码通过 Git 子模块 `upstream` 固定到 [v1.0.1](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/c19de4b5e850b762a1ce3d471b4d2b8133ddfad8)，保留完整来源和许可。
 
-开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 71 份下游补丁。近期改动包括[撤下不完整的 CPU 峰值](docs/thermal-readings.md)、[区分快充探测与普通升压退避](docs/charge-probe.md)、[修正显示启动时的供电锁等待](docs/display-mmcx.md)、[修复 AWDL 部分提交后的队列位置](docs/awdl-reoq.md)、[处理 Wi-Fi 关联拒绝](docs/wifi-peer.md)、[修正 AWDL 速率编码](docs/awdl-rates.md)、[取消 Wi-Fi 空闲定时唤醒](docs/wifi-wait.md)和[核对 CPU 调频反馈](docs/thermal-feedback.md)。安装环境构建不会重编归档中的驱动。
+开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 72 份下游补丁。近期改动包括[撤下不完整的 CPU 峰值](docs/thermal-readings.md)、[区分快充探测与普通升压退避](docs/charge-probe.md)、[修正显示启动时的供电锁等待](docs/display-mmcx.md)、[修复 AWDL 部分提交后的队列位置](docs/awdl-reoq.md)、[处理 Wi-Fi 关联拒绝](docs/wifi-peer.md)、[修正 AWDL 速率编码](docs/awdl-rates.md)、[取消 Wi-Fi 空闲定时唤醒](docs/wifi-wait.md)和[核对 CPU 调频反馈](docs/thermal-feedback.md)。安装环境构建不会重编归档中的驱动。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。
 
