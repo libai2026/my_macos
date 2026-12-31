@@ -13,6 +13,7 @@
 | 功能与状态 | 做法与位置 | 验证范围和下一步 |
 | --- | --- | --- |
 | 开发与云端构建 · implemented | `scripts/apply-patches` 在固定的子模块上依次应用补丁，`scripts/ci-scope` 按推送范围安排任务 | 升级上游后重新验证补丁和输入摘要。安装环境的构建不覆盖完整系统和全部驱动。 |
+| 安装环境依赖下载 · implemented | [fetch-ui-inputs.py](scripts/fetch-ui-inputs.py) 的 `--installer` 模式预取 Ubuntu 软件包。仅在 Ubuntu 仓库下载失败时尝试滑铁卢大学镜像，两处都使用上游固定的 SHA-256。 | [构建记录](https://github.com/libai2026/my_macos/actions/runs/52951908150) 两次在 BusyBox 返回 403。摘要不符时立即停止，保留原文件。 |
 | 安装器重试与关机 · implemented | [0081–0082](docs/gpu-and-installer-review.md) 在启动安装线程前裁剪历史，Wi-Fi 与确认页按状态显示返回。重启与关机按键立即反馈。 | 模拟下载中断、查询超时、换网续装及双语按键。未做设备断电测试。 |
 | UFS 存储加速 · implemented | [0088](docs/storage-boost.md) 保留 Perf 的中断处理下限，Prime 参与时才加入。 | 八核主机回放。Prime 每次提交的锁开销待测，跨注册的旧句柄不重建下限。 |
 | 键盘释放 · implemented | [0089](docs/cover-boost.md) 跳过空报告的 CPU 和 GPU 加速请求，仍发送释放和重试。 | 模拟报告分配、HID 拒绝及重发。未测松键响应。 |
@@ -125,6 +126,7 @@
 
 ## Change Log
 
+- 2026-12-31 为安装环境预取锁定的 Ubuntu 包，覆盖下载失败、镜像错误、重复项与摘要冲突。
 - 2026-12-31 针对上游 #1184 分列四项系统服务的 CPU 占用，区分 PMIC 通道、充电服务和休眠请求。
 - 2026-12-31 回移弱电源下的停充判定，测试 ±50 mA 边界与放电打断计时。
 - 2026-12-31 回移充电服务离线时的断言修复，验证原有 USB 电量通知仍可达。
