@@ -42,11 +42,16 @@ def sample(path):
     ms, busy, submits = (fields[k] for k in ('accounted_ms', 'busy_us', 'submits'))
     if not ms or busy > ms * 1000 or fields['awake_ms'] > ms or sum(votes.values()) != fields['awake_ms']:
         raise ValueError
+    floor_ms = votes.get(734)
+    awake = fields['awake_ms']
     return sorted(votes), ms, {
         'busy_pct': busy / (10 * ms),
         'submits_per_s': 1000 * submits / ms,
         'busy_us_per_submit': busy / submits if submits else None,
         'bursts_per_s': 1000 * fields['bursts'] / ms,
+        'vote_734_mhz_pct': 100 * floor_ms / ms if floor_ms is not None else None,
+        'vote_734_awake_pct': 100 * floor_ms / awake if floor_ms is not None and awake else None,
+        'vote_ge_734_mhz_pct': 100 * sum(v for k, v in votes.items() if k >= 734) / ms,
         'vote_ge_967_mhz_pct': 100 * sum(v for k, v in votes.items() if k >= 967) / ms,
     }
 

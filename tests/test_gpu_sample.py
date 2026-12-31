@@ -93,6 +93,34 @@ esac''')
         self.assertAlmostEqual(result['a2_vs_a1_pct']['busy_pct'], -4.51, places=2)
         self.assertIsNone(result['a2_vs_a1_pct']['bursts_per_s'])
 
+    def test_compare_touch_floor_separates_higher_votes_and_sleep(self):
+        first = FIRST.replace('967:900', '734:0 967:900')
+
+        def window(sleep, low, floor, high):
+            return self.sample(first=first, last=first.split('ms_at_mhz')[0] +
+                               f'ms_at_mhz 0:{300 + sleep} 342:{2000 + low} 734:{floor} 967:{900 + high} 1100:600')
+
+        result = self.compare(window(2000, 1000, 6000, 1000), window(1000, 500, 1000, 2500),
+                              window(10000, 0, 0, 0))
+        self.assertEqual(result['a1']['vote_734_mhz_pct'], 60)
+        self.assertEqual(result['a1']['vote_734_awake_pct'], 75)
+        self.assertEqual(result['b']['vote_734_mhz_pct'], 20)
+        self.assertEqual(result['b']['vote_734_awake_pct'], 25)
+        self.assertEqual(result['b']['vote_ge_734_mhz_pct'], 70)
+        self.assertEqual(result['b_vs_a1_pct']['vote_ge_734_mhz_pct'], 0)
+        self.assertAlmostEqual(result['b_vs_a1_pct']['vote_734_mhz_pct'], -200 / 3)
+        self.assertEqual(result['a2']['vote_734_mhz_pct'], 0)
+        self.assertIsNone(result['a2']['vote_734_awake_pct'])
+        self.assertIsNone(result['a2_vs_a1_pct']['vote_734_awake_pct'])
+
+    def test_compare_missing_touch_floor_is_not_zero_residence(self):
+        data = self.sample()
+        result = self.compare(data, data, data)
+        self.assertIsNone(result['a1']['vote_734_mhz_pct'])
+        self.assertIsNone(result['a1']['vote_734_awake_pct'])
+        self.assertIsNone(result['b_vs_a1_pct']['vote_734_mhz_pct'])
+        self.assertEqual(result['b']['vote_ge_734_mhz_pct'], 80)
+
     def test_compare_unrounded_busy_and_no_submissions(self):
         tiny = self.sample(FIRST.replace('3500000', '3500001').replace('342:2000', '342:12000'))
         self.assertEqual(tiny['gpu_busy_pct'], '0.00')

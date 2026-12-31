@@ -379,6 +379,22 @@ python3 scripts/gpu-compare.py original.txt reduced.txt restored.txt
 
 对 OPD2409 还需固定内屏刷新率、亮度、环境光、供电和低电量模式。[#1184](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1184) 在 16+512、144 Hz、自动亮度开启的环境记录了照度波动和频繁的亮度更新，亮屏放电约 6.0–8.6 W。可优先核对已有日志和相邻的 `pad-thermal --cpu` 快照。锁屏反复唤醒则参考 [#1187](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1187) 和[休眠对照](#待机前后对照)，分开调查。报告者在上游 v1.2.0 记录了 56 分钟空口休眠、零次 USB 误醒。本分支已[移植相应源码修复](usb-debounce.md)，效果尚未在 OPD2409 上确认。
 
+### 轻滚动与 734 MHz 驻留
+
+[上游 #1257](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1257) 报告 OPD2413 在一段约 12 秒的轻滚动中，734 MHz 占跟踪时间的 77.8%。本分支的 A830Dcvs.cpp 在收到输入时会刷新 300 ms 的提频期限。负载、其他提频请求和温控上限也会影响最终投票。仅凭频率无法识别触控来源。
+
+用上面的三组对照命令读取已有采样。比如第一组 10 秒里休眠 2 秒，734 MHz 驻留 6 秒，更高档驻留 1 秒，会得到以下三个值。
+
+| 字段 | 示例 | 分母 |
+| --- | ---: | --- |
+| `vote_734_mhz_pct` | 60 | 整段计时，含休眠 |
+| `vote_734_awake_pct` | 75 | GPU 清醒时间 |
+| `vote_ge_734_mhz_pct` | 70 | 整段计时，合计 734 MHz 和更高档 |
+
+频率表没有 734 MHz 时前两项为 `null`，整段都在休眠时第二项为 `null`。如果第一项下降但第三项持平，说明时间转去了更高的频率。若只有第二项持平，需核对休眠时间变化。投票既不能直接换算瓦数，也不能代替首帧延迟。
+
+**调频方案待验证。** [草稿 #1260](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1260) 的轻滚动渲染耗时中位数从约 1.44–1.49 ms 增至 3.53 ms。本分支保留原策略。触摸屏和键盘盖共用输入计数，服务线程可能合并多次上报，不能用处理时间推断手势起点。后续应先验证不同来源交替、服务线程延迟和轻滚转重绘时的首帧。用同机相同亮度、刷新率和温控条件重复至少五轮，分别记录首帧、掉帧、忙时、高档驻留和电池放电功率。自动亮度的对照另做，避免混淆 #1184。
+
 ## GPU 内存和页面请求
 
 已运行项目版 macOS 时，在同一场景下执行 `sh pad-gpu --memory`，对照随后 10 秒内的变化。它与 `--rings` 读取相同的[驱动报告](https://github.com/yzddmr6/TurnipMetal/blob/20f51840/kernel/GpuDevice.cpp#L606-L643)，每次读取会重置近期最大延迟。脚本不显示进程名称、PID 或客户端明细。
