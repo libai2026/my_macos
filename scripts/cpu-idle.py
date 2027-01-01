@@ -11,7 +11,8 @@ import re
 # counts. Subtracting the rounded residency percentages would be misleading.
 HEADER = re.compile(
     r'level ([0-3]) of ([0-3]), (OS-initiated|platform-coordinated) mode(, ret as power-down)?, '
-    r'latency limit ([0-9]+) us; psci version (0x[0-9a-f]+|0), CPU_SUSPEND features (-?[0-9]+)')
+    r'latency limit (?P<limit>[0-9]+) us(?:, boot irq period (?P<period>[1-9][0-9]*) us)?; '
+    r'psci version (0x[0-9a-f]+|0), CPU_SUSPEND features (-?[0-9]+)')
 STATE = re.compile(r'state (wfi|ret|cl5|ss3) entries ([0-9]+) residency [0-9]+\.[0-9]%')
 ROW = re.compile(
     r'cpu([0-7]) (.+) \(denied ([0-9]+), rejected ([0-9]+), last error -?[0-9]+'
@@ -23,6 +24,9 @@ def parse(path):
     lines = path.read_text(encoding='ascii').splitlines()
     header = HEADER.fullmatch(lines[0]) if lines else None
     if not header or header[1] > header[2] or len(lines) < 9:
+        raise ValueError
+    # No pending period is printed as an absent field. UINT32_MAX is the internal sentinel.
+    if int(header['limit']) >= 2**32 or int(header['period'] or 0) >= 2**32 - 1:
         raise ValueError
     cpus = []
     for cpu, line in enumerate(lines[1:9]):
@@ -51,7 +55,7 @@ def compare(before, after):
     a, first = parse(before)
     b, second = parse(after)
     # Mode, configured maximum and firmware capabilities should be stable.
-    if a.groups()[1:4] != b.groups()[1:4] or a.groups()[5:] != b.groups()[5:]:
+    if a.groups()[1:4] != b.groups()[1:4] or a.groups()[-2:] != b.groups()[-2:]:
         raise ValueError
     rows = []
     for cpu, ((old, off), (new, now_off)) in enumerate(zip(first, second)):
@@ -66,7 +70,9 @@ def compare(before, after):
                          reset_resumes=delta['reset_resumes'], disabled=sorted(now_off),
                          newly_disabled=sorted(now_off - off)))
     return dict(mode=a[3], max_level=int(a[2]), levels=[int(a[1]), int(b[1])],
-                latency_limits_us=[int(a[5]), int(b[5])], cpus=rows)
+                latency_limits_us=[int(h['limit']) for h in (a, b)],
+                boot_irq_periods_us=[int(h['period']) if h['period'] else None for h in (a, b)],
+                cpus=rows)
 
 
 def main():

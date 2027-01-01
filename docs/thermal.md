@@ -265,6 +265,9 @@ python3 scripts/cpu-idle.py before.txt after.txt
 - `entries` 列出每个核心进入 wfi、ret、cl5、ss3 的次数增量。cl5 和 ss3 涉及整个簇或系统。某一级只在第二份报告中出现时标为 null。内核报告的驻留百分比经过取整，工具不对两个百分比相减。
 - `denied` 表示更深的请求被拒后回到单核请求，`rejected` 表示最终请求失败，`newly_disabled` 只列本次新增的停用档位。[当前内核策略](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-cpuidle-level-through-pending-wakeups-drop-it-o.patch)只在参数无效时停用该档。通过复位向量恢复的次数 `reset_resumes` 不代表整机重启次数。
 - `levels` 和 `latency_limits_us` 分别列出前后两次的空闲级别和退出延迟上限。4294967295 表示没有额外的延迟约束。存储、充电和安全固件调用都可短暂限制深睡，仅凭两个端点无法判断哪个驱动持续持有请求。
+- `boot_irq_periods_us` 单列两个端点的启动簇中断周期。例如 `[8333, null]` 表示第一份报告有约 120 Hz 的周期约束，第二份没有该字段。旧内核也不输出这个字段，不能据此断言中断已停止。周期约束与 `latency_limits_us` 可以同时存在，且都无法还原区间内的持有时长。
+
+[上游 #1259 的新版](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/995f5ef0aa31df53333f495de4dfea6cd1975f8c) 给周期请求单独分配槽位。[维护者已关闭 #1178](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1178#issuecomment-8258731914)，上轮的[重复定义](storage-boost.md)对应旧方案。提取新版内核补丁内的 `sm8750_pm_policy.h`，配套运行同一提交的 `tests/kernel/test_cpuidle_level.c`，ASan 和 UBSan 检查通过。在其模拟条件下，120/144 Hz 时启动簇最多进入 ret，另一簇仍可进入 cl5。90 Hz 时周期允许更深的空闲等级。该测试未覆盖本分支的 LLCC 检查、真实面板和退出延迟。新版使用不同的内核补丁路径和显示接口，本次只支持读取报告，未改内核调度。
 
 [内核输出格式](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/kernel/patches/xnu-12377.121.6/sm8750/k27/0061-k27-sm8750-cpuidle-N-the-idle-loop-s-WFI-becomes-a-PS.patch#L640-L713)使用累积计数。缺核、计数回退、工作模式或最高配置不一致时工具退出，不输出部分结果。快照没有开机标识，计数没有回退也不能保证来自同一次开机。已验证合成输入，未验证实机格式、功耗或真实驻留时间。
 

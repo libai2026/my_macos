@@ -47,6 +47,26 @@ class Idle(unittest.TestCase):
         self.assertEqual(cpus[7]['entries'], dict(wfi=1, ret=7, cl5=0, ss3=None))
         self.assertEqual(cpus[7]['denied'], 1)
 
+    def test_periodic_irq_is_independent_of_exit_latency(self):
+        def active(n, us):
+            return snapshot(n).replace(' us;', f' us, boot irq period {us} us;')
+
+        start = active(3, 8333).replace('4294967295', '44')
+        report = self.run_pair(start, active(4, 6944))
+        self.assertEqual(report['boot_irq_periods_us'], [8333, 6944])
+        self.assertEqual(report['latency_limits_us'], [44, 4294967295])
+        self.assertEqual(report['cpus'][6]['entries']['ret'], 6)
+        self.assertEqual(self.run_pair(snapshot(2), start)['boot_irq_periods_us'], [None, 8333])
+        self.assertEqual(self.run_pair(start, snapshot(4))['boot_irq_periods_us'], [8333, None])
+        self.assertEqual(self.run_pair(snapshot(1), snapshot(2))['boot_irq_periods_us'], [None, None])
+        self.run_pair(start, active(4, 8333).replace('0x10001', '0x10002'), 2)
+
+    def test_reject_invalid_irq_period_or_latency(self):
+        for suffix in ('0', '4294967295', '4294967296', '-1', '8333 us, boot irq period 6944'):
+            with self.subTest(suffix=suffix):
+                self.run_pair(snapshot(1), snapshot(2).replace(' us;', f' us, boot irq period {suffix} us;'), 2)
+        self.run_pair(snapshot(1), snapshot(2).replace('4294967295', '4294967296'), 2)
+
     def test_sleep_state_newly_visible_is_not_zero(self):
         def ss3(n):
             return snapshot(n).replace(' (denied', f', state ss3 entries {n} residency 0.0% (denied')
