@@ -21,7 +21,6 @@ trap cleanup EXIT
 check_android_originals() (
     local tree=$1
     cd "$tree"
-    git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
     python3 tests/installer/test_install.py -v \
         Acceptance.test_restore_requires_whole_live_partition_lengths_and_stock_records \
         Acceptance.test_non_original_archives_are_refused_at_capture_and_restore \
@@ -53,8 +52,11 @@ echo "Downstream GPT write boundary"
 python3 tests/installer/compare-gpt.py upstream downstream -v
 
 echo "Guarded installer v1.2.0"
-git -C "$work/release" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-    am --whitespace=error "$root/tests/installer/v1.2.0/0021-0025-installer-guards.patch"
+apply_candidate() {
+    git -C "$work/release" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+        am --whitespace=error "$root/tests/installer/$1"
+}
+apply_candidate v1.2.0/0021-0025-installer-guards.patch
 python3 tests/installer/compare-gpt.py "$work/release" candidate -v
 python3 tests/installer/compare-backups.py "$work/release" -v
 (
@@ -62,7 +64,32 @@ python3 tests/installer/compare-backups.py "$work/release" -v
     python3 tools/pr-check --base "$release" --pr-body "$root/docs/installer-1.2.0-guards.md"
 )
 echo "Guarded installer v1.2.0 with downstream 0026"
+apply_candidate v1.1.0/0026-android-originals.patch
 check_android_originals "$work/release"
+
+(
+    cd "$work/release"
+    review="$root/docs/installer-1.2.0-resume.md"
+    echo "Guarded installer v1.2.0 with downstream 0027-0028"
+    apply_candidate v1.2.0/0027-0028-boot-inputs.patch
+    python3 tools/pr-check --base HEAD^ --pr-body "$review"
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_damaged_original_stops_before_returning_boot_and_moving_the_esp \
+        TabletFlows.test_recheck_gpt_before_returning_android_boot_to_its_partition \
+        TabletFlows.test_moving_esp_checks_the_raw_android_return_even_for_standalone \
+        TabletFlows.test_cut_first_backup_can_be_rebuilt_from_the_linux_switch_archive
+    echo "Guarded installer v1.2.0 with downstream 0029"
+    apply_candidate v1.2.0/0029-esp-resume.patch
+    python3 tools/pr-check --base HEAD^ --pr-body "$review" --no-tests
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_in_place_install_keeps_recovered_files_through_both_cleanups \
+        TabletFlows.test_bad_tablet_journal_cannot_restart_or_skip_writes \
+        TabletFlows.test_before_format_restart_checks_the_end_and_mapping_of_the_esp \
+        TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+        TabletFlows.test_unmount_error_does_not_mean_a_missing_esp \
+        TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+        TabletFlows.test_an_installation_stopped_between_the_gpt_and_the_backup_still_has_androids_boot
+)
 
 tree=$work/upstream
 mkdir -p "$tree" "$work/tests/installer"
@@ -142,6 +169,7 @@ python3 tests/installer/test_tablet.py -v \
 python3 "$root/tests/installer/compare-backups.py" "$tree" -v
 
 echo "Installer candidate with downstream 0026"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
 check_android_originals "$tree"
 
 echo "Installer candidate with downstream 0027"
