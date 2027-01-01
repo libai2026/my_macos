@@ -24,6 +24,7 @@ sh pad-thermal
 | --- | --- |
 | `cpu_c`、`gpu_c`、`skin_c`、`xo_c`、`battery_c` | 单位 °C。依次为 CPU 热点、GPU 热点、机身内部热敏电阻、XO 测点和电池。机身测点不等于手接触处的表面温度。 |
 | `thermal_state` | 0 正常、1 有限频、2 严重、3 临界。0 不能保证握持舒适。状态为 3 时停止使用，脚本会隐藏可能过期的温度、频率与档位，退出码为 2。 |
+| `thermal_warning_level` | 温控驱动提供给电源管理的警告值，按原始无符号 32 位整数显示。属性缺失或无效时为 `unknown`。不能从这个值判断系统是否已休眠。 |
 | `cpu0_c`、`cpu1_c`、`cpu_thermal_limit_pct` | 两簇各自的热点温度，以及两簇热上限占各自最高频率百分比的较小值。该百分比不代表 CPU 使用率。 |
 | `cpu0_cooling_state`、`cpu1_cooling_state`、`gpu_cooling_state` | 温控要求从各自最高频率往下调的档数，0 表示未降档。各档频差不等。 |
 | `gpu_thermal_limit_mhz` | GPU 温控请求上限，0 表示未要求限频或无可用档位。与策略上限分列，不能证明硬件已执行。 |
@@ -36,6 +37,12 @@ sh pad-thermal
 [0098](thermal-readings.md) 在普通轮次要求两簇均有读数才发布 CPU 峰值。旧驱动即使只有一簇读数也可能给出 `cpu_c`。对照时先看 `cpu0_c` 和 `cpu1_c` 是否都有值。临界状态的汇总值是保护阈值，脚本仍会隐藏。
 
 数据按服务先后读取，驱动可能保留上次有效读数。缺失或类型不符显示 `unknown`。退出码 2 表示参数、系统不适用或未读到温控驱动的温度。单次读数无法判断热源或设备安全。
+
+### 温控警告与黑屏
+
+[本分支的温控映射](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/thermal/ThermalEnvelope.h#L287-L302)把状态 0、1、2、3 依次映射到警告值 0、5、5、10。两个中间状态共享同一个值。[驱动先写入注册表，再尝试通知电源管理](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/thermal/Sm8750Thermal.cpp#L384-L398)。快照只能证明驱动发布的值，不能确认通知成功或 `powerd` 的处理结果。临界状态下即使警告为零，仍按状态 3 处理。
+
+[拯救者 Y700 的修改](https://github.com/chenyuhao0628/legion-y700-gen4-macos/commit/87ba5c8fcb26cb1b17940f7b238c03629d0e34df)记录了 macOS 27.3 下因紧急睡眠而无法亮屏的案例。该项目将警告固定为零。OPD2409 尚无同条件证据，本仓保留警告、降频和关机保护。若已有黑屏前后的记录，可比对警告、热状态、休眠计数与同一时段的 `Cannot sustain full wake due to emergency sleep` 日志。不要为复现主动升温或阻止系统休眠。
 
 ## 远控时的 CPU 占用
 

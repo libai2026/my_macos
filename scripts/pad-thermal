@@ -452,6 +452,7 @@ sleep_status=$(sleep_fields snapshot)
 {
     data=$thermal
     field thermal_state thermal-state
+    field thermal_warning_level thermal-warning-level
     field cpu_thermal_limit_pct cpu-speed-limit
     field cpu_c hottest-cpu-deci-c
     field gpu_c gpu-temp-deci-c
@@ -492,7 +493,7 @@ sleep_status=$(sleep_fields snapshot)
             if (v<0 || v>3) v="unknown"
             critical=(v==3)
         } else if (key=="cpu_thermal_limit_pct" && (v<1 || v>100)) v="unknown"
-        else if ((key ~ /_cooling_state$/ || key=="gpu_thermal_limit_mhz") && (v<0 || v>4294967295)) v="unknown"
+        else if ((key ~ /_cooling_state$/ || key=="gpu_thermal_limit_mhz" || key=="thermal_warning_level") && (v<0 || v>4294967295)) v="unknown"
         else if (key in scale) {
             # IORegistry may expose signed 32-bit temperatures as unsigned integers.
             if (v >= 2147483648) v-=4294967296

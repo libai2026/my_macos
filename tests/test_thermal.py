@@ -188,6 +188,7 @@ EOF''')
             'PowerTelemetryData': {'SystemLoad': 18800, 'SystemPowerIn': 5000}})
         self.assertEqual(self.sample(), dict(
             cpu_c='98.00', gpu_c='80.20', skin_c='55.00', xo_c='42.65', thermal_state='0',
+            thermal_warning_level='unknown',
             cpu0_c='unknown', cpu1_c='unknown', cpu_thermal_limit_pct='unknown',
             cpu0_cooling_state='unknown', cpu1_cooling_state='unknown',
             gpu_cooling_state='unknown', gpu_thermal_limit_mhz='unknown',
@@ -196,6 +197,25 @@ EOF''')
             gpu_policy_limit_mhz='0.000', battery_c='35.00', system_w='18.800',
             external='1', charging='0', suspends='22', usb_wakes='21', sleep_aborted='0',
             sleep_cancelled='unknown', sleep_total_ms='1234', lpm_agreement='off'))
+
+    def test_thermal_warning_is_read_independently_of_pressure_and_limit(self):
+        for state, warning in ((0, 0), (1, 5), (2, 5), (2, 0), (3, 10), (3, 0)):
+            with self.subTest(state=state, warning=warning):
+                self.service('Sm8750Thermal', {'thermal-state': state, 'thermal-warning-level': warning,
+                                               'cpu-speed-limit': 71, 'cpu0-temp-deci-c': 850})
+                got = self.sample(code=2 if state == 3 else 0)
+                self.assertEqual(got['thermal_warning_level'], str(warning))
+                self.assertEqual(got['thermal_state'], str(state))
+                self.assertEqual(got['cpu_thermal_limit_pct'], '71')
+                self.assertEqual(got['cpu0_c'], 'unknown' if state == 3 else '85.00')
+
+    def test_thermal_warning_rejects_invalid_or_missing_property(self):
+        for value in (None, True, 'PRIVATE', -1, 2**32):
+            data = {'thermal-state': 1, 'skin-mC': 32000}
+            if value is not None:
+                data['thermal-warning-level'] = value
+            self.service('Sm8750Thermal', data)
+            self.assertEqual(self.sample()['thermal_warning_level'], 'unknown')
 
     def test_hot_readings_do_not_determine_throttling(self):
         # Same temperatures as #1022, synthetic controls. XO and hysteresis can
