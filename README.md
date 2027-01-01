@@ -16,6 +16,8 @@
 
 开发分支已[迁移到上游 v1.0.1](docs/upstream-1.0.1-review.md)，同步预构建归档校验清单和 TurnipMetal 版本，现有 78 份下游补丁。近期修复包括[GPU 多环交错时遗漏帧耗时拆分](docs/bench-fences.md)、[GPU 首次唤醒沿用旧高频](docs/gpu-wake-cap.md)、[UFS 重置时漏算查询耗时](docs/ufs-reset.md)、[多媒体供电请求失败后残留过高下限](docs/mm-floors.md)、[USB 空口误醒](docs/usb-debounce.md)、[传感器拒绝停流](docs/sensor-stop.md)、[充电服务离线后未释放休眠限制](docs/charge-hold.md)和[弱供电时反复切换充电开关](docs/charge-current.md)。安装环境构建不会重编归档中的内核和驱动。
 
+[v1.2.0 迁移进展](docs/upstream-1.2.0-review.md)记录 78 份补丁的试应用和新版安装器的隔离验证。
+
 [与上游 v1.2.0 的对照](docs/installer-comparison.md#与上游-v120-的对照)列出电脑端写表前后的四组模拟结果、离线备份验证范围和上游已有的功能。
 
 查看[下游源码标签](https://github.com/libai2026/my_macos/tags)和[本仓库的补丁](patches/README.md)。以 `v0.17.0-opd2409.1` 为例，`v0.17.0` 对应[上游预览版](https://github.com/yzddmr6/onepluspad-2pro-macos/releases/tag/v0.17.0)，`opd2409` 表示目标机型，末尾的 `.1` 表示该上游版本下的第一次修订。详见[标签规则](CONTRIBUTING.md#源码标签)。

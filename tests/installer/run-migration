@@ -9,21 +9,60 @@ if ! git -C upstream cat-file -e "$candidate^{commit}" 2>/dev/null; then
 fi
 root=$PWD
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    if [[ -f "$work/release/.git" ]]; then
+        git -C "$root/upstream" worktree remove --force "$work/release"
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# Both migration trees use the same original-image checks after their GPT guards.
+check_android_originals() (
+    local tree=$1
+    cd "$tree"
+    git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
+    python3 tests/installer/test_install.py -v \
+        Acceptance.test_restore_requires_whole_live_partition_lengths_and_stock_records \
+        Acceptance.test_non_original_archives_are_refused_at_capture_and_restore \
+        Acceptance.test_restore_and_readonly_restore \
+        Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+        Acceptance.test_install_with_host_android_backup \
+        Acceptance.test_rerun_after_parking_refuses_installer_or_stage0_as_android \
+        Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_restore_refuses_a_short_original_even_when_the_record_agrees \
+        TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+        TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+        TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+    python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+)
+
 # Compare the unmodified release with the fully patched build in separate interpreters.
 release=f54fbf6c57a8a744725562eb211d82712d6c9869
 if ! git -C upstream cat-file -e "$release^{commit}" 2>/dev/null; then
     git -C upstream fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$release"
 fi
 tests/installer/check-patch-queue "$release"
-mkdir "$work/release"
-git -C upstream archive "$release" | tar -x -C "$work/release"
+git -C upstream worktree add --quiet --detach "$work/release" "$release"
 test "$(cat "$work/release/VERSION")" = 1.2.0
 echo "Installer release: $release"
 python3 tests/installer/compare-backups.py "$work/release" -v
 python3 tests/installer/compare-gpt.py "$work/release" release -v
 echo "Downstream GPT write boundary"
 python3 tests/installer/compare-gpt.py upstream downstream -v
+
+echo "Guarded installer v1.2.0"
+git -C "$work/release" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+    am --whitespace=error "$root/tests/installer/v1.2.0/0021-0025-installer-guards.patch"
+python3 tests/installer/compare-gpt.py "$work/release" candidate -v
+python3 tests/installer/compare-backups.py "$work/release" -v
+(
+    cd "$work/release"
+    python3 tools/pr-check --base "$release" --pr-body "$root/docs/installer-1.2.0-guards.md"
+)
+echo "Guarded installer v1.2.0 with downstream 0026"
+check_android_originals "$work/release"
 
 tree=$work/upstream
 mkdir -p "$tree" "$work/tests/installer"
@@ -103,21 +142,7 @@ python3 tests/installer/test_tablet.py -v \
 python3 "$root/tests/installer/compare-backups.py" "$tree" -v
 
 echo "Installer candidate with downstream 0026"
-git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
-python3 tests/installer/test_install.py -v \
-    Acceptance.test_restore_requires_whole_live_partition_lengths_and_stock_records \
-    Acceptance.test_non_original_archives_are_refused_at_capture_and_restore \
-    Acceptance.test_restore_and_readonly_restore \
-    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
-    Acceptance.test_install_with_host_android_backup \
-    Acceptance.test_rerun_after_parking_refuses_installer_or_stage0_as_android \
-    Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes
-python3 tests/installer/test_tablet.py -v \
-    TabletFlows.test_restore_refuses_a_short_original_even_when_the_record_agrees \
-    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
-    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
-    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
-python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+check_android_originals "$tree"
 
 echo "Installer candidate with downstream 0027"
 git apply --whitespace=error "$root/tests/installer/v1.1.0/0027-retained-originals.patch"

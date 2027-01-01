@@ -288,7 +288,7 @@ jobs:
           python3 tests/boot/test_boot_compose.py -v
           python3 tests/installer/test_erhai_net.py -v
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
-      - name: Compare v1.1.0 and v1.2.0 backups, Android slots and GPT write order
+      - name: Test v1.2.0 installer guards and replay v1.1.0 backup and slot migration
         run: tests/installer/run-migration
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
