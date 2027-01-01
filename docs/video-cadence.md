@@ -47,19 +47,34 @@
 
 ## 离线核对已有帧记录
 
-已有上游 `erhai-bench` 保存的 GPU 记录时，在电脑上运行以下命令。工具只读本地文件，使用 Python 3 标准库，无需连接平板、开启跟踪或上传原始记录。
+已有上游 `erhai-bench` 保存的 GPU 或显示记录时，在电脑上运行以下命令。工具只读本地文件，使用 Python 3 标准库，无需连接平板、开启跟踪或上传原始记录。
 
 ```sh
 python3 scripts/gpu-deadlines.py sample.gpu.bin
+python3 scripts/gpu-deadlines.py --display sample.disp.bin
 ```
 
-[分析脚本](../scripts/gpu-deadlines.py)按 [v2 事件结构](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/frametrace/FrameTrace.h#L11-L55)解析已停止的 GPU 环形缓冲区。数据缺失、仍在记录、文件大小异常或没有帧事件时退出 2。显示端的 `.disp.bin` 需另用上游工具分析。
+[分析脚本](../scripts/gpu-deadlines.py)按 [v2 事件结构](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/frametrace/FrameTrace.h#L11-L55)解析已停止的环形缓冲区。数据不完整、仍在记录、类型不符、没有 GPU 帧事件或显示模式下没有 Shown 事件时退出 2。两条命令独立运行。
+
+### GPU 期限
 
 - `lt_967_mhz` 和 `ge_967_mhz` 按帧记录的频率分组。`early`、`late` 对比原始显示预算和 GPU 工作耗时。`equal_us` 表示两项截到微秒后相同，无法确定先后。`median_margin_us` 为预算减耗时的中位数，负值表示超时，空组返回 `null`。
 - `votes` 和 `votes_ge_967_mhz` 统计成功的调档事件，包含仅总线档位变化的情况，排除周期状态报告。事件数量不能换算成驻留时间。驻留仍看 [pad-gpu](thermal.md#播放视频时-gpu-长时间处于高频档)。
 - `overwritten_events` 是全部 GPU 事件中被覆盖的条数。`frame_event_span_ms` 是保留的首末帧事件打点间隔，使用文件头时基换算。两项都无法还原遗漏的帧。
 
 [帧记录点](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.0/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp#L196-L207)会跳过跨频工作和无正预算的帧。记录的是调频器放宽前的期限，事件时间也不等于开工时间。高频组若仍有大量超时，应先核对提交时机和实际显示延迟。若余量充足，还需结合驻留、固定开销和动画回放判断能否降频。单独这份汇总无法给出掉帧率、耗电或发热结论。
+
+### 光标和新画面
+
+`--display` 按时间排列 Shown 事件。驱动的 `frames-shown` 也会随独立光标更新增加，直接用计数差可能高估画面更新次数。v2 的标志位能区分这些情况。
+
+- `shown_events` 是显示事件总数。`frames` 只计有新画面（bit 1）的事件，其中同时移动光标（bit 2）的次数记在 `combined`。`pointer_only` 只计光标变化而无新画面的事件，其余记在 `other_shown`。
+- `with_pointer_only` 和 `without_pointer_only` 按两次相邻新画面之间是否穿插独立光标更新分组。每组给出间隔数、毫秒中位数和最大值。多次穿插只算一个间隔。首帧前和末帧后的独立更新只计次数。空组的时间为 `null`。
+- 同刻的多个 Shown 或未知标志会使分析退出 2。`overwritten_events` 统计被覆盖的显示记录。v2 不含应用标识，组间差异不能证明光标阻塞渲染，也不能换算成特定应用的帧率。
+
+[回归测试](../tests/test_gpu_deadlines.py)用固定版本 C 结构生成 24 次光标变化，12 次伴随新画面，12 次独立更新。与上游分析器核对后，11 个完整画面间隔均约为 16.67 ms。
+
+[上游 #1275](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1275) 的 [213e8cb2](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/213e8cb2a60fddcc3d536cb8e2d8c4eeb71c5bc3) 尝试延后独立光标更新。显示循环和测试无法直接应用到 v1.0.1。隔离测试补齐 `admitSwap` 的第 5 个参数后，57 项中仍有 2 项失败。旧版 `InFlight::Entry` 第 4 个字段为起始时间，第 5 个才是光标标记。补齐测试里的起始时间后，57 项在 ASan 和 UBSan 下通过。该测试未覆盖实际 `copyLoop()`，本仓保留原有显示调度。
 
 ## 判断和限制
 

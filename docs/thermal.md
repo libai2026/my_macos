@@ -409,7 +409,7 @@ python3 scripts/gpu-compare.py original.txt reduced.txt restored.txt
 
 [另一个视频案例](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1182#issuecomment-8260177492)在 OPD2413、v1.2.0、120 Hz、纯电池下播放抖音推荐流单条视频。12.7 秒样本中 GPU 频率为 1100 MHz，忙时占比 86.8%，整机平均 17.2 W。[低电量对照](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1182#issuecomment-8260276468)的 12.3 秒样本中 GPU 频率为 607 MHz，忙时占比 98.1%，整机平均 10.2 W。该设备退出应用后仍接近 8 W。单次对照无法排除内容与后台活动差异，提交次数也不能推算帧率。此处应先核对视频解码、合成和提交负载，单独取消 734 MHz 下限不能解释持续的 1100 MHz 忙碌。
 
-**Flutter 持续卡顿另查渲染路径。** [系统 #1289](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1289) 和 [TurnipMetal #98](https://github.com/yzddmr6/TurnipMetal/issues/98) 是同一台一加平板的一次对照。v1.2.0、120 Hz 下，滚动 FlClash、Breeze、Safari 时，全局显示帧率中位数分别为 64.7、18.4、97.6 FPS，GPU 忙时中位数分别为 89.8%、97.0%、57.4%。后台也有 43.3% 的忙时。这些数据不能直接归给单个应用。报告涉及 TurnipMetal `13d1782`，本仓 v1.0.1 固定在 `20f5184`。缺少同场景旧版对照，不能据此认定纹理压缩、渲染路径选择或复用分配导致回退。后续应固定窗口大小和内容，对照每帧 GPU 耗时与实际显示间隔，分开记录窗口切换与连续滚动。
+**Flutter 持续卡顿另查渲染路径。** [系统 #1289](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/1289) 和 [TurnipMetal #98](https://github.com/yzddmr6/TurnipMetal/issues/98) 是同一台一加平板的一次对照。v1.2.0、120 Hz 下，滚动 FlClash、Breeze、Safari 时，全局显示帧率中位数分别为 64.7、18.4、97.6 FPS，GPU 忙时中位数分别为 89.8%、97.0%、57.4%。后台也有 43.3% 的忙时。这些数据不能直接归给单个应用。报告涉及 TurnipMetal `13d1782`，本仓 v1.0.1 固定在 `20f5184`。缺少同场景旧版对照，不能据此认定纹理压缩、渲染路径选择或复用分配导致回退。后续应固定窗口大小和内容，对照每帧 GPU 耗时与实际显示间隔，分开记录窗口切换与连续滚动。已有显示记录时，可[分开统计光标更新和新画面](video-cadence.md#光标和新画面)，避免把独立光标移动计入滚动画面。
 
 本仓从 #1260 仅适配 [GPU 唤醒上限](gpu-wake-cap.md)。触摸屏和键盘盖共用输入计数，服务线程可能合并多次上报，不能用处理时间推断手势起点。后续应先验证不同来源交替、服务线程延迟和轻滚转重绘时的首帧。用同机相同亮度、刷新率和温控条件重复至少五轮，分别记录首帧、掉帧、忙时、高档驻留和电池放电功率。自动亮度的对照另做，避免混淆 #1184。
 

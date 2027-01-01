@@ -36,6 +36,8 @@ jobs:
           python3 tests/test_cpu_residency.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
+      - name: Cross-check panel intervals against the native frame trace analyzer
+        run: python3 tests/test_gpu_deadlines.py -v
       - name: Build the Wi-Fi supplicant and run its offline self-test
         working-directory: upstream
         run: |
