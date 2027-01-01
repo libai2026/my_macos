@@ -10,6 +10,20 @@ fi
 root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# Compare the unmodified release with the fully patched build in separate interpreters.
+release=f54fbf6c57a8a744725562eb211d82712d6c9869
+if ! git -C upstream cat-file -e "$release^{commit}" 2>/dev/null; then
+    git -C upstream fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$release"
+fi
+mkdir "$work/release"
+git -C upstream archive "$release" | tar -x -C "$work/release"
+test "$(cat "$work/release/VERSION")" = 1.2.0
+echo "Installer release: $release"
+python3 tests/installer/compare-backups.py "$work/release" -v
+python3 tests/installer/compare-gpt.py "$work/release" -v
+echo "Downstream GPT write boundary"
+python3 tests/installer/compare-gpt.py upstream -v
+
 tree=$work/upstream
 mkdir -p "$tree" "$work/tests/installer"
 git -C upstream archive "$candidate" | tar -x -C "$tree"

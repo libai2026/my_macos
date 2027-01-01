@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Generate backups with the v1.1.0 installer and read the offline copies with both versions."""
+"""Generate backups with a candidate installer and verify the offline copies across versions."""
 import contextlib
 from dataclasses import replace
 import io
