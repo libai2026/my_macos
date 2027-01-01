@@ -454,6 +454,7 @@ jobs:
           check_patch 0102-charge-current charge-current
           check_patch 0103-mm-floors mm-floors
           check_patch 0104-ufs-reset ufs-reset
+          check_patch 0105-gpu-wake-cap gpu-wake-cap
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
     needs: [check, patch-review]
