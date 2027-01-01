@@ -24,6 +24,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sgdisk(disk, *args):
+    return subprocess.run(['sgdisk', *args, disk], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env=dict(os.environ, LC_ALL='C'), text=True, check=True, timeout=30).stdout
+
+
 class GptInterruption(unittest.TestCase):
     def test_old_and_new_gpt_sectors_on_a_regular_file(self):
         # An ordinary file uses 512-byte logical sectors. Only the GPT diagnostics cross into the installer.
@@ -32,13 +37,9 @@ class GptInterruption(unittest.TestCase):
             with disk.open('xb') as f:
                 f.truncate(8 << 20)
 
-            def sgdisk(*args):
-                return subprocess.run(['sgdisk', *args, disk], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      env=dict(os.environ, LC_ALL='C'), text=True, check=True, timeout=30).stdout
-
-            sgdisk('-o', '-n1:2048:4095', '-c1:userdata', '-n2:4096:8191', '-c2:macos_esp')
+            sgdisk(disk, '-o', '-n1:2048:4095', '-c1:userdata', '-n2:4096:8191', '-c2:macos_esp')
             old = disk.read_bytes()
-            sgdisk('-d2', '-d1', '-n1:2048:8191', '-c1:userdata')
+            sgdisk(disk, '-d2', '-d1', '-n1:2048:8191', '-c1:userdata')
             new = disk.read_bytes()
             # Split each copy into a header and its entry array, using the offsets in the fixture itself.
             regions = []
@@ -57,7 +58,7 @@ class GptInterruption(unittest.TestCase):
                             mixed[region] = new[region]
                     disk.write_bytes(mixed)
                     app.channel.run.reset_mock()
-                    app.channel.run.return_value = sgdisk('--verify')
+                    app.channel.run.return_value = sgdisk(disk, '--verify')
                     if mask in (0, 15):
                         app.verify_gpt()
                     else:
@@ -70,7 +71,7 @@ class GptInterruption(unittest.TestCase):
             damaged = bytearray(new)
             damaged[512] ^= 1
             disk.write_bytes(damaged)
-            report = sgdisk('--verify')
+            report = sgdisk(disk, '--verify')
             self.assertIn('Main header: ERROR', report)
             self.assertIn('No problems found.', report)
             app.channel.run.return_value = report
@@ -567,12 +568,14 @@ class StockRecovery(unittest.TestCase):
         self.backup_cli(self.backup, '--save-to', dest, success=False)
         self.assertFalse(dest.exists())
 
-    def install_server(self, mode, damaged=True):
+    def install_server(self, mode, damaged=True, report=None):
         def fault(app):
             run = app.channel.run
 
             def verify(command, *args, **kwargs):
                 if command.startswith('sgdisk --verify '):
+                    if report is not None:
+                        return report
                     return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
                 return run(command, *args, **kwargs)
 
@@ -675,20 +678,27 @@ class StockRecovery(unittest.TestCase):
             return {k: v for k, v in self.pad.esp().items()
                     if k == sim.tablet.STATE or k.startswith(sim.tablet.BACKUP + '/')}
 
+        def check_recovery_files(expected):
+            actual = recovery_files()
+            # A missing journal should not generate a diff of several MiB of boot images.
+            self.assertEqual(actual.keys(), expected.keys())
+            for name, data in expected.items():
+                self.assertTrue(actual[name] == data, name)
+
         saved = recovery_files()
         self.assertEqual(json.loads(saved[sim.tablet.STATE])['mode'], 'reinstall-macos')
         self.assertEqual(saved[sim.tablet.BACKUP + '/android/boot_a.img'], self.original['boot_a'])
         self.pad.events.clear()
         self.start_ui(selected='update')
         self.confirm_ui('done')
-        self.assertEqual(recovery_files(), saved)
+        check_recovery_files(saved)
         self.start_ui(selected='reinstall-macos')
         self.assertEqual(self.sent[0]['installed']['version'], 'test-update')
         self.assertEqual(self.server.stopped, json.loads(saved[sim.tablet.STATE]))
-        self.assertEqual(recovery_files(), saved)
+        check_recovery_files(saved)
         self.flow.run_installer(self.flow.installer(self.pad, 'reinstall-macos', run=51))
         del saved[sim.tablet.STATE]
-        self.assertEqual(recovery_files(), saved)
+        check_recovery_files(saved)
 
     def test_normal_update_does_not_consume_original(self):
         (self.backup / 'android/boot_a.img').unlink()
@@ -916,6 +926,35 @@ class StockRecovery(unittest.TestCase):
                 self.assertEqual((self.pad.esp(), self.triplet(), asdict(self.pad.table)), before)
         self.install_server('reinstall-macos', damaged=False)
         self.assertIn(b'STEP boot', self.pad.esp()[sim.tablet.LOG])
+
+    def test_self_referencing_backup_header_stops_before_repartition(self):
+        # #1283: the backup header has a valid CRC but points back to itself.
+        # Only the diagnostic from this ordinary 512-byte-sector file reaches the fake tablet.
+        disk = self.flow.dir / 'self-referencing-gpt'
+        with disk.open('xb') as stream:
+            stream.truncate(8 << 20)
+
+        sgdisk(disk, '-o', '-n1:2048:4095', '-c1:userdata')
+        self.assertIn('No problems found.', sgdisk(disk, '--verify'))
+        slot = sim.main.boot_slot
+        data = bytearray(disk.read_bytes())
+        offset = len(data) - 512
+        backup = slot.Header._make(slot.HEADER.unpack_from(data, offset))
+        self.assertEqual((backup.lba, backup.other), (offset // 512, 1))
+        backup = backup._replace(other=backup.lba)
+        slot.HEADER.pack_into(data, offset, *backup)
+        crc = slot.header_crc(data[offset:], backup.size)
+        slot.HEADER.pack_into(data, offset, *backup._replace(crc=crc))
+        disk.write_bytes(data)
+        report = sgdisk(disk, '--verify')
+        self.assertIn('alternate LBA pointer', report)
+        self.assertEqual(disk.read_bytes(), data)
+
+        self.pad = self.new_pad('self-reference')
+        before = self.triplet()
+        self.install_server('install', report=report)
+        self.assertEqual(self.pad.events, [])
+        self.assertEqual((self.pad.table, self.triplet()), (self.stock, before))
 
     def test_tablet_gpt_preflight_on_stock_and_interrupted_install(self):
         self.pad = self.new_pad('fresh')
