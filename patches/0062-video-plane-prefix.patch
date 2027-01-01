@@ -1,0 +1,74 @@
+From 2d98e410fe369590e4e18e589eac8909948f7e45 Mon Sep 17 00:00:00 2001
+From: leo smieth <130813987+owmhbry5@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:32:37 +0800
+Subject: [PATCH] video: check the allocation prefix across five surface layouts
+
+Retain the five #1032 layout and shortfall checks from the downstream
+adaptation of 4d935c1c. Upstream c3467856 now supplies the allocation
+change and two checks of its own. Leave both upstream cases intact.
+
+Co-Authored-By: Gemini 3 Pro <noreply@google.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/tests/direct_host.cpp | 41 +++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/drivers/soc/video/tests/direct_host.cpp b/drivers/soc/video/tests/direct_host.cpp
+index 6ebcac65..0cb1c10b 100644
+--- a/drivers/soc/video/tests/direct_host.cpp
++++ b/drivers/soc/video/tests/direct_host.cpp
+@@ -10,6 +10,7 @@
+ #include "../VideoZeroCopy.h"
+ #include "../VideoBringup.h"
+ #include "../vt/Sm8750VideoVTContract.h"
++#include "../vt/Sm8750VideoVTEncoder.h"  // PlistView
+ 
+ using namespace sm8750video;
+ namespace zc = sm8750video::zerocopy;
+@@ -148,6 +149,46 @@ static void attributeTests()
+   const vt::Surface s1090 = makeMatchingSurface(l1090, 4096u, 4096u + l1090.bytes);
+   CHECK(vt::zeroCopyPlan(l1090, s1090, 0, vsmmu::kZeroCopyBytes).ok());
+ 
++  // #1032, macOS 27.3.1: observed plane offsets and allocation sizes before the prefix reservation.
++  const struct {
++    uint32_t w, h, cw, ch, depth, codec, p1, oldSize;
++    bool partial;
++  } surfaces[] = {
++    {852, 480, 864, 480, 8, vtwire::cc("hvc1"), 434176, 651008, true},
++    {1920, 1090, 1920, 1104, 8, vtwire::cc("vp09"), 2154496, 3230888, true},
++    {1920, 1080, 1920, 1088, 8, vtwire::cc("avc1"), 2093056, 3140768, false},
++    {1280, 720, 1280, 720, 10, vtwire::cc("hvc1"), 1888256, 2831296, false},
++    {640, 360, 640, 368, 8, vtwire::cc("avc1"), 249856, 373088, false},
++  };
++  for (const auto &c : surfaces) {
++    const auto l = makeLinearLayout(c.w, c.h, c.cw, c.ch, c.depth, c.codec);
++    vtwire::Plist attrs;
++    const int top = vt::pixelBufferAttributes(attrs, c.w, c.h, c.cw, c.ch, l.format, c.depth);
++    uint8_t bytes[512] = {};
++    vtenc::PlistView view;
++    CHECK(view.parse(bytes, attrs.write(top, bytes, sizeof bytes)));
++    int64_t requested = -1;
++    CHECK(view.forEachDict(view.topObject, [&](const char *key, uint64_t ref) {
++      if (std::strcmp(key, "IOSurfaceProperties")) return true;
++      return view.forEachDict(ref, [&](const char *name, uint64_t value) {
++        return std::strcmp(name, "IOSurfaceAllocSize") || view.asInt(value, requested);
++      });
++    }));
++    constexpr uint32_t prefix = 4096;
++    CHECK(requested == int64_t(prefix) + l.bytes);
++    auto surface = makeMatchingSurface(l, prefix, c.oldSize);
++    CHECK(surface.plane[1].offset == c.p1);
++    const auto old = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(c.partial ? old.refused && !std::strcmp(old.refused, "partial-last-frame") : old.ok());
++    if (requested <= 0) continue;
++    surface.size = uint64_t(requested);
++    const auto plan = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(plan.ok() && plan.offset == prefix && plan.pages == l.bytes / 4096u);
++    --surface.size;
++    const auto shortPlan = vt::zeroCopyPlan(l, surface, 0, vsmmu::kZeroCopyBytes);
++    CHECK(shortPlan.refused && !std::strcmp(shortPlan.refused, c.partial ? "partial-last-frame" : "short"));
++  }
++
+   vtwire::Plist plistNoExt;
+   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);
+   uint8_t plistBuf2[512] = {};

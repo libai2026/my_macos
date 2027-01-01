@@ -1,0 +1,310 @@
+From 959d8d1803aaf0376b8b712731ce7e6b2969ff3e Mon Sep 17 00:00:00 2001
+From: jaychoutzj <jaychoutzj@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:18:25 +0800
+Subject: [PATCH] wifi: wait in poll instead of 1 Hz SO_RCVTIMEO in
+ sm8750-wifi-supplicant
+
+sm8750-wifi-supplicant previously set a 1-second SO_RCVTIMEO on the
+org.erhai.driver.Sm8750Wifi.8021x kernel control socket so the recv loop
+could check the 10-second four-way handshake M1 timeout. Once the link
+was authorized (or while idle/disconnected), recv() still timed out with
+EAGAIN every second, causing ~1 Hz idle wakeups (median 5 CSW and 5
+IDLEW per 5 s on an idle authorized link, >18,000 CSW / >12,800 IDLEW
+over 5.5 hours).
+
+Replace the fixed 1-second SO_RCVTIMEO with poll(2) driven by a monotonic
+clock helper (HandshakeTimeout.h):
+- Block indefinitely (timeout = -1) whenever no four-way M1 timeout is
+  armed (disconnected, pre-SAE/pre-PMK, M2+ sent, or authorized).
+- When waiting for M1 after association, compute the remaining
+  milliseconds against CLOCK_MONOTONIC (immune to wall-clock/NTP jumps)
+  and send SM8750_WIFI_8021X_LEAVE (reason 15) when the queue is empty after 10 s.
+- Add unit tests for supplicant_m1_wait_ms() in tests/sae_host.c and
+  sm8750-wifi-supplicant --self-test.
+
+Adapted downstream from yzddmr6/onepluspad-2pro-macos PR #1137,
+a76ec31fa2a461142be1f7a56556510139c717f4. Check queued messages
+before timing out, handle terminal poll events and take the normal
+cleanup path on failure. Only a completed --once run should count
+as successful for the service's launchd policy.
+
+Co-Authored-By: Gemini 4 Neon Medium <noreply@google.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ .../sm8750-wifi-supplicant/HandshakeTimeout.h | 26 ++++++
+ .../sm8750-wifi-supplicant.c                  | 82 ++++++++++++++-----
+ .../sm8750-wifi-supplicant/tests/sae_host.c   | 14 ++++
+ 3 files changed, 100 insertions(+), 22 deletions(-)
+ create mode 100644 userland/wifi-services/sm8750-wifi-supplicant/HandshakeTimeout.h
+
+diff --git a/userland/wifi-services/sm8750-wifi-supplicant/HandshakeTimeout.h b/userland/wifi-services/sm8750-wifi-supplicant/HandshakeTimeout.h
+new file mode 100644
+index 00000000..73a4200f
+--- /dev/null
++++ b/userland/wifi-services/sm8750-wifi-supplicant/HandshakeTimeout.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Portable C11 timeout policy for sm8750-wifi-supplicant's 802.1X socket wait:
++// block indefinitely (-1) unless waiting for four-way handshake message 1,
++// avoiding 1 Hz idle wakeups while associated/authorized or disconnected.
++#ifndef SM8750_WIFI_HANDSHAKE_TIMEOUT_H
++#define SM8750_WIFI_HANDSHAKE_TIMEOUT_H
++
++#include <stdint.h>
++
++// The supplicant allows 10 s for message 1 (sm8750-wifi-supplicant.c:15).
++enum { SM8750_WIFI_M1_TIMEOUT_MS = 10000 };
++
++// Compute the poll(2) timeout in milliseconds for the 802.1X control socket:
++//   -1: no M1 timeout armed (hs_state != 0 or armed_since_ms <= 0); block indefinitely.
++//    0: M1 wait deadline reached (elapsed >= SM8750_WIFI_M1_TIMEOUT_MS); check the queue without blocking.
++//   >0: remaining milliseconds until the M1 deadline.
++static inline int supplicant_m1_wait_ms(int hs_state, int64_t armed_since_ms, int64_t now_ms)
++{
++  if (hs_state != 0 || armed_since_ms <= 0) return -1;
++  if (now_ms <= armed_since_ms) return SM8750_WIFI_M1_TIMEOUT_MS;
++  int64_t elapsed = now_ms - armed_since_ms;
++  if (elapsed >= SM8750_WIFI_M1_TIMEOUT_MS) return 0;
++  return (int)(SM8750_WIFI_M1_TIMEOUT_MS - elapsed);
++}
++
++#endif /* SM8750_WIFI_HANDSHAKE_TIMEOUT_H */
+diff --git a/userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c b/userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
+index 41b55ed7..3129e189 100644
+--- a/userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
++++ b/userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
+@@ -22,6 +22,7 @@
+ #include <CommonCrypto/CommonSymmetricKeywrap.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -33,12 +34,13 @@
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/sys_domain.h>
+-#include <sys/time.h>
+ #include <syslog.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
+ #include "EnterpriseState.h"
++#include "HandshakeTimeout.h"
+ #include "SaeCrypto.h"
+ 
+ #define DEFAULT_PROFILE "/private/var/db/sm8750-wifi/profile"
+@@ -815,6 +817,17 @@ static bool link_arms_handshake(uint32_t state, uint8_t security)
+   return state == SM8750_WIFI_8021X_STATE_ASSOCIATED && security != 0;
+ }
+ 
++static int64_t monotonic_ms(void)
++{
++  struct timespec ts;
++  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
++    say("clock_gettime(CLOCK_MONOTONIC) failed (%s)", strerror(errno));
++    return -1;
++  }
++  int64_t ms = (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
++  return ms > 0 ? ms : 1;
++}
++
+ static int run(const char *profile_path, bool once)
+ {
+   struct pmk_state ps = {0};
+@@ -834,23 +847,44 @@ static int run(const char *profile_path, bool once)
+   struct profile menu_profile = {0};
+   bool menu_profile_valid = false;
+   uint32_t menu_profile_generation = 0;
+-  struct timeval tv = { .tv_sec = 1 };
+-  setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+-  time_t associated_at = 0;
++  int status = 1;  // launchd restarts the service only on unsuccessful exit.
++  int64_t associated_at_ms = 0;
+   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
+   for (;;) {
++    int64_t now_ms = associated_at_ms > 0 ? monotonic_ms() : 0;
++    if (associated_at_ms < 0 || now_ms < 0) break;
++    int wait_ms = supplicant_m1_wait_ms(h.state, associated_at_ms, now_ms);
++    struct pollfd pfd = { .fd = gSock, .events = POLLIN };
++    int pr = poll(&pfd, 1, wait_ms);
++    if (pr < 0) {
++      if (errno == EINTR) continue;
++      say("poll on the 802.1X port failed (%s)", strerror(errno));
++      break;
++    }
+     uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
+-    ssize_t n = recv(gSock, msg, sizeof msg, 0);
+-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+-      if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
++    ssize_t n = -1;
++    if (pfd.revents & POLLIN) {
++      n = recv(gSock, msg, sizeof msg, MSG_DONTWAIT);
++      if (n < 0 && errno == EINTR) continue;
++      if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
++        say("the port closed (%s)", n < 0 ? strerror(errno) : "end");
++        break;
++      }
++    }
++    if (n < 0) {
++      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++        say("802.1X port unavailable (poll events %#x)", (unsigned)pfd.revents);
++        break;
++      }
++      // Recheck the deadline after a timed wait. Even at expiry drain queued link changes first.
++      if (wait_ms == 0) {
+         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
+         sock_send(NULL, SM8750_WIFI_8021X_LEAVE, &(struct sm8750_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
+                   sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
+-        associated_at = 0;
++        associated_at_ms = 0;
+       }
+       continue;
+     }
+-    if (n <= 0) { say("the port closed (%s)", n < 0 ? strerror(errno) : "end"); break; }
+     if ((size_t)n < sizeof(struct sm8750_wifi_8021x_hdr)) continue;
+     struct sm8750_wifi_8021x_hdr hd;
+     memcpy(&hd, msg, sizeof hd);
+@@ -894,11 +928,11 @@ static int run(const char *profile_path, bool once)
+         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
+         if (link_arms_handshake(l.state, l.security)) {
+           if (ent_akm_is_enterprise(l.akm)) {
+-            associated_at = 0;
++            associated_at_ms = 0;
+             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): enterprise 802.1X (waiting for PMK)",
+                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
+           } else {
+-            associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
++            associated_at_ms = (l.akm == 8 && l.aid == 0) ? 0 : monotonic_ms();
+             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
+                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
+                 (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
+@@ -925,7 +959,7 @@ static int run(const char *profile_path, bool once)
+             }
+           }
+         } else {
+-          associated_at = 0;
++          associated_at_ms = 0;
+           say("associated (generation %u, AID %u, %u MHz, open): no four-way handshake", l.generation, l.aid, l.freq);
+         }
+       } else if (l.state == SM8750_WIFI_8021X_STATE_ASSOCIATED && l.generation == h.generation) {
+@@ -938,7 +972,7 @@ static int run(const char *profile_path, bool once)
+         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
+         if (l.aid != 0 && h.state == 0 &&
+             (!ent_akm_is_enterprise(l.akm) || (ent.pmk_ready && ent.pmk_generation == l.generation)))
+-          associated_at = time(NULL);
++          associated_at_ms = monotonic_ms();
+         say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
+             l.generation, l.aid, h.own_rsn_len, l.akm);
+       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
+@@ -961,7 +995,7 @@ static int run(const char *profile_path, bool once)
+           memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
+           h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
+         }
+-        associated_at = 0;
++        associated_at_ms = 0;
+         say("the port is open (generation %u)", l.generation);
+       } else if (l.state == SM8750_WIFI_8021X_STATE_IDLE) {
+         say("not associated (generation %u, reason %u)", l.generation, l.reason);
+@@ -973,8 +1007,8 @@ static int run(const char *profile_path, bool once)
+         sae_pmk_ready = false;
+         sae_pmk_generation = 0;
+         ent_state_wipe(&ent);
+-        h.state = 0; associated_at = 0;
+-        if (once && h.generation) break;
++        h.state = 0; associated_at_ms = 0;
++        if (once && h.generation) { status = 0; break; }
+       }
+     } else if (hd.type == SM8750_WIFI_8021X_PMK && body_len == sizeof(struct sm8750_wifi_8021x_pmk)) {
+       struct sm8750_wifi_8021x_pmk wire;
+@@ -983,7 +1017,7 @@ static int run(const char *profile_path, bool once)
+         h.bad_mic = 0;
+         wipe(h.next_ptk, sizeof h.next_ptk);
+         h.have_next_ptk = false;
+-        if (h.state == 0) associated_at = time(NULL);
++        if (h.state == 0) associated_at_ms = monotonic_ms();
+         say("enterprise PMK received (generation %u, AKM %u)", h.generation, h.akm);
+         uint8_t early[SM8750_WIFI_8021X_EAPOL_MAX];
+         size_t early_len = 0;
+@@ -994,11 +1028,11 @@ static int run(const char *profile_path, bool once)
+           if (rc == 1) {
+             int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
+             say("authorize sent: %d", ra);
+-            associated_at = 0;
++            associated_at_ms = 0;
+           } else if (rc < 0) {
+             send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+             say("left the association (generation %u)", h.generation);
+-            associated_at = 0;
++            associated_at_ms = 0;
+           }
+         }
+       } else {
+@@ -1080,11 +1114,11 @@ static int run(const char *profile_path, bool once)
+         ent_state_clear_early_m1(&ent);
+         int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
+         say("authorize sent: %d", ra);
+-        associated_at = 0;
++        associated_at_ms = 0;
+       } else if (rc < 0) {
+         send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
+         say("left the association (generation %u)", h.generation);
+-        associated_at = 0;
++        associated_at_ms = 0;
+       }
+     } else if (hd.type == SM8750_WIFI_8021X_RESULT && body_len >= sizeof(struct sm8750_wifi_8021x_result)) {
+       struct sm8750_wifi_8021x_result r;
+@@ -1099,7 +1133,7 @@ static int run(const char *profile_path, bool once)
+   wipe(&ps, sizeof ps);
+   wipe(&menu_profile, sizeof menu_profile);
+   wipe(&h, sizeof h);
+-  return 0;
++  return status;
+ }
+ 
+ // --------------------------------------------------------------------------------------------------------- self-test
+@@ -1242,6 +1276,10 @@ static int self_test(void)
+   check(!link_arms_handshake(SM8750_WIFI_8021X_STATE_ASSOCIATED, 0), "an open association does not arm the handshake timeout");
+   check(link_arms_handshake(SM8750_WIFI_8021X_STATE_ASSOCIATED, 1), "a WPA2-PSK association arms the handshake timeout");
+   check(!link_arms_handshake(SM8750_WIFI_8021X_STATE_AUTHORIZED, 1), "an authorized link does not arm the handshake timeout");
++  check(supplicant_m1_wait_ms(0, 0, 50000) == -1 && supplicant_m1_wait_ms(2, 1000, 50000) == -1,
++        "idle and authorized links wait indefinitely without 1 Hz polling");
++  check(supplicant_m1_wait_ms(0, 1000, 4500) == 6500 && supplicant_m1_wait_ms(0, 1000, 11000) == 0,
++        "pending M1 wait computes remaining ms and expires at 10 s");
+   // Group rekey.
+   uint8_t gtk2[16]; arc4random_buf(gtk2, 16);
+   kl = 0; kd[kl++] = 0xdd; kd[kl++] = 22; kd[kl++] = 0x00; kd[kl++] = 0x0f; kd[kl++] = 0xac; kd[kl++] = 1; kd[kl++] = 2; kd[kl++] = 0;
+diff --git a/userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c b/userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c
+index 637aaa59..865316e1 100644
+--- a/userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c
++++ b/userland/wifi-services/sm8750-wifi-supplicant/tests/sae_host.c
+@@ -4,6 +4,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "../EnterpriseState.h"
++#include "../HandshakeTimeout.h"
+ #include "../SaeCrypto.h"
+ 
+ static int gFails;
+@@ -279,6 +280,19 @@ int main(void)
+   for (size_t i = 0; i < sizeof ent.pmk; i++) CHECK(ent.pmk[i] == 0);
+   ent_state_wipe(&ent);
+ 
++  // 6. Handshake M1 wait timeout policy: block indefinitely (-1) when idle or authorized; exact remaining ms when armed.
++  CHECK(supplicant_m1_wait_ms(0, 0, 1000) == -1);
++  CHECK(supplicant_m1_wait_ms(0, -1, 1000) == -1);
++  CHECK(supplicant_m1_wait_ms(1, 1000, 5000) == -1);
++  CHECK(supplicant_m1_wait_ms(2, 0, 5000) == -1);
++  CHECK(supplicant_m1_wait_ms(2, 1000, 50000) == -1);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 1000) == SM8750_WIFI_M1_TIMEOUT_MS);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 900) == SM8750_WIFI_M1_TIMEOUT_MS);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 1001) == SM8750_WIFI_M1_TIMEOUT_MS - 1);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 10999) == 1);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 11000) == 0);
++  CHECK(supplicant_m1_wait_ms(0, 1000, 99999) == 0);
++
+   printf(gFails ? "sae_host: %d failure(s)\n" : "sae_host: all checks passed\n", gFails);
+   return gFails ? 1 : 0;
+ }

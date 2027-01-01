@@ -1,0 +1,256 @@
+From 27088a755d60afe918e4938b78001100186d4df2 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:09:51 +0800
+Subject: [PATCH] installer: compare retained identities on host and tablet
+ reinstalls
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Check the host work copy against the original ESP backup. On tablet
+reinstall compare saved identity with the still installed one before
+resuming an ESP rewrite and before writing files. Never silently mint
+a replacement when the retained identity disappears.
+
+保留布局重装时对照电脑端保留的原身份。平板续装重写 ESP 前和实际
+写文件时核对原位身份。缺失或不匹配时停止，覆盖格式正确但内容不同的副本。
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ tests/installer/test_install.py | 49 +++++++++++++++++++++++++++
+ tests/installer/test_tablet.py  | 59 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 13 +++++++-
+ tools/installer/tablet.py       | 32 ++++++++++++++----
+ 4 files changed, 146 insertions(+), 7 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index d48b9e14..e5dc02e1 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -1731,6 +1731,55 @@ class Acceptance(unittest.TestCase):
+         self.assertEqual(same.fb.trial_boots, 0)
+         self.assertEqual(same.state['completed'][-1], 'flash-boot:boot_a')
+ 
++    def test_keeping_resume_needs_the_retained_identity_until_written(self):
++        first = self.keep_app('identity', installed_table(), self.hooked_android_boot)
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        current = first.work / 'identity/IDENTITY.BIN'
++        kept = first.work / 'kept/IDENTITY.BIN.prev'
++        original = current.read_bytes()
++        current.unlink()
++        self.refuse_resume(first, 'identity')
++        self.assertFalse(current.exists())
++        current.write_bytes(original[:-1])
++        self.refuse_resume(first, 'identity')
++        current.write_bytes(identity.generate())
++        self.refuse_resume(first, 'identity')
++        current.write_bytes(original)
++        kept.unlink()
++        self.refuse_resume(first, 'identity')
++        kept.write_bytes(original)
++        done = self.resume_app(first, True)
++        self.run_app(done)
++        self.assertEqual(done.channel.files['/run/esp/' + identity.FILE], original)
++        current.unlink()
++        kept.unlink()
++        self.run_app(self.resume_app(done, False))
++        self.run_app(self.resume_app(done, True))
++        self.assertFalse(current.exists())
++
++    def test_keeping_install_never_regenerates_identity_during_writeback(self):
++        for resume in (False, True):
++            with self.subTest(resume=resume):
++                app = self.keep_app(f'late-{resume}', installed_table(), self.hooked_android_boot)
++                if resume:
++                    with patch.object(app, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++                        self.run_app(app)
++                    app = self.resume_app(app, True)
++                current = app.work / 'identity/IDENTITY.BIN'
++                write = app.write_device_files
++
++                def lose_file(*args, **kwargs):
++                    current.unlink()
++                    write(*args, **kwargs)
++
++                app.write_device_files = lose_file
++                with self.assertRaisesRegex(ValueError, 'identity'):
++                    self.run_app(app)
++                self.assertFalse(current.exists())
++                self.assertNotIn('device-files:macos_esp', app.state['completed'])
++                self.assertNotIn('/run/esp/' + identity.FILE, app.channel.files)
++
+     def test_resume_rejects_changed_table_and_bundle(self):
+         app = self.app(apply=True, layout='linux-macos')
+         self.run_app(app)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index a5c3f06d..07b9f6d3 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1385,6 +1385,65 @@ class TabletFlows(unittest.TestCase):
+         self.run_installer(self.installer(t, 'install', 'android-linux-macos', run=1))
+         self.assertTrue(main.menu_config.debug_channel(self.esp_files(t)[main.MENU].decode()))
+ 
++    def test_reinstall_needs_saved_identity_before_resuming_esp_files(self):
++        for fault in ('missing', 'short', 'replaced'):
++            with self.subTest(fault=fault):
++                t, _ = self.install('android-macos', self.tablet(name=fault))
++                first = self.installer(t, 'reinstall-macos')
++                self.stop_after(first, 'format:macos_esp')
++                root = first.channel.esp_store(first.esp_device(t.table))
++                saved = root / tablet.SAVED / 'identity/IDENTITY.BIN'
++                original = saved.read_bytes()
++                if fault == 'missing':
++                    saved.unlink()
++                elif fault == 'replaced':
++                    saved.write_bytes(main.identity.generate())
++                else:
++                    saved.write_bytes(original[:-1])
++                self.refuse_boot_input(t, 'reinstall-macos', 'identity', 1)
++                saved.write_bytes(original)
++                self.run_installer(self.installer(t, 'reinstall-macos', run=2))
++                self.assertEqual(t.esp()[main.identity.FILE], original)
++
++    def test_completed_reinstall_needs_saved_identity_only_for_reassembly(self):
++        t, _ = self.install('android-macos')
++        first = self.installer(t, 'reinstall-macos')
++        first.mark_boot = mock.Mock(side_effect=Stop)
++        with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
++            first.run()
++        root = first.channel.esp_store(first.esp_device(t.table))
++        original = t.esp()[main.identity.FILE]
++        (root / tablet.SAVED / 'identity/IDENTITY.BIN').unlink()
++        before = t.esp()
++        t.events.clear()
++        for i, options in enumerate([dict(region='en_GB'), dict(account=dict(user='local', password='secret'))]):
++            again = self.installer(t, 'reinstall-macos', run=i + 1, **options)
++            with self.assertRaisesRegex(ValueError, 'identity'), contextlib.redirect_stdout(self.log):
++                again.run()
++            self.assertFalse(t.events)
++            self.assertEqual(t.esp(), before)
++        self.run_installer(self.installer(t, 'reinstall-macos', run=3))
++        self.assertEqual(t.esp()[main.identity.FILE], original)
++        self.assertNotIn(tablet.STATE, t.esp())
++
++    def test_reinstall_lost_ram_identity_stops_before_cleanup(self):
++        t, _ = self.install('android-macos')
++        app = self.installer(t, 'reinstall-macos')
++        original = t.esp()[main.identity.FILE]
++        write = app.write_esp_files
++
++        def lose_identity(*args):
++            root = app.channel.esp_store(app.esp_device(t.table))
++            (root / tablet.SAVED / 'identity/IDENTITY.BIN').unlink()
++            (app.work / 'identity/IDENTITY.BIN').unlink()
++            write(*args)
++
++        app.write_esp_files = lose_identity
++        with self.assertRaisesRegex(ValueError, 'identity'), contextlib.redirect_stdout(self.log):
++            app.run()
++        self.assertEqual(t.esp()[main.identity.FILE], original)
++        self.assertNotIn('files:macos_esp', app.state['completed'])
++
+     def test_reinstall_macos_keeps_android_linux_identity_and_backup(self):
+         t, _ = self.install('android-linux-macos')
+         identity_before = self.esp_files(t)[main.identity.FILE]
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 9511a9bd..0cb2451c 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -785,6 +785,8 @@ class Installer:
+             need(live == verified, 'Completed boot_a write differs from the verified image')
+         elif verified is None:
+             self.check_parked_boot(live)
++        if keep and 'device-files:macos_esp' not in done:
++            self.identity_file()
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -841,9 +843,18 @@ class Installer:
+     def identity_file(self):
+         """The identity this installation writes to the ESP (tools/installer/identity.py), kept in --work/identity."""
+         path = self.work / 'identity/IDENTITY.BIN'
+-        if path.is_file():
++        if (self.args.action == 'resume' and self.state['keep_android_linux'] or
++                self.args.action == 'install' and getattr(self.args, 'keep_android_linux', False)):
++            # The ESP may already be gone. Never generate a replacement if the work directory lost the original.
++            kept = self.work / 'kept/IDENTITY.BIN.prev'
++            need(path.is_file() and kept.is_file(), 'Missing retained identity in the work directory')
++            data = path.read_bytes()
++            identity.unpack(data)
++            need(data == kept.read_bytes(), 'Saved identity differs from the retained ESP copy')
++        elif path.is_file():
+             identity.unpack(path.read_bytes())
+         else:
++            need(self.args.action != 'reinstall-macos', 'Missing retained tablet identity')
+             data = identity.generate()
+             path.parent.mkdir(parents=True, exist_ok=True)
+             with path.open('xb') as stream:
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index a1c0899a..1dc43fde 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -51,7 +51,8 @@ UPDATE_DOWNLOADS = '/run/erhai/update-downloads'
+ ENV = ('Image', 'initramfs.img', 'erhai.dtb', 'cmdline')
+ # Whatever an earlier installation left in RAM-only work that a resumed one still needs, kept beside the state.
+ PACK = 'sensors/erhai-sensors.pack'
+-SAVED_FILES = ('identity/IDENTITY.BIN', PACK, 'kept/unixnu.toml')
++SAVED_IDENTITY = 'identity/IDENTITY.BIN'
++SAVED_FILES = (SAVED_IDENTITY, PACK, 'kept/unixnu.toml')
+ MIN_BATTERY = 30
+ MODES = ('update', 'reinstall-macos', 'install', 'restore-android', 'update-installer')
+ RELEASES_API = 'https://api.github.com/repos/yzddmr6/onepluspad-2pro-macos/releases'
+@@ -786,16 +787,24 @@ class TabletInstaller(main.Installer):
+         self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep, resuming=resumed)
+         if resumed:
+             self.prepare_backup(esp)
++            rewrite = ('files:macos_esp' not in state['completed'] or state['region'] != self.region or
++                       self.account or state.get('account'))
++            if keep and rewrite:
++                # RAM was lost at reset. The installer directory survives even a cut during ESP cleanup.
++                with self.esp() as root:
++                    saved = root / SAVED / SAVED_IDENTITY
++                    need(saved.is_file() and saved.stat().st_size == main.identity.BYTES,
++                         'Missing or invalid retained tablet identity on the ESP')
++                    local = self.work / SAVED_IDENTITY
++                    local.parent.mkdir(parents=True, exist_ok=True)
++                    shutil.copyfile(saved, local)
++                    self.retained_identity(root)
+             self.state = state
+-            # The assembled ESP files lived only in RAM: re-run assemble before files:macos_esp (like main.py verify-boot).
+-            if f'assemble:{MACOS_NAME}' in self.state['completed'] and 'files:macos_esp' not in self.state['completed']:
+-                self.state['completed'] = [k for k in self.state['completed'] if k != f'assemble:{MACOS_NAME}']
+             new = self.table
+             cmd, stays, returns = None, True, False
+             # This may be another version's environment than the one that stopped.
+             self.state['completed'] = [key for key in self.state['completed'] if key != 'environment:macos_esp']
+-            if 'files:macos_esp' not in self.state['completed'] or self.state['region'] != self.region or \
+-                    self.account or self.state.get('account'):
++            if rewrite:
+                 # The ESP files the assembly made were in RAM when the tablet reset, or the system disk is for another region or
+                 # account: the state says only that an account was set, never its password, so setting one assembles again.
+                 self.state['completed'] = [key for key in self.state['completed']
+@@ -886,12 +895,23 @@ class TabletInstaller(main.Installer):
+         print('Assembly: ' + json.dumps(self.assembled.get('stats')), flush=True)
+         self.outputs.update(self.assembled['files'])
+ 
++    def retained_identity(self, root):
++        # In-place reinstallation leaves the installed copy in place until its atomic replacement.
++        local = self.identity_file()
++        installed = root / main.identity.FILE
++        need(installed.is_file() and installed.stat().st_size == main.identity.BYTES and
++             installed.read_bytes() == local.read_bytes(), 'Saved identity differs from the installed tablet identity')
++
+     def write_esp_files(self, table):
+         """The new files over the old ones, the menu after what it starts, and what is left of the old ones last: the boot menu
+         and the installer start wherever this stops."""
+         tree = Path(self.assembled['esp'])
+         with self.esp(write=True, table=table) as root:
++            if self.args.keep_android_linux:
++                self.retained_identity(root)
+             for rel in SAVED_FILES:
++                if self.args.keep_android_linux and rel == SAVED_IDENTITY:
++                    continue   # Use the identity checked before writing.
+                 if (root / SAVED / rel).is_file():
+                     (self.work / rel).parent.mkdir(parents=True, exist_ok=True)
+                     shutil.copyfile(root / SAVED / rel, self.work / rel)

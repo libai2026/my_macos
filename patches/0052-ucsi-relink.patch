@@ -1,0 +1,146 @@
+From 4add033818a4813e08c74144747a0ef05decb5c8 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:21:22 +0800
+Subject: [PATCH] power: retire a quarantined link's deadline on wake
+
+Wake can rebuild the UCSI link before its scheduled retry. A second
+timeout then inherits a deadline from the discarded link, even after
+fresh status reset the backoff. Keep the deadline in the link so both
+rebuild paths clear it, and retain the delay until fresh status.
+
+Exercise recovery and repeated failures with the cold PPM, including
+the quarantine boundary, retention of the firmware PDO fallback flag
+and the eight-minute cap.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/power/ErhaiPower.cpp              | 22 ++++---------
+ .../soc/power/Sm8750Power/ChargeContract.h    | 15 +++++++++
+ .../Sm8750Power/tests/contract_init_host.cpp  | 33 +++++++++++++++++++
+ 3 files changed, 54 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
+index 411ebc29..b178e5a4 100644
+--- a/drivers/soc/power/ErhaiPower.cpp
++++ b/drivers/soc/power/ErhaiPower.cpp
+@@ -51,7 +51,7 @@ static bool inputSuspend;
+ static bool pdStop;
+ static bool refreshNow;
+ static IOPMDriverAssertionID awake; // held while the AP supervises a charge
+-static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
++static uint64_t relinkMs; // UCSI quarantine recovery
+ static uint32_t relinks;
+ static IOLock *snapshotLock;
+ static Sm8750UsbcObservation observation;
+@@ -304,7 +304,6 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
+     if (pd != session.pd) session.model.firmwareReset();
+     else session.model.transportReset();
+     bzero(&session, offsetof(Session, model));
+-    relinkAt = 0;
+     session.epoch = epoch; session.pd = pd; session.ready = ready;
+     erhai_battery_init(&session.battery);
+     session.battery.external = gaugeAddress ? gaugeFields() : 0;
+@@ -748,20 +747,11 @@ static void pump(uint64_t now) {
+     if (now >= s.contractRefresh) {
+         sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
+     }
+-    /* One UCSI transport timeout quarantines the contract until the link is
+-     * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
+-     * while it keeps failing. */
+-    if (c.quarantined) {
+-        if (!relinkAt) {
+-            relinkMs = relinkMs ? (relinkMs * 2 < 480000 ? relinkMs * 2 : 480000) : 30000;
+-            relinkAt = now + relinkMs;
+-        }
+-        if (now >= relinkAt) {
+-            sm8750_contract_link(&c, true);
+-            c.connector = ERHAI_UCSI_CONNECTOR;
+-            ++relinks; relinkAt = 0;
+-        }
+-    } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
++    if (sm8750_contract_relink_due(&c, now, &relinkMs)) {
++        sm8750_contract_link(&c, true);
++        c.connector = ERHAI_UCSI_CONNECTOR;
++        ++relinks;
++    }
+     if (now >= s.deadline) {
+         if (s.readingPdos) s.readingPdos = false;
+         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
+diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
+index f8499b4e..5cc8ad11 100644
+--- a/drivers/soc/power/Sm8750Power/ChargeContract.h
++++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
+@@ -131,6 +131,7 @@ typedef struct {
+     uint16_t stage_change, features;
+     uint32_t stage_flags, stage_rdo, stage_pdo[7];
+     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
++    uint64_t relink_at_ms;
+     uint64_t command, sent_ms, command_ms, poll_ms, notify_ms, reset_ms, enabled;
+     /* Firmware source list (see the header comment). pdo_fallback survives a
+      * relink. pdo_origin is SM8750_CONTRACT_PDO_* of the published valid
+@@ -170,6 +171,20 @@ static inline int sm8750_contract_fresh(const Sm8750ChargeContract *c, uint64_t
+ static inline int sm8750_contract_status_fresh(const Sm8750ChargeContract *c, uint64_t now_ms) {
+     return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= SM8750_CONTRACT_FRESH_MS;
+ }
++/* The quarantine deadline belongs to this link, including when wake
++ * rebuilds it early. Keep the backoff across attempts until fresh status:
++ * 30 seconds, doubling up to 8 minutes. */
++static inline int sm8750_contract_relink_due(Sm8750ChargeContract *c, uint64_t now_ms, uint64_t *delay_ms) {
++    if (!c->quarantined) {
++        if (sm8750_contract_status_fresh(c, now_ms)) *delay_ms = 0;
++        return 0;
++    }
++    if (!c->relink_at_ms) {
++        *delay_ms = !*delay_ms ? 30000 : *delay_ms < 240000 ? *delay_ms * 2 : 480000;
++        c->relink_at_ms = now_ms + *delay_ms;
++    }
++    return now_ms >= c->relink_at_ms;
++}
+ static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int quarantine) {
+     sm8750_contract_invalidate(c, error, 0); ++c->failures;
+     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;
+diff --git a/drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp
+index 35968bbc..f7d99385 100644
+--- a/drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp
++++ b/drivers/soc/power/Sm8750Power/tests/contract_init_host.cpp
+@@ -192,7 +192,40 @@ static void sharedObservation() {
+         CHECK(sm8750_usbc_observe(&p.c,1,1,p.now).generation!=s.generation);
+     }
+ }
++static void quarantineAcrossWake() {
++    for (bool recovered : {false,true}) {
++        ColdPpm p;
++        uint64_t delay = 0;
++        uint8_t req[SM8750_CONTRACT_REQUEST_MAX] = {};
++        sm8750_contract_allow_firmware_pdos(&p.c,1);
++        sm8750_contract_timeout(&p.c,p.now);
++        CHECK(!sm8750_contract_relink_due(&p.c,p.now,&delay) && delay==30000);
++        // Wake before the deadline. An early relink by itself is not recovery.
++        p.now += 1000;
++        sm8750_contract_link(&p.c,1);
++        CHECK(p.c.pdo_fallback && !p.c.quarantined);
++        CHECK(!sm8750_contract_relink_due(&p.c,p.now,&delay) && delay==30000);
++        if (recovered) {
++            p.run();
++            CHECK(sm8750_contract_status_fresh(&p.c,p.now));
++            CHECK(!sm8750_contract_relink_due(&p.c,p.now,&delay) && !delay);
++            p.now += 30000; // The previous deadline has expired.
++        }
++        for (unsigned wait : {30000u,60000u,120000u,240000u,480000u,480000u}) {
++            if (!recovered && wait==30000) continue;
++            sm8750_contract_timeout(&p.c,p.now);
++            CHECK(!sm8750_contract_relink_due(&p.c,p.now,&delay) && delay==wait);
++            p.now += wait;
++            CHECK(!sm8750_contract_relink_due(&p.c,p.now-1,&delay));
++            CHECK(!sm8750_contract_next(&p.c,p.now-1,req));
++            CHECK(sm8750_contract_relink_due(&p.c,p.now,&delay));
++            sm8750_contract_link(&p.c,1);
++            CHECK(p.c.pdo_fallback && sm8750_contract_next(&p.c,p.now,req)==12);
++        }
++    }
++}
+ int main() {
++    quarantineAcrossWake();
+     sharedObservation();
+     capabilityVariants();
+     for (unsigned version : {0x100u,0x110u,0x120u,0x200u,0x210u}) {

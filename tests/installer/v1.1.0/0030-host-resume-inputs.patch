@@ -1,0 +1,218 @@
+From a98a8c6abc0fe7c20f77799fea08043e8bd598b4 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:20:10 +0800
+Subject: [PATCH] installer: recheck host recovery files and live inputs before
+ resume
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+完成隔离候选 0030。电脑预览和执行续装都检查原分区表、安装包布局、
+启动容量、Android 原件及适用的槽位和辅助分区。复用恢复校验，
+保留恢复时的受保护分区属性处理。修正两端续装提示，加入 OPD2409 256 GB 模拟。
+
+Port 0030 to check the saved table, bundle layout, boot capacity and
+recovery images before host resume. Reuse the slot and auxiliary checks
+where applicable. Keep restore-specific partition transformations
+separate, correct both resume warnings and test a 256 GB OPD2409.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 79 +++++++++++++++++++++++++++++++++
+ tests/installer/test_tablet.py  |  1 +
+ tools/installer/main.py         | 35 ++++++++++++---
+ tools/installer/tablet.py       |  2 +-
+ 4 files changed, 109 insertions(+), 8 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index c30e1509..8fdc2279 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -1496,6 +1496,85 @@ class Acceptance(unittest.TestCase):
+                                      (app.work / 'identity/IDENTITY.BIN').read_bytes())
+                     shutil.rmtree(app.work, ignore_errors=True)
+ 
++    def resume_app(self, first, apply):
++        app = self.app(action='resume', apply=apply, table=first.channel.table, bundle=first.bundle)
++        app.work = app.args.work = first.work
++        app.channel.slots = first.channel.slots
++        app.channel.project_id = first.channel.project_id
++        app.channel.live = dict(first.channel.live)
++        app.channel.files = dict(first.channel.files)
++        if first.state['keep_android_linux'] is True:
++            app.args.erase_android, app.args.execute = False, apply
++        return app
++
++    def refuse_resume(self, first, reason):
++        journal = first.work / 'install-state.json'
++        before = journal.read_bytes()
++        for apply in (False, True):
++            app = self.resume_app(first, apply)
++            with self.subTest(apply=apply):
++                with self.assertRaisesRegex(ValueError, reason):
++                    self.run_app(app)
++                self.assertFalse(self.writes(app))
++                self.assertNotIn('reboot-bootloader', app.channel.commands)
++                self.assertNotIn(('reboot',), app.fb.commands)
++                self.assertEqual(journal.read_bytes(), before)
++
++    def test_opd2409_resume_rechecks_backup_and_auxiliary_partitions(self):
++        from layout import DISK_PRESETS
++        sectors = DISK_PRESETS[256]
++        stock = model_stock_table(MODEL_SUPER_LAST['opd2409'])
++        stock = replace(stock, sectors=sectors, last=sectors - 6,
++                        parts=stock.parts[:-1] + [replace(stock.parts[-1], last=sectors - 6)])
++        bundle, _ = self.make_bundle('android-macos', model='opd2409', disk_sectors=sectors)
++        first = self.app(apply=True, layout='android-macos', table=stock, bundle=bundle)
++        first.channel.project_id = '24924'
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        self.assertEqual(first.state['completed'], [])
++        self.assertEqual(abl_target(first.channel.live['boot_a']), 'installer')
++        slots = first.channel.slots
++        for slot, reason in [('b', 'slot B'), ('updating', 'not finished')]:
++            first.channel.slots = slots_line(first.channel.live['vendor_boot_a'], android=slot)
++            self.refuse_resume(first, reason + '.*Resume stopped')
++        first.channel.slots = slots
++        for name in ('init_boot_a', 'vendor_boot_a'):
++            with self.subTest(partition=name):
++                original = first.channel.live[name]
++                first.channel.live[name] = bytes(len(original))
++                self.refuse_resume(first, 'Live ' + name + ' differ')
++                first.channel.live[name] = original
++        path = first.work / 'backup/android/boot_a.img'
++        content = path.read_bytes()
++        path.write_bytes(self.hooked_android_boot)
++        self.refuse_resume(first, 'triplet backup differs')
++        path.write_bytes(content)
++        journal = first.work / 'install-state.json'
++        saved = journal.read_bytes()
++        for change, reason in [(dict(layout='macos'), 'layout'), (dict(boot_bytes=BOOT_BYTES - 1), 'boot_a size')]:
++            journal.write_text(json.dumps(dict(first.state, **change)))
++            self.refuse_resume(first, reason)
++        journal.write_bytes(saved)
++        resumed = self.resume_app(first, True)
++        self.run_app(resumed)
++        self.assertEqual(resumed.fb.trial_boots, 1)
++        self.assertEqual(resumed.state['completed'][-1], 'flash-boot:boot_a')
++
++    def test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents(self):
++        first = self.app(apply=True, table=stock_table())
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        first.channel.live['vendor_boot_a'] = bytes(AUX_BYTES)
++        path = first.work / 'backup/android/vendor_boot_a.img'
++        original = path.read_bytes()
++        path.write_bytes(original[:-1])
++        self.refuse_resume(first, 'whole partition')
++        path.write_bytes(original)
++        self.run_app(self.resume_app(first, False))
++        resumed = self.resume_app(first, True)
++        self.run_app(resumed)
++        self.assertEqual(resumed.fb.trial_boots, 1)
++
+     def test_resume_rejects_changed_table_and_bundle(self):
+         app = self.app(apply=True, layout='linux-macos')
+         self.run_app(app)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 225b6d9c..03aa0bdb 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1148,6 +1148,7 @@ class TabletFlows(unittest.TestCase):
+                 self.stop_after(self.installer(t, 'install', 'android-macos'), 'format:macos_esp')
+                 if fault in ('b', 'updating'):
+                     t.slots = host.slots_line(self.aux[1], android=fault)
++                    reason += '.*Resume stopped'
+                 else:
+                     path = t.root / 'dev/disk/by-partlabel' / fault
+                     path.write_bytes(bytes(path.stat().st_size))
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 5cb70808..6a8889b3 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -729,15 +729,30 @@ class Installer:
+         need(self.state['serial'] == self.args.serial and
+              self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
+              'Resume requires the original tablet and bundle')
++        need(self.state['layout'] == self.manifest['layout'], 'Resume layout differs from bundle')
+         self.args.layout = self.state['layout']
+-        keep = self.state.get('keep_android_linux', False)
++        keep, rehook = self.state.get('keep_android_linux'), self.state.get('rehook_boot')
++        need(isinstance(keep, bool) and isinstance(rehook, bool) and (keep or rehook), 'Invalid resume mode')
+         need(keep or not self.args.execute, 'This installation erases userdata and metadata; resume it with --erase-android')
+         self.validate_next_boot()
+         saved = self.state['table']
+         new = Table(saved['sectors'], saved['last'], saved['guid'],
+                     [Partition(**p) for p in saved['parts']])
+         need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
+-        self.verify_gpt()
++        info = self.boot_info()
++        backup = self.work / 'backup'
++        record = json.loads((backup / 'backup.json').read_text())
++        original, _ = self.checked_backup_table(backup, record)
++        self.check_originals(backup / 'android', record, info)
++        need(keep == (original == new), 'Resume mode differs from the original partition table')
++        systems = LAYOUT_SYSTEMS[self.args.layout]
++        need((self.existing == 'linux-macos') == ('linux' in systems), 'Linux presence differs from bundle layout')
++        need(new.part(MACOS_NAME).size == self.manifest['store_bytes'], 'macos partition size differs from bundle')
++        need(type(self.state['boot_bytes']) is int and self.state['boot_bytes'] == info['boot_a']['bytes'],
++             'Resume boot_a size differs from saved plan')
++        self.check_slot('android' in systems, keep, resuming=True)
++        if 'android' in systems:
++            self.check_aux_boot(info, record)
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -1395,12 +1410,14 @@ class Installer:
+     def owns_backup(self, record):
+         return record['serial'] == self.args.serial and record['disk_guid'] == self.table.guid
+ 
+-    def check_slot(self, android, keep):
++    def check_slot(self, android, keep, *, resuming=False):
+         """Whether the Android of a layout that has ANDROID starts afterwards, from slot A and, but for KEEP, without the data on
+         userdata. Slot B's boot partitions are never written."""
+         if android and not keep:
+-            need(self.android != 'b', ON_B)
+-            need(self.android != 'updating', UPDATING)
++            # A resume may have replaced boot_a or erased userdata already.
++            stopped = '. Resume stopped. Earlier steps may have changed the disk. Keep the installation backup.'
++            need(self.android != 'b', 'Android is in slot B' + stopped if resuming else ON_B)
++            need(self.android != 'updating', 'Android has not finished a system update' + stopped if resuming else UPDATING)
+         if android and self.android == 'b':
+             print('Android is in slot B: its entry in the boot menu does not start it', flush=True)
+         elif android and self.android == 'unknown':
+@@ -1412,6 +1429,11 @@ class Installer:
+         """The table Android goes back to, once BACKUP is found whole and this tablet's: the saved one or, when macOS was already
+         on the disk as it was saved, the stock one. The protected partitions stay as they are, as an Android update changes
+         their types and flags."""
++        saved, kind = self.checked_backup_table(backup, record)
++        saved.parts[:14] = self.table.parts[:14]
++        return stock(saved) if kind.endswith('macos') else saved
++
++    def checked_backup_table(self, backup, record):
+         need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
+         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+         saved = parse((backup / 'table.txt').read_text())
+@@ -1421,8 +1443,7 @@ class Installer:
+         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
+         need(place(saved) == place(self.table), 'Protected partitions differ from backup')
+         self.verify_gpt()
+-        saved.parts[:14] = self.table.parts[:14]
+-        return stock(saved) if kind.endswith('macos') else saved
++        return saved, kind
+ 
+     def check_originals(self, images, record, info, *, override=False):
+         source = record.get('android_source')
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index ddea722a..a1bbcade 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -756,7 +756,7 @@ class TabletInstaller(main.Installer):
+         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
+         need(self.region in REGIONS, 'Choose a region')
+         self.manifest['layout'] = self.args.layout
+-        self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
++        self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep, resuming=resumed)
+         if resumed:
+             self.prepare_backup(esp)
+             self.state = state

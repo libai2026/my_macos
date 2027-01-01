@@ -1,0 +1,286 @@
+From bc31c3fbd4246536dbefa79fe3c814c1bc045cd3 Mon Sep 17 00:00:00 2001
+From: percyHu1997 <37142955+percyHu1997@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:55:03 +0800
+Subject: [PATCH] installer: keep retry navigation inside the current
+ installation
+
+An offline check for updates needs a way back from Wi-Fi. After a
+confirmed install, even an online retry must not navigate to the old
+account and partition layout. Keep at most the associated network page
+behind a retry confirmation and drop earlier history on a network
+change. Use the remaining history for both Back buttons.
+
+Adapt percyHu1997's c761a702 (#922). Exercise early returns, cached
+Wi-Fi, a failed online download, repeated actions and resumption.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ boot/installer/ui/samples.jsonl | 16 +++++-----
+ boot/installer/ui/test-protocol | 13 ++++++--
+ boot/installer/ui/ui.c          | 14 +++++++--
+ tests/installer/test_tablet.py  | 55 +++++++++++++++++++++++++++++++--
+ tools/installer/setup_server.py | 12 +++++--
+ 5 files changed, 92 insertions(+), 18 deletions(-)
+
+diff --git a/boot/installer/ui/samples.jsonl b/boot/installer/ui/samples.jsonl
+index 712bcb18..de34fdc7 100644
+--- a/boot/installer/ui/samples.jsonl
++++ b/boot/installer/ui/samples.jsonl
+@@ -8,20 +8,20 @@
+ {"screen":"layouts","disk_gb":512,"options":[{"id":"macos","parts":[["macos",442,64]]},{"id":"android-macos","parts":[["android",16,16],["macos",442,64]]},{"id":"linux-macos","parts":[["linux",221,61],["macos",221,64]]},{"id":"android-linux-macos","parts":[["android",16,16],["linux",221,61],["macos",221,64]]}],"selected":"android-macos","region":"zh_CN","regions":["zh_CN","zh_TW","en_US","en_GB","ja_JP","ko_KR"]}
+ {"screen":"account","error":null}
+ {"screen":"account","error":"user"}
+-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"auth","download_mib":13312}
+-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"dns","download_mib":13312}
+-{"screen":"wifi","networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":"Home-5G","error":null,"download_mib":13312}
+-{"screen":"confirm","mode":"install","erase":["android_data"],"keep":["android_system"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":null,"target_version":null}
+-{"screen":"confirm","mode":"install","erase":["android_data","linux_data"],"keep":["android_system"],"sizes":[["macos",315],["linux",128],["android",16]],"minutes":20,"reserved":["linux"],"change":null,"target_version":null}
++{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"auth","download_mib":13312}
++{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":null,"error":"dns","download_mib":13312}
++{"screen":"wifi","can_back":true,"networks":[{"ssid":"Home-5G","signal":4,"secure":true},{"ssid":"咖啡馆 Wi‑Fi","signal":3,"secure":false},{"ssid":"우리집 네트워크","signal":2,"secure":true},{"ssid":"カフェ_Guest","signal":1,"secure":true}],"connecting":"Home-5G","error":null,"download_mib":13312}
++{"screen":"confirm","can_back":true,"mode":"install","erase":["android_data"],"keep":["android_system"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":null,"target_version":null}
++{"screen":"confirm","can_back":true,"mode":"install","erase":["android_data","linux_data"],"keep":["android_system"],"sizes":[["macos",315],["linux",128],["android",16]],"minutes":20,"reserved":["linux"],"change":null,"target_version":null}
+ {"screen":"progress","battery":74,"charging":false,"mode":"install","percent":42,"eta_s":720,"steps":[{"id":"check","state":"done"},{"id":"partition","state":"done"},{"id":"download","state":"active","done_bytes":6012954214,"total_bytes":13958643712,"rate_bps":48000000},{"id":"assemble","state":"pending"},{"id":"boot","state":"pending"}]}
+ {"screen":"done","mode":"install","reboot_in":10,"reserved":[],"unmarked":false}
+ {"screen":"done","mode":"install","reboot_in":10,"reserved":["linux"],"unmarked":false}
+ {"screen":"done","mode":"install","reboot_in":0,"reserved":["linux"],"unmarked":true}
+-{"screen":"confirm","mode":"update","erase":[],"keep":["android_data","android_system","macos_data"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":{"from":null,"to":"27.3.1 (26C91)","gib":24},"target_version":null}
+-{"screen":"confirm","mode":"restore-android","erase":["all"],"keep":["android_system"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":null}
++{"screen":"confirm","can_back":true,"mode":"update","erase":[],"keep":["android_data","android_system","macos_data"],"sizes":[["macos",443],["android",16]],"minutes":20,"reserved":[],"change":{"from":null,"to":"27.3.1 (26C91)","gib":24},"target_version":null}
++{"screen":"confirm","can_back":true,"mode":"restore-android","erase":["all"],"keep":["android_system"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":null}
+ {"screen":"progress","battery":null,"charging":true,"mode":"restore-android","percent":60,"eta_s":30,"steps":[{"id":"check","state":"done"},{"id":"boot","state":"active"},{"id":"partition","state":"pending"}]}
+ {"screen":"done","mode":"restore-android","reboot_in":10,"reserved":[],"unmarked":false}
+-{"screen":"confirm","mode":"update-installer","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":"0.15.0"}
++{"screen":"confirm","can_back":true,"mode":"update-installer","erase":[],"keep":["android_data","android_system","linux_data","macos_data"],"sizes":[],"minutes":1,"reserved":[],"change":null,"target_version":"0.15.0"}
+ {"screen":"progress","battery":100,"charging":true,"mode":"update-installer","percent":40,"eta_s":20,"steps":[{"id":"check","state":"done"},{"id":"download","state":"active","done_bytes":40000000,"total_bytes":100663296,"rate_bps":5000000}]}
+ {"screen":"done","mode":"update-installer","reboot_in":0,"reserved":[],"unmarked":false}
+ {"screen":"error","step":"download","detail":"HTTP 404 while fetching the kernelcache member of UniversalMac_27.3_26C62_Restore.ipsw","log":"EFI/erhai-installer/install.log"}
+diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
+index 8a6e7493..e36c774c 100755
+--- a/boot/installer/ui/test-protocol
++++ b/boot/installer/ui/test-protocol
+@@ -79,11 +79,13 @@ def main():
+         first['account'], key(2, 357), {'tap': [2400, 470]}, key(0, 340),
+         {'tap': [2400, 670]}, key(0, 340), {'tap': '继续'},
+         dict(first['account'], error='password'), {'tap': '使用默认账户'},
++        dict(wifi, networks=[], error=None), {'tap': '返回'},
+         dict(wifi, error=None), {'tap': '刷新'}, {'tap': 'Home-5G'},
+         # a, shift, S, shift, s, backspace, d; in the proxy 1, symbols, :, 2; back in the password, backspace
+         key(2, 357), key(3, 412), key(2, 692), key(3, 412), key(2, 692), key(3, 2980), key(2, 1026),
+         PROXY, key(0, 340), key(4, 442), key(2, 3050), key(0, 641), {'tap': '显示'}, PASSWORD, key(3, 3050),
+-        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None), wifi, dict(wifi, error='dhcp'),
++        {'tap': '连接'}, dict(wifi, connecting='Home-5G', error=None), {'tap': '返回'},
++        wifi, {'tap': '返回'}, dict(wifi, error='dhcp'),
+         dict(wifi, error='timeout'), dict(wifi, error='dns'), dict(wifi, error='proxy'), dict(wifi, networks=[]),
+         *reserved, first['confirm'], {'tap': '返回'}, {'press': '按住 2 秒开始'}, {'wait': 1000}, {'release': 1},
+         {'press': '按住 2 秒开始'}, {'wait': 2200}, {'release': 1},
+@@ -125,14 +127,19 @@ def main():
+           for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},
+         {'action': 'layout', 'id': 'android-macos', 'region': 'zh_CN'}, {'action': 'layout', 'id': 'macos', 'region': 'zh_CN'},
+         {'action': 'account', 'user': 'a', 'password': '1', 'confirm': '1'}, {'action': 'default_account'},
+-        {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
+-        {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
++        {'action': 'back'}, {'action': 'wifi_scan'}, {'action': 'wifi_connect', 'ssid': 'Home-5G', 'psk': 'aS', 'proxy': '1:2'},
++        {'action': 'back'}, {'action': 'back'}, {'action': 'confirm'}, {'action': 'change_network'},
+         {'action': 'reboot'}, {'action': 'reboot'}, {'action': 'mode', 'value': 'update'}, {'action': 'reboot'},
+         {'action': 'reboot'},
+         {'action': 'back'}, {'action': 'poweroff'},
+     ]
+     if run.returncode or got != want:
+         sys.exit(f'exit {run.returncode}\n{run.stderr}\ngot  {got}\nwant {want}')
++    for page in (wifi, first['confirm']):
++        check = subprocess.run(command, input=json.dumps(dict(page, can_back=False)) + '\n{"tap":"返回"}\n',
++                               text=True, capture_output=True)
++        if check.returncode != 3 or 'no label "返回"' not in check.stderr:
++            sys.exit(f"Back on {page['screen']} during retry: exit {check.returncode}\n{check.stderr}")
+     for label in ('重试', '关机', '重启'):   # nothing there may end what the computer does
+         check = subprocess.run(command, input=f'{json.dumps(host_busy)}\n{json.dumps({"tap": label})}\n', text=True,
+                                capture_output=True)
+diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
+index 437abc0d..ad1821cc 100644
+--- a/boot/installer/ui/ui.c
++++ b/boot/installer/ui/ui.c
+@@ -1060,6 +1060,14 @@ static void build_wifi(const cJSON *m)
+     lv_obj_set_pos(l, M, 330);
+     lv_obj_t *scan = button(root, 300, 120, T(S_SCAN), 0, on_action, "wifi_scan");
+     lv_obj_set_pos(scan, M + 1500 - 300, 200);
++    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_back"))) {
++        lv_obj_t *bk = button(root, 300, 120, T(S_BACK), 0, on_action, "back");
++        lv_obj_align_to(bk, scan, LV_ALIGN_OUT_LEFT_MID, -28, 0);
++        if (connecting) {
++            lv_obj_set_clickable(bk, false);
++            lv_obj_set_style_opa(bk, LV_OPA_40, 0);
++        }
++    }
+ 
+     lv_obj_t *list = box(root, M, 450, 1500, 760, C_IDLE, C_BDR, 2, 28);
+     lv_obj_set_scrollable(list, true);
+@@ -1302,8 +1310,10 @@ static void build_confirm(const cJSON *m)
+     box(card, 0, 0, 1, 60, -1, -1, 0, 0);
+ 
+     lv_obj_t *row = box(card, 0, 0, 1708, 150, -1, -1, 0, 0);
+-    lv_obj_t *bk = button(row, 400, 150, T(S_BACK), 0, on_action, "back");
+-    lv_obj_align(bk, LV_ALIGN_LEFT_MID, 0, 0);
++    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(m, "can_back"))) {
++        lv_obj_t *bk = button(row, 400, 150, T(S_BACK), 0, on_action, "back");
++        lv_obj_align(bk, LV_ALIGN_LEFT_MID, 0, 0);
++    }
+     lv_obj_t *hold = box(row, 0, 0, 820, 150, C_FG, -1, 0, 24);
+     lv_obj_align(hold, LV_ALIGN_RIGHT_MID, 0, 0);
+     lv_obj_set_style_clip_corner(hold, true, 0);
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 3f0b2cf2..6bf2b922 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -13,6 +13,7 @@ import runpy
+ import shlex
+ import shutil
+ import socket
++import subprocess
+ import sys
+ import tempfile
+ import threading
+@@ -1756,8 +1757,8 @@ class Protocol(unittest.TestCase):
+         'layouts': {'disk_gb': int, 'options': list, 'selected': str, 'region': str, 'regions': list},
+         'account': {'error': (str, type(None))},
+         'wifi': {'networks': list, 'connecting': (str, type(None)), 'error': (str, type(None)),
+-                 'download_mib': int},
+-        'confirm': {'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
++                 'download_mib': int, 'can_back': bool},
++        'confirm': {'can_back': bool, 'mode': str, 'erase': list, 'keep': list, 'sizes': list, 'minutes': int, 'reserved': list,
+                     'change': (dict, type(None)), 'target_version': (str, type(None))},
+         'progress': {'mode': str, 'percent': int, 'eta_s': (int, type(None)), 'steps': list,
+                      'battery': (int, type(None)), 'charging': bool},
+@@ -2148,6 +2149,36 @@ class Protocol(unittest.TestCase):
+             server.handle(action)
+         return server, sent, t
+ 
++    def test_back_from_wifi_before_and_after_partitioning(self):
++        server, sent, t = self.confirm_install()
++        before = list(t.events)
++        server.handle(dict(action='back'))
++        with mock.patch.object(server, 'online', return_value=False):
++            server.handle(dict(action='default_account'))
++            server.handle(dict(action='wifi_scan'))
++            self.assertTrue(json.loads(sent[-1])['can_back'])
++            server.handle(dict(action='back'))
++            self.assertEqual(json.loads(sent[-1])['screen'], 'account')
++            server.handle(dict(action='back'))
++            layout = json.loads(sent[-1])
++            self.assertEqual((layout['selected'], layout['region'], t.events), ('macos', 'en_GB', before))
++            server.handle(dict(action='layout', id='macos'))
++            server.handle(dict(action='default_account'))
++        with mock.patch.dict(os.environ):
++            server.handle(dict(action='wifi_connect', ssid='home'))
++        t.assembly.assemble = mock.Mock(side_effect=RuntimeError('download stopped'))
++        server.handle(dict(action='confirm'))
++        server.worker.join()
++        self.assertEqual(json.loads(sent[-1])['step'], 'download')
++        server.handle(dict(action='back'))   # Retry while online
++        self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
++        self.assertTrue(json.loads(sent[-1])['can_back'])
++        before = list(t.events)
++        for action in ('back', 'back', 'retry'):
++            server.handle(dict(action=action))
++            shown = json.loads(sent[-1])
++            self.assertEqual((shown['screen'], shown['can_back'], t.events), ('wifi', False, before))
++
+     def test_change_network_waits_for_cleanup_and_confirmation(self):
+         server, sent, t = self.confirm_install()
+         shell = server.options['shell']
+@@ -2171,9 +2202,12 @@ class Protocol(unittest.TestCase):
+         server.handle(dict(action='confirm'))
+         server.worker.join()
+         self.assertEqual(json.loads(sent[-1])['screen'], 'wifi')
++        self.assertFalse(json.loads(sent[-1])['can_back'])
+         self.assertEqual(shell.commands[-1], 'blockdev --setro ' + CFG['disk'])
+         self.assertFalse((server.installer.work / 'recipe.toml').exists())
+         before = list(t.events)
++        server.handle(dict(action='back'))
++        self.assertEqual((json.loads(sent[-1])['screen'], t.events), ('wifi', before))
+         with mock.patch.dict(os.environ), mock.patch.object(socket, 'create_connection'):
+             server.handle(dict(action='wifi_connect', ssid='other', proxy='10.0.0.1:8080'))
+             self.assertEqual(os.environ['https_proxy'], 'http://10.0.0.1:8080')
+@@ -2230,8 +2264,20 @@ class Protocol(unittest.TestCase):
+         again.start()
+         again.handle(dict(action='mode', value='install'))
+         self.assertEqual([json.loads(shown[-1])[key] for key in ('screen', 'selected', 'region')], ['layouts', 'macos', 'en_GB'])
+-        server.handle(dict(action='back'))
++        # A failed status check must not turn the next Retry into a trip back to the old layout.
++        with mock.patch.object(server, 'online', side_effect=subprocess.TimeoutExpired('status', 120)):
++            server.handle(dict(action='back'))
++        self.assertEqual(json.loads(sent[-1])['screen'], 'error')
++        with mock.patch.object(server, 'online', return_value=True) as online:
++            server.handle(dict(action='back'))
++            online.assert_called_once_with()
+         self.assertEqual(json.loads(sent[-1])['screen'], 'confirm')
++        # The first attempt was already online. No Wi-Fi page separates this retry from the old layout.
++        before = list(t.events)
++        for action in ('back', 'back', 'retry'):
++            server.handle(dict(action=action))
++            shown = json.loads(sent[-1])
++            self.assertEqual((shown['screen'], shown['can_back'], t.events), ('confirm', False, before))
+         # A computer that drives the tablet over USB keeps this side from writing.
+         log = t.esp()[tablet.LOG]
+         driven, before = shell.path(setup.HOST), list(t.events)
+@@ -2755,6 +2801,9 @@ class SelfUpdate(unittest.TestCase):
+         shown = self.press(server, action='check_update')
+         self.assertEqual(shown['screen'], 'wifi')
+         self.assertEqual(shown['download_mib'], 96)
++        self.assertTrue(shown['can_back'])
++        self.assertEqual(self.press(server, action='back')['screen'], 'welcome')
++        self.press(server, action='check_update')
+         self.state.write_text('{"state":"COMPLETED","ip":"10.0.0.2"}')
+         shown = self.press(server, action='wifi_connect', ssid='home', psk='right', proxy='')
+         self.assertEqual((shown['screen'], shown['update_check']['state']), ('welcome', 'up_to_date'))
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 95493bb4..1c86c237 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -191,6 +191,12 @@ class Server(tablet.Events):
+     # Messages.
+ 
+     def send(self, message, remember=True):
++        if message['screen'] == 'wifi':
++            if self.worker is not None:
++                self.history.clear()   # Changing networks replaces the interrupted confirmation.
++            message['can_back'] = self.worker is None
++        elif message['screen'] == 'confirm':
++            message['can_back'] = self.worker is None or any(m['screen'] == 'wifi' for m in self.history)
+         with self.lock:
+             self.send_line(json.dumps(message, separators=(',', ':')))
+         if remember and message['screen'] not in ('progress', 'error'):
+@@ -528,7 +534,6 @@ class Server(tablet.Events):
+                 self.installer.run()
+         except InterruptedError:   # the download ended for change_network, and the disk is read-only again
+             self.progress = None
+-            self.history.pop()   # the confirmation, which follows the Wi-Fi screen
+             self.send(self.wifi(networks=self.scan()))
+             return
+         except Exception as error:
+@@ -648,6 +653,9 @@ class Server(tablet.Events):
+         elif kind == 'wifi_connect':
+             self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
+         elif kind == 'confirm' and screen == 'confirm':
++            # Leave only this confirmation and its Wi-Fi page, if any, before the first possible write.
++            keep = 2 if len(self.history) > 1 and self.history[-2]['screen'] == 'wifi' else 1
++            del self.history[:-keep]
+             self.network_change.clear()
+             self.worker = threading.Thread(target=self.run, daemon=True)
+             self.worker.start()
+@@ -667,7 +675,6 @@ class Server(tablet.Events):
+             self.start()
+             return
+         if self.history and self.history[-1]['screen'] in ('confirm',) and self.progress is not None:
+-            self.progress = None
+             if self.mode == 'update':
+                 self.change = self.probe.new_macos()   # none is left once the new system was committed
+                 self.esp = self.probe.read_esp()
+@@ -675,6 +682,7 @@ class Server(tablet.Events):
+                 self.send(self.wifi(networks=self.scan()))
+             else:
+                 self.send(self.confirm())
++            self.progress = None
+             return
+         if len(self.history) > 1:
+             self.history.pop()

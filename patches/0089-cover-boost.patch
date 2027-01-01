@@ -1,0 +1,40 @@
+From 604d727eb6fed6523fa1dc8e6704cc1d56e32680 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:03:42 +0800
+Subject: [PATCH] keyboard: avoid extending CPU and GPU boosts for empty
+ reports
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adapt stmtc233's #1088 to the v1.0.1 input path. Skip the leading
+report ID and boost once for any remaining nonzero byte. Still deliver
+releases and let the existing snapshot logic retry rejected reports.
+
+空键盘或媒体报告不再触发 CPU 和 GPU 提频，按键释放和失败重发
+保持原有顺序。本基线没有显示输入回调。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/board/erhai/keyboard/ErhaiKeyboard.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp b/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
+index 54c52db9..47b61f7d 100644
+--- a/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
++++ b/drivers/board/erhai/keyboard/ErhaiKeyboard.cpp
+@@ -547,8 +547,12 @@ void counts() {
+     }
+ }
+ bool deliverKey(const uint8_t *data,unsigned length) {
+-    sm8750_cpu_input_boost();
+-    sm8750_gpu_input_boost();
++    // Byte zero is the report ID even when every key has been released.
++    for(unsigned i=1;i<length;++i) if(data[i]) {
++        sm8750_cpu_input_boost();
++        sm8750_gpu_input_boost();
++        break;
++    }
+     auto *r=IOBufferMemoryDescriptor::withBytes(data,length,kIODirectionNone);
+     bool sent=r && devices[0]->handleReport(r)==kIOReturnSuccess;
+     if(sent) ++session.reports;

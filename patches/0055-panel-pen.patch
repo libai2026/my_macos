@@ -1,0 +1,32 @@
+From 2045d6c6efea32cdefa7fbe5e52dd16e838c1242 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:28:21 +0800
+Subject: [PATCH] panel-rate: keep the pen override while the panel mode is
+ unavailable
+
+A property notification can arrive mid-reconfiguration, before the
+built-in display or its current mode is available. Do not restore
+the permanent configuration just because that lookup failed while
+ErhaiPenInUse remains true. Keep release independent of the mode.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ userland/panel-rate/erhai-panel-rate.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/userland/panel-rate/erhai-panel-rate.c b/userland/panel-rate/erhai-panel-rate.c
+index 3940e4e0..723f1947 100644
+--- a/userland/panel-rate/erhai-panel-rate.c
++++ b/userland/panel-rate/erhai-panel-rate.c
+@@ -90,8 +90,9 @@ static void settled(CFRunLoopTimerRef timer, void *context)
+     CGDirectDisplayID panel;
+     CFStringRef displays = copyDisplays(&panel);
+     CGDisplayModeRef now = displays && panel ? CGDisplayCopyDisplayMode(panel) : NULL;
+-    if (now && penInUse()) {
+-        gLowered |= !isRate(now, 120) && setRate(panel, now, 120, kCGConfigureForAppOnly);
++    if (penInUse()) {
++        // The built-in display can be absent during reconfiguration while the pen is still in hand.
++        if (now) gLowered |= !isRate(now, 120) && setRate(panel, now, 120, kCGConfigureForAppOnly);
+     } else if (gLowered) {
+         gLowered = false;
+         CGRestorePermanentDisplayConfiguration();   // and once that has settled, here again

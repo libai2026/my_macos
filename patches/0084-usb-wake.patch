@@ -1,0 +1,35 @@
+From 2f7aca7dfed5f9f5b6f955967e6652620bdcbc9c Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:19:00 +0800
+Subject: [PATCH] usb: skip a queued wake after the device has already resumed
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+恢复线程释放锁时可能再次收到唤醒请求。消费时复核状态，避免重复
+初始化后误判失败。保留恢复失败后的后续唤醒及仍在等待的休眠请求。
+
+While the worker powers USB up without the sleep lock, another wake can
+queue before the state changes. Starting over once awake makes on() deny
+access and parks a working gadget. Recheck the state under the lock when
+taking the request. Leave a pending off or a wake after failure eligible.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+index 9f7b54b6..ebe02e73 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
+@@ -2023,7 +2023,8 @@ bool sleepStep()
+     IOLockLock(gSleepLock);
+     gSleepDone = seq;
+     IOLockWakeup(gSleepLock, &gSleepDone, false);
+-  } else if (ask == kAskOn) {
++  } else if (ask == kAskOn && gSleep.state() != SleepState::awake) {
++    // Another on can queue while the previous restore has dropped gSleepLock.
+     // Restore the device-owned hardware once per PM wake, before any device MMIO.
+     // The host-loan path has gRunning=false and is handled by setPowerState itself.
+     IOLockUnlock(gSleepLock);

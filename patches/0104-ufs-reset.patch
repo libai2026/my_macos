@@ -1,0 +1,164 @@
+From 1ec851c41a86fbb0686f1f2cac50cec8d2f7cfc5 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:26:06 +0000
+Subject: [PATCH] ufs: bound hostReset() flag polling by elapsed monotonic time
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+将设备查询和睡眠计入原有 1500 ms 轮询窗口，防止超时醒来后再发读命令。
+下游适配 #1235，内核和模型共用端口判断，保留已在途的清零结果。
+补测慢读、迟醒、拒绝和时钟回绕，完成初始化轮询修复。
+
+Adapt #1235 to the downstream reset port. Account for queries and sleep
+in the existing polling window, checking expiry before another read.
+Keep a successful in-flight clear per ufshcd_complete_dev_init and
+cover slow reads, delayed wake, refusal and clock wrap in the host model.
+
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/ufs/NativeUfs.cpp   |  1 +
+ drivers/soc/ufs/UfsReset.h      | 12 +++++---
+ drivers/soc/ufs/tests/reset.cpp | 54 +++++++++++++++++++++++++++++++--
+ 3 files changed, 61 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
+index 4762b209..2869dfcd 100644
+--- a/drivers/soc/ufs/NativeUfs.cpp
++++ b/drivers/soc/ufs/NativeUfs.cpp
+@@ -680,6 +680,7 @@ struct XnuResetPort {
+   void write32 (unsigned offset, uint32_t value) { hostWrite (offset, value); }
+   void delayUs (unsigned us) { IODelay (us); }
+   void sleepMs (unsigned ms) { IOSleep (ms); }
++  uint64_t nowUs () const { return hostMicros (mach_absolute_time ()); }
+   bool waitRegister (unsigned offset, uint32_t mask, uint32_t value, unsigned ms) { return hostWaitRegister (offset, mask, value, ms); }
+   // One UIC command: UCCS with a zero result, then `follow` (UPMS for a power mode change) with HCS.UPMCRS = PWR_LOCAL. 500 ms each:
+   // Linux UIC_CMD_TIMEOUT_DEFAULT.
+diff --git a/drivers/soc/ufs/UfsReset.h b/drivers/soc/ufs/UfsReset.h
+index df46f3a0..f7e38f0d 100644
+--- a/drivers/soc/ufs/UfsReset.h
++++ b/drivers/soc/ufs/UfsReset.h
+@@ -7,6 +7,7 @@
+ //
+ // Port:
+ //   uint32_t read32 (unsigned); void write32 (unsigned, uint32_t); void delayUs (unsigned); void sleepMs (unsigned);
++//   uint64_t nowUs ();                                      monotonic microseconds
+ //   bool waitRegister (unsigned offset, uint32_t mask, uint32_t value, unsigned ms);
+ //   bool uic (uint32_t command, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow, const char **why);
+ //   bool startQueue (const char **why);                     the request list again (RootQueue.h hostStartQueue)
+@@ -133,12 +134,15 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
+   *step = "fDeviceInit";
+   uint32_t flag = 0;
+   if (!p.query (0x06, 0x01, &flag)) { *why = "SET FLAG fDeviceInit refused"; return false; }
+-  for (unsigned ms = 0;; ++ms) {
++  // As in ufshcd_complete_dev_init, count query time and accept a clear from an already issued read.
++  constexpr uint64_t budgetUs = kDeviceInitMs * 1000;
++  const uint64_t start = p.nowUs ();
++  do {
+     if (!p.query (0x05, 0x01, &flag)) { *why = "READ FLAG fDeviceInit refused"; return false; }
+-    if (!flag) break;
+-    if (ms >= kDeviceInitMs) { *why = "fDeviceInit did not clear"; return false; }
++    if (!flag || p.nowUs () - start >= budgetUs) break;
+     p.sleepMs (1);
+-  }
++  } while (p.nowUs () - start < budgetUs);
++  if (flag) { *why = "fDeviceInit did not clear"; return false; }
+   *step = "device power mode";
+   uint32_t power = 0;
+   if (!p.query (0x03, 0x02, &power)) { *why = "bCurrentPowerMode refused"; return false; }
+diff --git a/drivers/soc/ufs/tests/reset.cpp b/drivers/soc/ufs/tests/reset.cpp
+index 6f74212d..723d0f41 100644
+--- a/drivers/soc/ufs/tests/reset.cpp
++++ b/drivers/soc/ufs/tests/reset.cpp
+@@ -19,6 +19,9 @@ struct Model {
+   unsigned startupFailures = 0;     // DME_LINKSTARTUP refusals before one succeeds
+   unsigned nopSilent = 0;           // NOP OUTs that go unanswered
+   unsigned deviceInitPolls = 2;     // READ FLAG fDeviceInit reads 1 this often
++  unsigned readFlagUs = 0, readFlags = 0, extraSleepUs = 0;
++  bool refuseRead = false;
++  uint64_t clockUs = 100000;
+   unsigned unitAttentions = 1;      // TEST UNIT READYs answered CHECK CONDITION
+   bool linked = false, queued = false;
+   unsigned failedCalls = 0;
+@@ -35,7 +38,8 @@ struct Model {
+     reg[o] = v;
+   }
+   void delayUs (unsigned) {}
+-  void sleepMs (unsigned) {}
++  uint64_t nowUs () const { return clockUs; }
++  void sleepMs (unsigned ms) { clockUs += ms * 1000 + extraSleepUs; }
+   bool waitRegister (unsigned o, uint32_t mask, uint32_t value, unsigned) { return (reg[o] & mask) == value; }
+   bool uic (uint32_t cmd, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow, const char **why)
+   {
+@@ -62,7 +66,13 @@ struct Model {
+   bool query (uint8_t op, uint8_t idn, uint32_t *v)
+   {
+     if (op == 0x06 && idn == 1) { log.push_back ("devinit"); return true; }
+-    if (op == 0x05 && idn == 1) { *v = deviceInitPolls ? (--deviceInitPolls, 1U) : 0U; return true; }
++    if (op == 0x05 && idn == 1) {
++      ++readFlags;
++      clockUs += readFlagUs;
++      if (refuseRead) return false;
++      *v = deviceInitPolls ? (--deviceInitPolls, 1U) : 0U;
++      return true;
++    }
+     if (op == 0x03 && idn == 2) { *v = 0x11; return true; }
+     return false;
+   }
+@@ -103,6 +113,45 @@ void testOrderAndRestore ()
+   assert (m.log == want);
+ }
+ 
++void checkDeviceInit (unsigned setReads, unsigned readUs, bool success, unsigned reads, uint64_t elapsedUs,
++                      unsigned extraSleepUs = 0, uint64_t start = 0)
++{
++  Model m = booted ();
++  const Snapshot s = take (m);
++  m.deviceInitPolls = setReads;
++  m.readFlagUs = readUs;
++  m.extraSleepUs = extraSleepUs;
++  m.clockUs = start;
++  const char *step = "", *why = "";
++  bool stopped = false;
++  assert (hostReset (m, s, &step, &why, &stopped) == success && stopped);
++  assert (m.readFlags == reads && m.nowUs () - start == elapsedUs);
++  if (!success) assert (std::string (step) == "fDeviceInit" && std::string (why) == "fDeviceInit did not clear");
++}
++
++void testDeviceInit ()
++{
++  constexpr uint64_t budgetUs = kDeviceInitMs * 1000;
++  checkDeviceInit (2, 0, true, 3, 2000, 0, UINT64_MAX - 1000);
++  // The flag stays set through expiry at the end of a sleep, then at the end of a read.
++  checkDeviceInit (500, 2000, false, 500, budgetUs);
++  checkDeviceInit (79, 18000, false, 79, budgetUs);
++  // A successful read already in flight at expiry ends polling, even if it completes late.
++  checkDeviceInit (78, 18000, true, 79, budgetUs);
++  checkDeviceInit (78, 18001, true, 79, budgetUs + 79);
++  // A short remainder or a delayed wake must not start another read.
++  checkDeviceInit (999, 502, false, 999, budgetUs + 498);
++  checkDeviceInit (500, 1000, false, 500, budgetUs + 500, 1001);
++
++  Model m = booted ();
++  const Snapshot s = take (m);
++  m.refuseRead = true;
++  const char *step = "", *why = "";
++  bool stopped = false;
++  assert (!hostReset (m, s, &step, &why, &stopped) && stopped && m.readFlags == 1);
++  assert (std::string (step) == "fDeviceInit" && std::string (why) == "READ FLAG fDeviceInit refused");
++}
++
+ void testFailures ()
+ {
+   {
+@@ -169,6 +218,7 @@ void testLinkRestore ()
+ int main ()
+ {
+   testOrderAndRestore ();
++  testDeviceInit ();
+   testFailures ();
+   testAttempts ();
+   testLinkRestore ();

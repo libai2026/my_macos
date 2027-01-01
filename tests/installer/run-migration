@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Test the replacement installer separately. The normal build still uses the pinned submodule.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+candidate=7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
+if ! git -C upstream cat-file -e "$candidate^{commit}" 2>/dev/null; then
+    git -C upstream fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$candidate"
+fi
+root=$PWD
+work=$(mktemp -d)
+cleanup() {
+    if [[ -f "$work/release/.git" ]]; then
+        git -C "$root/upstream" worktree remove --force "$work/release"
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# Both migration trees use the same original-image checks after their GPT guards.
+check_android_originals() (
+    local tree=$1
+    cd "$tree"
+    python3 tests/installer/test_install.py -v \
+        Acceptance.test_restore_requires_whole_live_partition_lengths_and_stock_records \
+        Acceptance.test_non_original_archives_are_refused_at_capture_and_restore \
+        Acceptance.test_restore_and_readonly_restore \
+        Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+        Acceptance.test_install_with_host_android_backup \
+        Acceptance.test_rerun_after_parking_refuses_installer_or_stage0_as_android \
+        Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_restore_refuses_a_short_original_even_when_the_record_agrees \
+        TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+        TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+        TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+    python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+)
+
+# Compare the unmodified release with the fully patched build in separate interpreters.
+release=f54fbf6c57a8a744725562eb211d82712d6c9869
+if ! git -C upstream cat-file -e "$release^{commit}" 2>/dev/null; then
+    git -C upstream fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$release"
+fi
+tests/installer/check-patch-queue "$release"
+git -C upstream worktree add --quiet --detach "$work/release" "$release"
+test "$(cat "$work/release/VERSION")" = 1.2.0
+echo "Installer release: $release"
+python3 tests/installer/compare-backups.py "$work/release" -v
+python3 tests/installer/compare-gpt.py "$work/release" release -v
+echo "Downstream GPT write boundary"
+python3 tests/installer/compare-gpt.py upstream downstream -v
+
+echo "Guarded installer v1.2.0"
+apply_candidate() {
+    git -C "$work/release" -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+        am --whitespace=error "$root/tests/installer/$1"
+}
+apply_candidate v1.2.0/0021-0025-installer-guards.patch
+python3 tests/installer/compare-gpt.py "$work/release" candidate -v
+python3 tests/installer/compare-backups.py "$work/release" -v
+(
+    cd "$work/release"
+    python3 tools/pr-check --base "$release" --pr-body "$root/docs/installer-1.2.0-guards.md"
+)
+echo "Guarded installer v1.2.0 with downstream 0026"
+apply_candidate v1.1.0/0026-android-originals.patch
+check_android_originals "$work/release"
+
+(
+    cd "$work/release"
+    review="$root/docs/installer-1.2.0-resume.md"
+    echo "Guarded installer v1.2.0 with downstream 0027-0028"
+    apply_candidate v1.2.0/0027-0028-boot-inputs.patch
+    python3 tools/pr-check --base HEAD^ --pr-body "$review"
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_damaged_original_stops_before_returning_boot_and_moving_the_esp \
+        TabletFlows.test_recheck_gpt_before_returning_android_boot_to_its_partition \
+        TabletFlows.test_moving_esp_checks_the_raw_android_return_even_for_standalone \
+        TabletFlows.test_cut_first_backup_can_be_rebuilt_from_the_linux_switch_archive
+    echo "Guarded installer v1.2.0 with downstream 0029"
+    apply_candidate v1.2.0/0029-esp-resume.patch
+    python3 tools/pr-check --base HEAD^ --pr-body "$review" --no-tests
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_in_place_install_keeps_recovered_files_through_both_cleanups \
+        TabletFlows.test_bad_tablet_journal_cannot_restart_or_skip_writes \
+        TabletFlows.test_before_format_restart_checks_the_end_and_mapping_of_the_esp \
+        TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+        TabletFlows.test_unmount_error_does_not_mean_a_missing_esp \
+        TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+        TabletFlows.test_an_installation_stopped_between_the_gpt_and_the_backup_still_has_androids_boot
+
+    # 0030 and 0031 apply unchanged. Run their focused tests before adding identity checks.
+    echo "Guarded installer v1.2.0 with downstream 0030"
+    apply_candidate v1.1.0/0030-host-resume-inputs.patch
+    python3 tests/installer/test_install.py -v \
+        Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions \
+        Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents
+    python3 tests/installer/test_tablet.py -v TabletFlows.test_resume_rechecks_slot_and_auxiliary_images_before_erase
+    echo "Guarded installer v1.2.0 with downstream 0031"
+    apply_candidate v1.1.0/0031-host-resume-progress.patch
+    python3 tests/installer/test_install.py -v \
+        Acceptance.test_changed_installer_is_recorded_only_after_recovery_readback \
+        Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+        Acceptance.test_resume_needs_the_parked_installer_before_trial \
+        Acceptance.test_resume_rechecks_parked_boot_if_another_trial_is_needed
+    python3 tools/pr-check --base HEAD~2 --pr-body "$review" --no-tests
+    echo "Guarded installer v1.2.0 with downstream 0032"
+    apply_candidate v1.2.0/0032-retained-identity.patch
+    python3 tools/pr-check --base HEAD^ --pr-body "$review"
+    python3 tests/installer/test_install.py -v \
+        Acceptance.test_keeping_resume_needs_the_retained_identity_until_written \
+        Acceptance.test_keeping_install_never_regenerates_identity_during_writeback
+    python3 tests/installer/test_tablet.py -v \
+        TabletFlows.test_reinstall_needs_saved_identity_before_resuming_esp_files \
+        TabletFlows.test_completed_reinstall_needs_saved_identity_only_for_reassembly \
+        TabletFlows.test_reinstall_lost_ram_identity_stops_before_cleanup
+    python3 "$root/tests/installer/compare-backups.py" "$work/release" -v
+)
+
+tree=$work/upstream
+mkdir -p "$tree" "$work/tests/installer"
+git -C upstream archive "$candidate" | tar -x -C "$tree"
+test "$(cat "$tree/VERSION")" = 1.1.0
+echo "Installer candidate: $candidate"
+python3 tests/installer/compare-backups.py "$tree" -v
+cd "$tree"
+python3 tests/installer/test_slots.py -v
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_install_refuses_an_android_that_would_not_start_afterwards \
+    Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes \
+    Acceptance.test_stock_backup_sync_failure_stops_before_writes \
+    Acceptance.test_update_refuses_an_unfinished_boot_a_without_this_tablets_backup \
+    Acceptance.test_model_from_gpt_checked_against_project_id_and_bundle \
+    Acceptance.test_256gb_and_custom_android_linux_allocations
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_a_backup_cut_short_is_made_again \
+    TabletFlows.test_android_installed_again_gets_a_new_backup \
+    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+
+# Exercise the proposed GPT guard without applying it to the build tree.
+echo "Installer candidate with downstream 0021"
+git init -q
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0021-recovery-gpt.patch"
+cp "$root/tests/installer/test_opd2409_restore.py" "$work/tests/installer/"
+sgdisk --version
+python3 "$work/tests/installer/test_opd2409_restore.py" -v GptInterruption
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_restore_and_readonly_restore
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_checks_the_saved_disk_before_boot \
+    TabletFlows.test_restore_stops_on_mixed_diagnostics_before_and_after_the_table \
+    TabletFlows.test_restore_android_asks_what_the_android_there_now_needs \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again
+
+echo "Installer candidate with downstream 0022"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0022-restore-targets.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_checks_both_kernel_targets_before_either_discard \
+    TabletFlows.test_discard_ignores_duplicate_labels_on_an_external_disk \
+    TabletFlows.test_install_and_resume_recheck_linux_before_discard \
+    TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others
+
+echo "Installer candidate with downstream 0023"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0023-install-preflight.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp \
+    TabletFlows.test_resume_checks_gpt_before_using_saved_state \
+    SelfUpdate.test_failed_constructor_cannot_flush_with_a_previous_installer \
+    Protocol.test_server_with_owned_work_flushes_log_and_cleans_probe \
+    Protocol.test_an_error_shows_the_step_and_retry_carries_on \
+    SelfUpdate.test_an_old_log_does_not_describe_a_new_failure
+
+echo "Installer candidate with downstream 0025"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0025-recovery-reconnect.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+    Acceptance.test_restore_and_readonly_restore \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_restore_android_of_slot_b_leaves_its_boot_partitions \
+    TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again \
+    TabletFlows.test_restore_stops_on_mixed_diagnostics_before_and_after_the_table \
+    TabletFlows.test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp \
+    TabletFlows.test_restore_checks_both_kernel_targets_before_either_discard
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+
+echo "Installer candidate with downstream 0026"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0026-android-originals.patch"
+check_android_originals "$tree"
+
+echo "Installer candidate with downstream 0027"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0027-retained-originals.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_first_backup_is_checked_before_install_or_reinstall \
+    TabletFlows.test_resume_checks_originals_before_any_saved_progress_or_erase \
+    TabletFlows.test_only_interrupted_update_needs_the_originals \
+    TabletFlows.test_reinstall_can_repeat_a_cut_first_backup_without_originals \
+    TabletFlows.test_a_backup_cut_short_is_made_again \
+    TabletFlows.test_android_installed_again_gets_a_new_backup \
+    TabletFlows.test_a_later_installation_keeps_the_first_backup \
+    TabletFlows.test_reinstall_macos_from_computer_linux_layout_without_esp_backup \
+    TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
+    TabletFlows.test_the_bootloader_partitions_are_kept_with_the_backup \
+    TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
+    SelfUpdate.test_an_old_log_does_not_describe_a_new_failure
+
+echo "Installer candidate with downstream 0028"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0028-boot-inputs.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_resume_rechecks_slot_and_auxiliary_images_before_erase \
+    TabletFlows.test_interrupted_update_rechecks_live_auxiliary_images \
+    TabletFlows.test_install_checks_board_capacity_and_selected_kernel_before_partitioning \
+    TabletFlows.test_cut_standalone_boot_checks_the_saved_version_source_before_install \
+    TabletFlows.test_missing_original_does_not_turn_a_standalone_boot_into_android \
+    TabletFlows.test_reinstall_can_repeat_a_cut_first_backup_without_originals \
+    TabletFlows.test_resume_checks_originals_before_any_saved_progress_or_erase \
+    TabletFlows.test_only_interrupted_update_needs_the_originals \
+    TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
+    TabletFlows.test_reinstall_macos_from_computer_linux_layout_without_esp_backup \
+    TabletFlows.test_bad_stock_boot_footer_stops_before_partitioning \
+    TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+    TabletFlows.test_a_stop_after_every_write_resumes \
+    TabletFlows.test_a_stopped_reinstall_of_macos_carries_on
+python3 tests/boot/test_boot_compose.py -v \
+    Compose.test_a_hooked_image_is_kept_only_when_hooking_it_again_changes_nothing \
+    Compose.test_v2_boot_and_avb_seal_round_trip
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v
+
+echo "Installer candidate with downstream 0029"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0029-esp-resume.patch"
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_bad_tablet_journal_cannot_restart_or_skip_writes \
+    TabletFlows.test_completed_boot_and_repeated_region_change \
+    TabletFlows.test_unmount_error_does_not_mean_a_missing_esp \
+    TabletFlows.test_before_format_restart_checks_the_end_and_mapping_of_the_esp \
+    TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+    TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+    TabletFlows.test_the_fat_is_repaired_once_before_the_first_write \
+    TabletFlows.test_a_stop_after_every_write_resumes \
+    TabletFlows.test_a_stopped_reinstall_of_macos_carries_on \
+    TabletFlows.test_another_layout_stopped_before_its_esp_can_still_go_back \
+    TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
+    TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others \
+    TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on \
+    TabletFlows.test_a_stop_before_the_mark_resumes_with_it \
+    TabletFlows.test_an_esp_that_turns_read_only_says_why \
+    TabletFlows.test_resume_checks_gpt_before_using_saved_state \
+    TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
+    Protocol.test_resume_after_assemble_completed_when_esp_files_fail
+
+echo "Installer candidate with downstream 0030"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0030-host-resume-inputs.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions \
+    Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents \
+    Acceptance.test_resume_a_keeping_installation \
+    Acceptance.test_resume_rejects_changed_table_and_bundle \
+    Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+    Acceptance.test_restore_rechecks_the_plan_after_boot_reconnect \
+    Acceptance.test_restore_and_readonly_restore \
+    Acceptance.test_256gb_and_custom_android_linux_allocations \
+    Acceptance.test_install_refuses_an_android_that_would_not_start_afterwards
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_resume_rechecks_slot_and_auxiliary_images_before_erase
+
+echo "Installer candidate with downstream 0031"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0031-host-resume-progress.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_changed_installer_is_recorded_only_after_recovery_readback \
+    Acceptance.test_resume_uses_this_installs_parked_image \
+    Acceptance.test_resume_requires_the_mode_saved_with_the_table \
+    Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+    Acceptance.test_resume_needs_the_parked_installer_before_trial \
+    Acceptance.test_resume_rechecks_parked_boot_if_another_trial_is_needed \
+    Acceptance.test_trial_boot_failure_and_readback_mismatch_protect_boot_a \
+    Acceptance.test_update_boot_a_rollback_and_readback_failure \
+    Acceptance.test_parked_installer_carries_the_boot_version_abl_reads \
+    Acceptance.test_resume_reruns_trial_boot_when_boot_target_changes \
+    Acceptance.test_reset_and_resume_at_each_post_gpt_operation \
+    Acceptance.test_next_boot_install_resume_preview_and_validation \
+    Acceptance.test_resume_a_keeping_installation \
+    Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions
+
+echo "Installer candidate with downstream 0032"
+git apply --whitespace=error "$root/tests/installer/v1.1.0/0032-retained-identity.patch"
+python3 tests/installer/test_install.py -v \
+    Acceptance.test_keeping_resume_needs_the_retained_identity_until_written \
+    Acceptance.test_keeping_install_never_regenerates_identity_during_writeback \
+    Acceptance.test_resume_a_keeping_installation \
+    Acceptance.test_keeping_android_and_linux_keeps_the_identity_or_refuses \
+    Acceptance.test_install_keeping_android_and_linux \
+    Acceptance.test_each_installation_generates_its_identity \
+    Acceptance.test_install_reuses_valid_work_identity \
+    Acceptance.test_install_rejects_invalid_work_identity \
+    Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+    Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions
+python3 tests/installer/test_tablet.py -v \
+    TabletFlows.test_reinstall_needs_saved_identity_before_resuming_esp_files \
+    TabletFlows.test_completed_reinstall_needs_saved_identity_only_for_reassembly \
+    TabletFlows.test_reinstall_lost_ram_identity_stops_before_cleanup \
+    TabletFlows.test_a_stopped_reinstall_of_macos_carries_on \
+    TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
+    TabletFlows.test_reinstall_macos_without_a_new_sensor_pack_keeps_the_one_there \
+    Protocol.test_resume_after_assemble_completed_when_esp_files_fail \
+    TabletFlows.test_reinstall_can_repeat_a_cut_first_backup_without_originals \
+    TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on
+python3 "$root/tests/installer/compare-backups.py" "$tree" -v

@@ -21,9 +21,103 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  thermal-snapshot:
+    # The shell fixtures use system plutil and awk. Compile the macOS callers without launching them.
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Check synthetic thermal snapshots and standby intervals on macOS
+        run: |
+          python3 tests/test_thermal.py -v
+          python3 tests/test_cpu_residency.py -v
+          python3 tests/test_screen_off.py -v
+      - name: Compare synthetic GPU counters with macOS awk
+        run: python3 tests/test_gpu_sample.py -v
+      - name: Cross-check panel intervals against the native frame trace analyzer
+        run: python3 tests/test_gpu_deadlines.py -v
+      - name: Build the Wi-Fi supplicant and run its offline self-test
+        working-directory: upstream
+        run: |
+          git apply ../patches/0092-wifi-wait.patch
+          src=userland/wifi-services/sm8750-wifi-supplicant/sm8750-wifi-supplicant.c
+          xcrun clang -target arm64-apple-macos14.0 -O2 -Wall -Wextra -Werror -c "$src" -o "$RUNNER_TEMP/supplicant.o"
+          xcrun clang -O2 -Wall -Wextra -Werror "$src" -o "$RUNNER_TEMP/supplicant"
+          "$RUNNER_TEMP/supplicant" --self-test
+      - name: Extract the original v1.0.0 decoder and cover controls
+        working-directory: upstream
+        run: |
+          old=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+          git fetch --no-tags --depth=1 https://github.com/yzddmr6/onepluspad-2pro-macos.git "$old"
+          test "$(git rev-parse FETCH_HEAD)" = "$old"
+          mkdir "$RUNNER_TEMP/control"
+          git archive "$old" drivers/soc/video userland/cover | tar -x -C "$RUNNER_TEMP/control"
+      - name: Check decoder allocations with native CoreVideo before and after the prefix reservation
+        working-directory: upstream
+        run: |
+          video=drivers/soc/video
+          python3 "$video/video-pin.py" boards/erhai/board.toml pins/vendor-firmware.lock.toml "$RUNNER_TEMP/ErhaiVideoBoard.h"
+          measure_surface() {
+            xcrun clang++ -std=c++17 -DEXPECT_PREFIX="$1" -I"$RUNNER_TEMP" -I"$2" -I"$2/vt" \
+              -framework CoreFoundation -framework CoreVideo -framework IOSurface \
+              ../tests/video/corevideo.cpp -o "$RUNNER_TEMP/video-surface"
+            "$RUNNER_TEMP/video-surface"
+          }
+          measure_surface 0 "$RUNNER_TEMP/control/$video"
+          measure_surface 1 "$video"
+      - name: Replay cover scan expiry before and after the fix without Bluetooth
+        working-directory: upstream
+        run: |
+          replay_cover() {
+            xcrun clang -fobjc-arc -fblocks -framework Foundation -framework CoreBluetooth -framework IOKit \
+              -I"$2" -DEXPECT_OLD="$1" ../tests/cover-scan.m -o "$RUNNER_TEMP/cover"
+            "$RUNNER_TEMP/cover"
+          }
+          replay_cover 1 "$RUNNER_TEMP/control/userland/cover"
+          replay_cover 0 userland/cover
+      - name: Replay pen notifications during display reconfiguration without changing display settings
+        working-directory: upstream
+        run: |
+          replay_panel() {
+            xcrun clang -std=c11 -framework CoreFoundation -framework CoreGraphics -framework ColorSync -framework IOKit \
+              -Iuserland/panel-rate -DEXPECT_OLD="$1" ../tests/panel-pen.c -o "$RUNNER_TEMP/panel-pen"
+            "$RUNNER_TEMP/panel-pen"
+          }
+          replay_panel 1
+          git apply ../patches/0055-panel-pen.patch
+          replay_panel 0
+      - name: Compile the battery telemetry, pen, panel and cover callbacks for arm64e
+        working-directory: upstream
+        run: |
+          git apply ../patches/0042-bench-temperature.patch
+          flags=(-target arm64e-apple-macos14.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -O2 -Wall -Wextra -Werror)
+          xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/bench/erhai-bench.c -o "$RUNNER_TEMP/bench.o"
+          xcrun clang "${flags[@]}" -std=c11 -D_DARWIN_C_SOURCE -c userland/panel-rate/erhai-panel-rate.c -o "$RUNNER_TEMP/panel-rate.o"
+          xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/stylus/ErhaiPen.m -o "$RUNNER_TEMP/pen.o"
+          xcrun clang "${flags[@]}" -fobjc-arc -fblocks -c userland/cover/erhai-cover.m -o "$RUNNER_TEMP/cover.o"
+      - name: Compile the UFS submission path and MPIDR read for arm64e
+        run: |
+          git -C upstream apply --include=drivers/soc/ufs/NativeUfs.cpp --include=drivers/soc/ufs/UfsCpuQos.h \
+            "$GITHUB_WORKSPACE/patches/0088-storage-boost.patch"
+          tests/power/compile-storage
+      - name: Compile the screen keyboard agent without launching it
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          import os, runpy, subprocess
+          build = runpy.run_path('userland/osk/build.py')
+          subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-macos14.0',
+                          '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
+                          '-Idrivers/common/include', f'-DTOUCH_KEYBOARD_ID="{build["IDENTIFIER"]}"',
+                          f'-DTOUCH_KEYBOARD_PRODUCT="{build["NAME"]}"', f'-DTOUCH_KEYBOARD_APP="/{build["APP"]}"',
+                          '-c', 'userland/osk/erhai-osk.m', '-o', os.environ['RUNNER_TEMP'] + '/osk.o'], check=True)
+          PY
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
     steps:
@@ -41,6 +135,15 @@ jobs:
           mode=$(scripts/ci-scope "$GITHUB_EVENT_NAME" "$MODE" "$BEFORE")
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "Selected mode: $mode" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test upstream power source events before applying the USB policy
+        working-directory: upstream
+        run: &power-source |
+          power=drivers/soc/power
+          python3 "$power/compile.py" --header boards/erhai/board.toml "$RUNNER_TEMP/ErhaiPowerBoard.h"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$power/tests/power-source" -I"$RUNNER_TEMP" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" \
+            "$power/tests/power-source/power_source.cpp" -o "$RUNNER_TEMP/power-source"
+          "$RUNNER_TEMP/power-source"
       - name: Apply local source patches
         run: scripts/apply-patches
       - name: Test project scripts and the 256 GB layout
@@ -53,21 +156,105 @@ jobs:
       - name: Check backup GPT, cache invalidation and tablet workspace
         working-directory: upstream
         run: |
-          python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse
+          python3 tests/image/test_system_update.py -v
+          python3 tests/image/test_tablet_assembly.py -v StoreCommit PartitionTableEnd Workspace ScratchReuse MemberDownload
           python3 tests/build/test_build_cache.py -v \
             ScopedKeysAndInputVerificationTest.test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity
-      - name: Test power source events with ASan and UBSan
+      - name: Test downstream USB-only reset and repeated telemetry loss
         working-directory: upstream
-        run: |
-          power=drivers/soc/power
-          python3 "$power/compile.py" --header boards/erhai/board.toml "$RUNNER_TEMP/ErhaiPowerBoard.h"
-          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I"$power/tests/power-source" -I"$RUNNER_TEMP" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power" \
-            "$power/tests/power-source/power_source.cpp" -o "$RUNNER_TEMP/power-source"
-          "$RUNNER_TEMP/power-source"
+        run: *power-source
       - name: Compile and test the memory map against synthetic 12 GB input
         run: python3 upstream/tests/boot/test_dynamic_memory.py -v
-      - name: Check Bluetooth, USB and kernel sleep policies with host fixtures
+      - &fetch-turnipmetal
+        name: Fetch the pinned TurnipMetal host fixtures for GPU and display tests
+        working-directory: upstream
+        run: |
+          pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/turnipmetal.lock.toml","rb"))["source"]["commit"])')
+          [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          src="$RUNNER_TEMP/TurnipMetal"
+          git init -q "$src"
+          git -C "$src" fetch --no-tags --depth=1 https://github.com/yzddmr6/TurnipMetal.git "$pin"
+          git -C "$src" checkout -q --detach "$pin"
+          test "$(git -C "$src" rev-parse HEAD)" = "$pin"
+          # TurnipMetal PR #20 only affects the host scheduler. Recheck on pin changes.
+          test "$pin" = 20f51840c8c2849e208c6e60def9065c5ec51d14
+          git -C "$src" apply --index "$GITHUB_WORKSPACE/tests/gpu/turnipmetal-0020.patch"
+          git -C "$src" diff --cached --check
+          git -C "$src" diff --cached --name-only | diff -u <(printf '%s\n' \
+            tests/kernel/{HostSched.cpp,HostSched.h,sparse-memory.cpp}) -
+          test "$(TURNIPMETAL_DIR="$src" tools/build-support/turnipmetal.py "$RUNNER_TEMP")" = "$src"
+          echo "TURNIPMETAL_DIR=$src" >> "$GITHUB_ENV"
+      - name: Verify that GPU host callbacks finish before manual control returns
+        run: tests/gpu/run-handoff
+      - &install-test-tools
+        name: Install FAT and partition tools for sensor and installer fixtures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mtools gdisk
+      - name: Distinguish held decoder replies from native IRQ timeouts
+        run: tests/video/run-decoder
+      - name: Replay guest reply deadlines and resident video power callbacks
+        run: tests/video/run-waits
+      - name: Replay runtime IRQ requests and GX access refusals
+        run: tests/gpu/run-irq
+      - name: Replay USB device wake requests during hardware restore
+        run: tests/usb/run-sleep
+      - name: Replay Bluetooth worker decisions with queued replies and a parked RX tail
+        run: tests/bluetooth/run-worker
+      - name: Replay video cadence and the transition to animation under ASan and UBSan
+        run: tests/gpu/run-video
+      - name: Compile-check the S10 service binding with the macOS host fixtures
+        working-directory: upstream
+        run: |
+          a=drivers/soc/gpu/Sm8750Gpu/adreno830
+          t="$TURNIPMETAL_DIR"
+          inc="$RUNNER_TEMP/a830-start-include"
+          mkdir -p "$inc/IOKit" "$inc/libkern/c++" "$inc/kern"
+          for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h kern/task.h; do
+            echo '#include "GpuHost.h"' > "$inc/$h"
+          done
+          echo '#include "Adreno830HostClock.h"' > "$inc/kern/clock.h"
+          c++ -std=c++23 -DGPU_HOST_TEST -DADRENO830_MACOS -fsyntax-only \
+            -I"$inc" -I"$a/tests" -I"$t/tests/kernel" -I"$t" -I"$t/kernel" -I"$t/kernel/ArmSmmu4K" \
+            -Idrivers/soc/gpu -I"$a" -I"$a/../kits/AdrenoPM4" -Idrivers/common/{include,scm,rpmh} \
+            -I"$a/platform/sm8750" -Idrivers/board/erhai/gpu "$a/Adreno830Start.cpp"
+      - name: Test Adreno 830 power transitions and fault logging with ASan and UBSan
+        working-directory: upstream
+        run: |
+          python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py \
+            --turnipmetal "$TURNIPMETAL_DIR" --macos --out "$RUNNER_TEMP/a830-power" test_a830powerstate test_a830smmu
+      - name: Compare DisplayID parsing and external modes after hotplug
+        run: tests/display/run-displayid
+      - name: Replay panel rate changes and four colour units
+        run: tests/display/run-panel-color
+      - name: Check display startup contention and platform wait limits
+        run: tests/display/run-mmcx
+      - name: Compare desktop and application ring reads against v1.0.1
+        run: tests/gpu/run-ring-reads
+      - name: Pair fast-channel CPU feedback and targets under scheduler updates
+        run: tests/power/run-feedback
+      - name: Replay UFS submissions across CPU clusters and hold transitions
+        run: tests/power/run-storage
+      - name: Replay charge holds, USB notifications and SUPERVOOC retry timers
+        run: tests/power/run-charge
+      - name: Check keyboard and media boost requests across HID retries
+        run: tests/keyboard/run-boost
+      - name: Replay overlapping UFS and fast-charge CPU idle constraints
+        run: tests/power/run-idle
+      - name: Replay simultaneous Wi-Fi status and diagnostic logging decisions
+        run: tests/power/run-wifi-logs
+      - name: Replay Wi-Fi waits, queued link changes and port failures
+        run: tests/power/run-wifi-wait
+      - name: Replay Wi-Fi peer receipts and partial AWDL queue submissions
+        run: tests/wifi/run-host
+      - name: Check first and last CPU idle latency holds around nested SCM calls
+        working-directory: upstream
+        run: |
+          headers=drivers/common/include
+          c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I"$headers" "$headers/tests/scm_lock_host.cpp" -o "$RUNNER_TEMP/scm-lock"
+          "$RUNNER_TEMP/scm-lock"
+      - name: Check display, peripheral idle, wake sources and thermal policies with host fixtures
         working-directory: upstream
         shell: python
         run: |
@@ -76,8 +263,21 @@ jobs:
 
           suite = tomllib.loads(Path('tests/host-tests.toml').read_text())['test']
           tests = {case['name']: case for case in suite}
-          for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-sleep',
-                       'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics'):
+          for name in ('bluetooth-host', 'bluetooth-sleep-resume', 'usb-idle', 'usb-sleep',
+                       'usb-host-session', 'usb-host-lpm-ucsi', 'usb-host-port-notification',
+                       'audio-playback', 'audio-recovery',
+                       'wifi-pcie-sleep', 'ufs-sleep-clocks', 'ufs-async-queue', 'ufs-auto-hibern8',
+                       'pump-cpu-hold', 'power-charge', 'kernel-ipcc-s2idle',
+                       'kernel-pdc-wake', 'kernel-rpmh-cache',
+                       'kernel-cpuidle-level', 'kernel-pm-wake-cancel', 'sleep-forensics',
+                       'touch-keyboard-hall', 'touch-wake', 'touch-display-sync',
+                       'thermal-channels', 'thermal-envelope-governor', 'sm8750-policy',
+                       'gpu-opp-policy', 'gpu-idle', 'gpu-ceiling', 'video-irq', 'power-pen-link',
+                       'erhai-pen-charger', 'thermald-notify-map', 'display',
+                       'keyboard-layout', 'keyboard-native-trackpad', 'keyboard-cover-state',
+                       'touch-stylus', 'touch-pen-events', 'pen-session', 'osk-policy', 'erhai-backlight',
+                       'dp-d0', 'dp-d6-handoff', 'dp-edid-aux-stress', 'video-encode', 'video-zerocopy',
+                       'wifi-datapath', 'wifi-awdl-abi', 'wifi-airlink'):
               print(f'Running {name}', flush=True)
               with tempfile.TemporaryDirectory() as out:
                   subprocess.run(['bash', '-euo', 'pipefail', '-c', tests[name]['run']],
@@ -86,39 +286,188 @@ jobs:
         working-directory: upstream
         run: |
           python3 tests/boot/test_boot_compose.py -v
+          python3 tests/installer/test_erhai_net.py -v
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
+      - name: Install the Stage 0 host test tools for the installer migration
+        run: |
+          sudo apt-get install -y --no-install-recommends clang llvm
+          clang --version
+          llvm-objdump --version
+          llvm-objcopy --version
+      - name: Test v1.2.0 installer guards and replay v1.1.0 backup and slot migration
+        run: tests/installer/run-migration
       - name: Exercise updates, insufficient space and recovery with fake partitions
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends mtools
+          python3 tests/installer/test_opd2409_restore.py -v
+          python3 upstream/tests/installer/test_boot_slot.py -v
+          python3 upstream/tests/installer/test_transport.py -v \
+            TransportTest.test_serial_roundtrip_and_exit_status \
+            TransportTest.test_installer_port_is_chosen_by_tablet_serial \
+            TransportTest.test_fastboot_executable_records_exact_argv
           python3 upstream/tests/installer/test_tablet.py -v \
             Protocol BootRollback SelfUpdate ProgressRate \
+            TabletFlows.test_started_from_menu_without_prjname_falls_back_to_gpt \
+            TabletFlows.test_bad_stock_boot_footer_stops_before_partitioning \
+            TabletFlows.test_restore_android_refuses_a_backup_from_before_an_android_update \
             TabletFlows.test_opd2409_checks_the_environment_before_the_first_write \
+            TabletFlows.test_opd2409_archive_failure_keeps_stock_data \
+            TabletFlows.test_archive_retry_rechecks_ram_and_hands_verified_files_to_assembly \
+            TabletFlows.test_archives_required_until_userdata_erase_is_recorded \
             TabletFlows.test_environment_retry_keeps_partial_bytes_in_this_session \
             TabletFlows.test_environment_preflight_preserves_interrupted_esp_and_log \
             TabletFlows.test_resume_reuses_the_checked_environment_without_rewriting_it \
             TabletFlows.test_the_network_is_done_with_before_the_first_thing_a_lost_one_would_waste \
             TabletFlows.test_install_writes_as_the_host_route_with_the_documented_differences \
+            TabletFlows.test_unreadable_esp_after_installing_over_linux_is_not_reformatted \
+            TabletFlows.test_the_fat_is_repaired_once_before_the_first_write \
+            TabletFlows.test_an_esp_that_turns_read_only_says_why \
+            TabletFlows.test_esp_checks_writable_mount_before_use_and_after_sync \
+            TabletFlows.test_a_full_install_keeps_the_tablets_debug_channel \
+            TabletFlows.test_another_region_stopped_in_the_assembly_assembles_again \
+            TabletFlows.test_a_stopped_installation_gets_the_account_set_when_it_goes_on \
+            TabletFlows.test_failed_store_readback_leaves_assembly_pending \
             TabletFlows.test_a_stop_after_every_write_resumes \
             TabletFlows.test_a_power_cut_while_boot_a_is_written_carries_on \
             TabletFlows.test_update_rehooks_boot_a_with_the_installer_boot_version \
             TabletFlows.test_a_stop_before_the_mark_resumes_with_it \
             TabletFlows.test_another_layout_stopped_before_its_esp_can_still_go_back \
             TabletFlows.test_a_stopped_installation_goes_on_with_its_sizes_or_starts_over_with_others \
+            TabletFlows.test_a_later_installation_keeps_the_first_backup \
+            TabletFlows.test_install_checks_the_selected_switch_archive \
+            TabletFlows.test_reinstall_checks_first_backup_before_writing \
+            TabletFlows.test_reinstall_macos_from_computer_linux_layout_without_esp_backup \
+            TabletFlows.test_a_stopped_reinstall_of_macos_carries_on \
+            TabletFlows.test_restore_android_writes_the_triplet_before_the_table \
+            TabletFlows.test_restore_android_goes_back_to_the_table_before_the_first_installation \
+            TabletFlows.test_restore_android_stopped_after_the_triplet_runs_again \
             TabletFlows.test_reinstall_macos_keeps_android_linux_identity_and_backup \
             TabletFlows.test_update_writes_the_esp_files_and_keeps_boot_a_and_the_system \
             TabletFlows.test_update_from_computer_without_esp_installer_dir_creates_it \
             TabletFlows.test_an_update_without_room_for_another_macos_writes_nothing \
+            TabletFlows.test_update_closes_the_beside_disk_after_its_last_read_or_failure \
             TabletFlows.test_an_update_to_another_macos_goes_on_after_a_cut
           python3 upstream/tests/installer/test_install.py -v \
+            ReadMacos.test_reads_in_pieces_and_asks_again_for_a_damaged_one \
+            Acceptance.test_fastbootd_takes_precedence_over_slot_and_unlock_advice \
+            Acceptance.test_a_damaged_partition_table_leaves_the_tablet_running \
             Acceptance.test_installer_pack_native_stages_esp_for_macos_and_linux_layouts \
             Acceptance.test_update_boot_a_rollback_and_readback_failure \
             Acceptance.test_update_goes_on_after_it_was_cut_off_with_boot_a_in_hand \
             Acceptance.test_update_refuses_an_unfinished_boot_a_without_this_tablets_backup \
+            Acceptance.test_stock_backup_refuses_same_size_corruption_before_writes \
+            Acceptance.test_stock_backup_sync_failure_stops_before_writes \
+            Acceptance.test_rerun_after_parking_refuses_installer_or_stage0_as_android \
+            Acceptance.test_install_with_host_android_backup \
+            Acceptance.test_install_requires_healthy_gpt_before_backup_and_boot \
+            Acceptance.test_mixed_gpt_diagnostics_stop_restore_and_resume \
+            Acceptance.test_opd2409_resume_rechecks_backup_and_auxiliary_partitions \
+            Acceptance.test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents \
+            Acceptance.test_resume_rejects_changed_table_and_bundle \
+            Acceptance.test_next_boot_install_resume_preview_and_validation \
+            Acceptance.test_resume_requires_the_mode_saved_with_the_table \
+            Acceptance.test_resume_rejects_impossible_progress_and_rechecks_completed_boot \
+            Acceptance.test_resume_needs_the_parked_installer_before_trial \
+            Acceptance.test_resume_rechecks_parked_boot_if_another_trial_is_needed \
+            Acceptance.test_parked_installer_carries_the_boot_version_abl_reads \
+            Acceptance.test_reset_and_resume_at_each_post_gpt_operation \
+            Acceptance.test_resume_reruns_trial_boot_when_boot_target_changes \
+            Acceptance.test_keeping_resume_needs_the_retained_identity_until_written \
+            Acceptance.test_keeping_resume_never_regenerates_identity_during_writeback \
+            Acceptance.test_resume_a_keeping_installation \
+            Acceptance.test_keeping_android_and_linux_keeps_the_identity_or_refuses \
+            Acceptance.test_restore_and_readonly_restore \
             Acceptance.test_update_boot_rolls_back_on_oserror
+  patch-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [first, second]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - *fetch-turnipmetal
+      - *install-test-tools
+      - name: Check driver and userland patches with their upstream host tests
+        env:
+          BATCH: ${{ matrix.batch }}
+        run: |
+          [[ "$BATCH" == first || "$BATCH" == second ]] || exit 2
+          tree="$RUNNER_TEMP/patch-review"
+          git -C upstream worktree add --quiet --detach "$tree" HEAD
+          cd "$tree"
+          export TURNIPMETAL="$TURNIPMETAL_DIR"
+          # The default 20 lines can contain only the ASan legend. Keep the
+          # failure and its stack in the log without changing any test commands.
+          checker="$RUNNER_TEMP/pr-check"
+          grep -Fq 'output.rstrip().splitlines()[-20:]' tools/pr-check
+          sed 's/output\.rstrip()\.splitlines()\[-20:\]/output.rstrip().splitlines()[-200:]/' tools/pr-check > "$checker"
+          # Both batches start at the pinned commit. Replay the earlier
+          # commits before reviewing later ones so every parent tree matches.
+          batch=first
+          check_patch() {
+            git -c user.name='GitHub Actions' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              am "$GITHUB_WORKSPACE/patches/$1.patch"
+            if [[ "$batch" != "$BATCH" ]]; then return 0; fi
+            echo "Reviewing $1"
+            python3 "$checker" --base HEAD^ --pr-body "$GITHUB_WORKSPACE/docs/$2.md"
+          }
+          check_patch 0038-gpu-slumber-status gpu-slumber
+          check_patch 0039-gpu-vote-snapshots gpu-votes
+          check_patch 0040-video-input-demand video-input-demand
+          check_patch 0041-video-queued-peak video-queued-peak
+          check_patch 0042-bench-temperature upstream-0042-0045
+          check_patch 0046-video-autosuspend idle-and-thermal
+          check_patch 0047-touch-cover idle-and-thermal
+          check_patch 0048-thermal-boost idle-and-thermal
+          check_patch 0049-power-sleep wake-and-relink
+          check_patch 0050-wifi-bytes wake-and-relink
+          if [[ "$BATCH" == first ]]; then exit 0; fi
+          batch=second
+          check_patch 0052-ucsi-relink wake-and-relink
+          check_patch 0053-bluetooth-rx bluetooth-and-reserve
+          check_patch 0054-usb-reserve bluetooth-and-reserve
+          check_patch 0055-panel-pen panel-pen
+          check_patch 0056-bluetooth-tail bluetooth-waits
+          check_patch 0057-bluetooth-reply bluetooth-waits
+          check_patch 0058-bluetooth-tx bluetooth-waits
+          check_patch 0059-gpu-fenced-write gpu-ring-switch
+          check_patch 0060-gpu-fence-range gpu-ring-switch
+          check_patch 0061-gpu-irq gpu-irq
+          check_patch 0062-video-plane-prefix video-planes
+          check_patch 0063-video-encoder-reply video-reply
+          check_patch 0080-gpu-fault-ring gpu-and-installer-review
+          check_patch 0083-bluetooth-scan bluetooth-scan
+          check_patch 0084-usb-wake usb-wake
+          check_patch 0085-video-deadline video-deadline
+          check_patch 0086-thermal-feedback thermal-feedback
+          check_patch 0087-gpu-ring-reads gpu-ring-reads
+          check_patch 0088-storage-boost storage-boost
+          check_patch 0089-cover-boost cover-boost
+          check_patch 0090-gpu-residency gpu-residency
+          check_patch 0091-wifi-logging wifi-logging
+          check_patch 0092-wifi-wait wifi-wait
+          check_patch 0093-awdl-rates awdl-rates
+          check_patch 0094-wifi-peer wifi-peer
+          check_patch 0095-awdl-reoq awdl-reoq
+          check_patch 0096-display-mmcx display-mmcx
+          check_patch 0097-charge-probe charge-probe
+          check_patch 0098-thermal-readings thermal-readings
+          check_patch 0099-sensor-stop sensor-stop
+          check_patch 0100-usb-debounce usb-debounce
+          check_patch 0101-charge-hold charge-hold
+          check_patch 0102-charge-current charge-current
+          check_patch 0103-mm-floors mm-floors
+          check_patch 0104-ufs-reset ufs-reset
+          check_patch 0105-gpu-wake-cap gpu-wake-cap
+          check_patch 0106-bench-fences bench-fences
   preview:
     if: github.event_name != 'pull_request' && needs.check.outputs.mode != 'check'
-    needs: check
+    needs: [check, patch-review]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -141,8 +490,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   installer:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.check.outputs.mode == 'installer'
-    needs: check
+    if: >-
+      needs.check.outputs.mode == 'installer' && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/dev/')))
+    needs: [check, patch-review]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -166,7 +518,7 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Build the ARM64 installer on the hosted runner
         run: |
-          python3 scripts/fetch-ui-inputs.py "$RUNNER_TEMP/inputs"
+          python3 scripts/fetch-ui-inputs.py --installer "$RUNNER_TEMP/inputs"
           upstream/tools/installer-build --inputs "$RUNNER_TEMP/inputs" \
             --output "$RUNNER_TEMP/installer" --prebuilt-sums "$PWD/PREBUILT-SHA256SUMS" \
             --release-base "http://127.0.0.1:$MIRROR_PORT"
@@ -177,9 +529,17 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends cpio
           fi
+          meta="$RUNNER_TEMP/installer-metadata"
+          mkdir "$meta"
           xz -dc "$RUNNER_TEMP/installer/esp/initramfs.img" |
-            cpio --quiet -i --to-stdout etc/erhai-installer.json > "$RUNNER_TEMP/metadata.json"
-          python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$RUNNER_TEMP/metadata.json" "$MIRROR_PORT"
+            (cd "$meta" && cpio --quiet -id --no-absolute-filenames \
+              etc/erhai-installer.json opt/erhai/release.json opt/erhai/prebuilt.sha256 \
+              opt/erhai/src/tools/installer/isc_volumes.py opt/erhai/src/tools/installer/setup_server.py)
+          cmp upstream/tools/installer/setup_server.py "$meta/opt/erhai/src/tools/installer/setup_server.py"
+          cmp upstream/tools/installer/isc_volumes.py "$meta/opt/erhai/src/tools/installer/isc_volumes.py"
+          cmp PREBUILT-SHA256SUMS "$meta/opt/erhai/prebuilt.sha256"
+          python3 scripts/check-installer.py "$RUNNER_TEMP/installer" "$meta/etc/erhai-installer.json" \
+            "$MIRROR_PORT" "$meta/opt/erhai"
       - name: Report the build without publishing firmware or disk images
         run: |
           cd "$RUNNER_TEMP/installer"

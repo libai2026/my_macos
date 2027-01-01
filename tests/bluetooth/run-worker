@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+bt=drivers/soc/bluetooth
+python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$out/ErhaiWifiBoard.h"
+# Stop if the worker layout changes. Never substitute a copy of the eligibility logic.
+python3 - "$bt/Sm8750Bluetooth.cpp" > "$out/post-pump.inc" <<'PY'
+from pathlib import Path
+import sys
+run = Path(sys.argv[1]).read_text().split('void Sm8750Bluetooth::run()', 1)[1]
+start = run.index('      pump();\n') + len('      pump();\n')
+end = run.index('    }\n    if (!slept)', start)
+print(run[start:end])
+PY
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$out" -I"$bt" "$here/worker.cpp" -o "$out/worker"
+"$out/worker"

@@ -1,0 +1,354 @@
+From 1578e88e69897da138ca7a3d6d170f405b0b988c Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:49:07 +0800
+Subject: [PATCH] gpu: publish each GMU level and bus vote as one value
+
+A submitter can start the GMU while DCVS updates its target. Separate
+byte accesses can combine a level and a bus from different votes.
+Read or publish each pair with one lock-free operation, including the
+wake boosts and the acknowledged vote. Preserve the level comparison
+and pass the same pair through recovery.
+
+Exercise competing publications, submit wakes and equal-level boosts
+in the power model. Keep the existing slumber and recovery checks.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp  |  7 +-
+ .../Sm8750Gpu/adreno830/A830PowerState.cpp    | 26 ++++----
+ .../gpu/Sm8750Gpu/adreno830/A830PowerState.h  | 25 +++++--
+ .../gpu/Sm8750Gpu/adreno830/A830Recovery.cpp  |  6 +-
+ .../adreno830/tests/test_a830powerstate.cpp   | 65 +++++++++++++++++--
+ drivers/soc/gpu/tests/hang-recovery.cpp       |  2 +-
+ drivers/soc/gpu/tests/opp-policy.cpp          | 14 ++--
+ 7 files changed, 108 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index 6308e53a..35077a1c 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -286,10 +286,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+     const bool active=phase==A830PowerActive;
+     if(active) {
+         /* After a wake or a recovery the GMU runs what it was started with. */
+-        if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
++        const A830PerfVote acknowledged=power_->voted();
++        if(acknowledged.level!=level_ || acknowledged.bus!=bus_) {
+             account(now);
+-            bus_=power_->votedBus();
+-            __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
++            bus_=acknowledged.bus;
++            __atomic_store_n(&level_,acknowledged.level,__ATOMIC_RELEASE);
+             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
+         }
+         const uint32_t submits=__atomic_load_n(&submits_,__ATOMIC_ACQUIRE);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+index de73d23b..c2891918 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+@@ -56,8 +56,8 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
+     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
+     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
+     suspended_=false;
+-    targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
+-    submitLevel_=submitBus_=touchLevel_=touchBus_=0;
++    target_=voted_={config.defaultLevel,config.defaultBus};
++    submit_=touch_={};
+     initialized_=true;
+     return kIOReturnSuccess;
+ }
+@@ -67,7 +67,7 @@ void A830PowerState::start(uint8_t level,uint8_t bus)
+     if(!initialized_)return;
+     /* S5 always starts the GMU with IFPC off (P0, HFI M5 {9,0,0}); config.ifpc switches at the first idle cycle. */
+     ifpcActive_=false;
+-    targetLevel_=votedLevel_=level;targetBus_=votedBus_=bus;
++    target_=voted_={level,bus};
+     __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
+     idleSince_=0;
+     seenSubmitted_=ops_.lastSubmitted(ops_.context);
+@@ -286,19 +286,18 @@ void A830PowerState::setIfpc(bool enable) {ifpcWanted_=enable;}
+ void A830PowerState::setTarget(uint8_t level,uint8_t bus)
+ {
+     if(!level)return;   /* GMU level 0 is off (KGSL gen8_gmu_dcvs_set refuses it) */
+-    __atomic_store_n(&targetLevel_,level,__ATOMIC_RELAXED);
+-    __atomic_store_n(&targetBus_,bus,__ATOMIC_RELAXED);
++    target_.store({level,bus});
+ }
+ 
+ void A830PowerState::setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus)
+ {
+-    submitLevel_=submitLevel;submitBus_=submitBus;touchLevel_=touchLevel;touchBus_=touchBus;
++    submit_.store({submitLevel,submitBus});
++    touch_.store({touchLevel,touchBus});
+ }
+ 
+ void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
+ {
+-    __atomic_store_n(&votedLevel_,level,__ATOMIC_RELAXED);
+-    __atomic_store_n(&votedBus_,bus,__ATOMIC_RELAXED);
++    voted_.store({level,bus});
+ }
+ 
+ /* ---- slumber (4.17 P1: S1..S10) ---------------------------------------------------------------------------------- */
+@@ -512,12 +511,13 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
+     if(suspended() && reason!=A830WakeSuspend)return kIOReturnNotResponding;   /* UniXNU-piano: the suspend gate */
+     setPhase(A830PowerWaking);
+     const uint64_t begin=env_.nowNs(env_.context);
+-    uint8_t level=targetLevel(),bus=targetBus();
+-    if(reason==A830WakeSubmit && submitLevel_>level) {level=submitLevel_;bus=submitBus_;}
+-    /* A touch, or the display coming back (its first frames follow), starts the GMU at the touch boost level. */
+-    if((reason==A830WakeTouch || reason==A830WakeScreen) && touchLevel_>level) {level=touchLevel_;bus=touchBus_;}
++    A830PerfVote vote=target();
++    if(reason==A830WakeSubmit || reason==A830WakeTouch || reason==A830WakeScreen) {
++        const A830PerfVote boost=reason==A830WakeSubmit?submit_.load():touch_.load();
++        if(boost.level>vote.level)vote=boost;
++    }
+     uint16_t step=0,sub=0;
+-    const IOReturn result=bringUp(level,bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
++    const IOReturn result=bringUp(vote.level,vote.bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
+     if(result!=kIOReturnSuccess) {
+         stats_.lastSubStep=sub;
+         fail(step,result,A830FaultWake);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+index f780a5ad..cf65abd0 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+@@ -75,6 +75,21 @@ struct A830ServiceEvent {
+     }
+ };
+ 
++/* One HFI GX_BW_PERF_VOTE. A submission can start the GMU while DCVS publishes a different pair.
++ * Each pair is self-contained: no other state is published through it. */
++struct alignas(uint16_t) A830PerfVote {
++    uint8_t level,bus;
++    A830PerfVote load() const
++    {
++        A830PerfVote vote;
++        __atomic_load(this,&vote,__ATOMIC_RELAXED);
++        return vote;
++    }
++    void store(A830PerfVote vote) {__atomic_store(this,&vote,__ATOMIC_RELAXED);}
++};
++static_assert(sizeof(A830PerfVote)==sizeof(uint16_t) && __atomic_always_lock_free(sizeof(A830PerfVote),nullptr),
++              "the power path needs a lock-free level and bus pair");
++
+ /* Arguments of A830PowerOps::gmuStart. */
+ struct A830GmuStartArgs {
+     uint8_t level,bus;      /* GMU level and DDR bus level of the first GX_BW_PERF_VOTE (HFI M9) */
+@@ -275,10 +290,8 @@ public:
+     bool ifpcRequested() const {return ifpcWanted_;}
+     bool rsccSlept() const {return rsccSlept_;}
+     void setRsccSlept(bool slept) {rsccSlept_=slept;}
+-    uint8_t targetLevel() const {return __atomic_load_n(&targetLevel_,__ATOMIC_RELAXED);}
+-    uint8_t targetBus() const {return __atomic_load_n(&targetBus_,__ATOMIC_RELAXED);}
+-    uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
+-    uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
++    A830PerfVote target() const {return target_.load();}
++    A830PerfVote voted() const {return voted_.load();}
+     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
+     uint32_t retiredSeqno() const {return ops_.retired(ops_.context);}
+     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
+@@ -331,8 +344,8 @@ private:
+     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
+     uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
+     uint32_t seenSubmitted_=0;
+-    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+-    uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
++    A830PerfVote target_{2,2},submit_{},touch_{},voted_{};
++    uint8_t slumberMode_=A830SlumberOff;
+     bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
+     bool initialized_=false;
+     /* the screen rule (config.screenSlumber) */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
+index 6636d148..ed41370a 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Recovery.cpp
+@@ -282,9 +282,9 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
+     stats_.jobsFailed+=rops_.plan(rops_.context,blame,&replayed);
+     stats_.jobsReplayed+=replayed;
+     /* S4/S5/S6/S7 again (plus S1/S3/S4 restore when CX was off); the GMU starts at the DCVS target. */
+-    const uint8_t level=power_->targetLevel(),bus=power_->targetBus();
++    const A830PerfVote vote=power_->target();
+     uint16_t step=0,subStep=0;
+-    const IOReturn result=power_->bringUp(level,bus,!power_->cxOn(),&step,&subStep,showProgress,&progress);
++    const IOReturn result=power_->bringUp(vote.level,vote.bus,!power_->cxOn(),&step,&subStep,showProgress,&progress);
+     if(result!=kIOReturnSuccess) {
+         /* "GPU LOST S<stage of the failing step>.<its own step>": e.g. S6.41 for a CP_ME_INIT that never finished. */
+         ++stats_.failures;
+@@ -292,7 +292,7 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
+         return result;
+     }
+     if(rops_.irqRestore)rops_.irqRestore(rops_.context);      /* the lines the storm guard turned off too */
+-    power_->endRecovery(true,level,bus);
++    power_->endRecovery(true,vote.level,vote.bus);
+     ++stats_.recoveries;
+     adreno830_status_add32(&adreno830_status.recoveries,1);
+     const uint64_t end=env_.nowNs(env_.context);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+index 53e6d45d..71bdb12d 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+@@ -4,6 +4,8 @@
+  * a slumber entry and of a wake, aborts and failures at every step, IFPC, the screen rule and the recovery's interface. */
+ #include "A830PowerFakes.h"
+ #include "A830Suspend.h"
++#include <atomic>
++#include <thread>
+ 
+ static uint32_t gSinkCause,gSinkCalls;
+ static uint64_t gSinkDetail;
+@@ -38,6 +40,56 @@ static void runFor(unsigned ms)
+     }
+ }
+ 
++/* Only the reader drives the fake hardware. The writer is the DCVS publisher during submission wake. */
++static void testVoteSnapshots()
++{
++    boot(full());
++    const auto valid=[](A830PerfVote v) {return (v.level==6 && v.bus==4) || (v.level==10 && v.bus==10);};
++    const auto race=[&](auto publish,auto read) {
++        std::atomic<bool> ready{false},stop{false};
++        std::thread writer([&] {
++            publish(6,4);
++            ready.store(true);
++            while(!stop.load()) {
++                publish(10,10);
++                publish(6,4);
++            }
++        });
++        while(!ready.load())std::this_thread::yield();
++        read();
++        stop.store(true);
++        writer.join();
++    };
++    race([](uint8_t level,uint8_t bus) {
++        gPower.setTarget(level,bus);
++        gPower.noteVoted(level,bus);
++    },[&] {
++        unsigned mixed=0;
++        for(unsigned i=0;i<200000;++i) {
++            if(!valid(gPower.target()))++mixed;
++            if(!valid(gPower.voted()))++mixed;
++        }
++        CHECK(mixed==0);
++    });
++    gPower.setTarget(1,2);
++    race([](uint8_t level,uint8_t bus) {gPower.setWakeTargets(level,bus,7,6);},[&] {
++        for(unsigned i=0;i<256;++i) {
++            CHECK(gPower.enterSlumber(A830SlumberCxKeep)==kIOReturnSuccess);
++            CHECK(gPower.acquire()==kIOReturnSuccess);
++            CHECK(valid({gOps.lastArgs.level,gOps.lastArgs.bus}));
++            gPower.release();
++        }
++    });
++    /* A lower boost or an equal level with a different bus must not replace the target. */
++    gPower.setTarget(10,10);
++    gPower.setWakeTargets(6,4,10,6);
++    for(auto reason:{A830WakeSubmit,A830WakeTouch,A830WakeScreen}) {
++        CHECK(gPower.enterSlumber(A830SlumberCxKeep)==kIOReturnSuccess);
++        CHECK(gPower.wake(reason)==kIOReturnSuccess);
++        CHECK(gOps.lastArgs.level==10 && gOps.lastArgs.bus==10);
++    }
++}
++
+ static void testInit()
+ {
+     A830PowerState p;
+@@ -131,7 +183,8 @@ static void testSlumberSequence()
+     CHECK(gOps.lastArgs.level==6 && gOps.lastArgs.bus==4 && gOps.lastArgs.rsccWake && gOps.lastArgs.cxLost &&
+           !gOps.lastArgs.ifpc);
+     CHECK(gPower.cxOn() && !gPower.cxLost() && !gPower.rsccSlept() && gPower.stats().wakes==1 && gStatus.running==1);
+-    CHECK(gPower.votedLevel()==6 && gPower.votedBus()==4 && gPower.stats().sleptNs>=3000000000ull);
++    const auto vote=gPower.voted();
++    CHECK(vote.level==6 && vote.bus==4 && gPower.stats().sleptNs>=3000000000ull);
+     gPower.release();
+ }
+ 
+@@ -491,7 +544,8 @@ static void testRecoveryInterface()
+     gPower.lock();
+     gPower.endRecovery(true,5,4);
+     gPower.unlock();
+-    CHECK(gPower.phase()==A830PowerActive && gPower.votedLevel()==5 && gPower.votedBus()==4);
++    const auto recovered=gPower.voted();
++    CHECK(gPower.phase()==A830PowerActive && recovered.level==5 && recovered.bus==4);
+     CHECK(gPower.acquire()==kIOReturnSuccess);
+     gPower.release();
+     gPower.markLost();
+@@ -499,9 +553,11 @@ static void testRecoveryInterface()
+     /* Target and level 0. */
+     boot(full());
+     gPower.setTarget(0,9);
+-    CHECK(gPower.targetLevel()==2 && gPower.targetBus()==2);
++    const auto original=gPower.target();
++    CHECK(original.level==2 && original.bus==2);
+     gPower.setTarget(9,8);
+-    CHECK(gPower.targetLevel()==9 && gPower.targetBus()==8);
++    const auto updated=gPower.target();
++    CHECK(updated.level==9 && updated.bus==8);
+ }
+ 
+ /* ---- the system suspend (A830Suspend.h) ---- */
+@@ -641,6 +697,7 @@ static void testAccessBeginBackoffWakesDrain()
+ int main()
+ {
+     testInit();
++    testVoteSnapshots();
+     testP0();
+     testSlumberSequence();
+     testCxStillOnAndKeep();
+diff --git a/drivers/soc/gpu/tests/hang-recovery.cpp b/drivers/soc/gpu/tests/hang-recovery.cpp
+index 3955a25f..04390285 100644
+--- a/drivers/soc/gpu/tests/hang-recovery.cpp
++++ b/drivers/soc/gpu/tests/hang-recovery.cpp
+@@ -78,7 +78,7 @@ static void testMinimalRecovery()
+     CHECK(s5 && s6 && s7 && gStatus.running==1 && adreno830_status.state==A830Done);
+     CHECK(adreno830_status.recoveries==1 && adreno830_status.hangs==1 && adreno830_status.faults==1);
+     CHECK(gRecovery.stats().recoveries==1 && gRecovery.stats().jobsFailed==1 && gRecovery.stats().jobsReplayed==2 && !gRecovery.lost());
+-    CHECK(gPower.phase()==A830PowerActive && gPower.votedLevel()==4 && !gPower.rsccSlept() && gOps.oobDepth==0);
++    CHECK(gPower.phase()==A830PowerActive && gPower.voted().level==4 && !gPower.rsccSlept() && gOps.oobDepth==0);
+ }
+ 
+ static void testGxOff()
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index e0a232b6..144bfbe3 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -461,19 +461,19 @@ static void testSlumberBoostExpiry()
+         dcvs.noteInput();
+         if(fixed) {
+             CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms);
+-            CHECK(power.targetLevel()==c.fixedLevel);
++            CHECK(power.target().level==c.fixedLevel);
+             continue;
+         }
+         dcvs.requestBoost(832000,500,525000);
+-        CHECK(dcvs.serviceTick(gEnv.now)==start+1550*Ms && dcvs.khz(power.targetLevel())==525000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+1550*Ms && dcvs.khz(power.target().level)==525000);
+         gEnv.now=start+1550*Ms;
+         CHECK(dcvs.serviceTick(gEnv.now)==start+1750*Ms);
+         gEnv.now=start+1750*Ms;
+-        CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms && dcvs.khz(power.targetLevel())==832000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms && dcvs.khz(power.target().level)==832000);
+         gEnv.now=start+2000*Ms;
+-        CHECK(dcvs.serviceTick(gEnv.now)==start+2150*Ms && dcvs.khz(power.targetLevel())==832000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2150*Ms && dcvs.khz(power.target().level)==832000);
+         gEnv.now=start+2150*Ms;
+-        CHECK(dcvs.serviceTick(gEnv.now)==start+3000*Ms && dcvs.khz(power.targetLevel())==160000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+3000*Ms && dcvs.khz(power.target().level)==160000);
+         CHECK(gStatus.slumber.size()==2 && power.phase()==A830PowerSlumber);
+         CHECK(gHw.log.size()==logged && gOps.votes.size()==votes);
+         gEnv.now=start+2500*Ms;
+@@ -512,11 +512,11 @@ static void testScreenDeadlines()
+         if(dark) {
+             CHECK(power.stats().screenWakes==1 && power.phase()==A830PowerActive);
+         } else {
+-            CHECK(power.phase()==A830PowerSlumber && dcvs.khz(power.targetLevel())==525000);
++            CHECK(power.phase()==A830PowerSlumber && dcvs.khz(power.target().level)==525000);
+             CHECK(next==start+3000*Ms);
+             gEnv.now=next;
+             dcvs.serviceTick(gEnv.now);
+-            CHECK(dcvs.khz(power.targetLevel())==160000 && !power.stats().screenWakes);
++            CHECK(dcvs.khz(power.target().level)==160000 && !power.stats().screenWakes);
+         }
+         adreno830_dcvs_set_ceiling(0);
+     }

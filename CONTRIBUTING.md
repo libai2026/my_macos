@@ -18,6 +18,8 @@
 3. 提交拉取请求，说明适用配置、可复现的现象和验证范围。检查工作流、子模块地址和新增代码后再合并。合入主线后按改动范围选择检查、预览或构建，纯文档变更可手动运行。
 4. 验证记录应包含本仓库提交、上游版本、Actions 链接和测试阶段。只公开必要的脱敏片段。
 
+开发分支可以在本地按问题分别提交，每项先做定向模拟。积累一批提交后一次推送，已有拉取请求会自动检查该批次的最新提交。需要完整验证时，在同一提交上手动运行一次 `installer`，核对工作流记录中的提交号。前期的[启动备份与触屏续装审查](docs/reviews-0026-0029.md)保留了当时的测试和构建链接。
+
 ## 跟进上游版本
 
 回移单项修复时，先查相关 Issue、PR、维护者回复和实际提交，核实当前固定版本能否复现。保留原作者、许可和回归测试，在本仓库的 PR 中记录改前与改后结果、未覆盖场景及移除补丁的条件。审查最终差异并等 `check` 通过后再合并。上游 PR 的关闭状态本身不能说明修复已进入发布版。
@@ -56,6 +58,7 @@ git -C upstream rev-parse "$tag^{commit}"
 | [v0.16.0-opd2409.4](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.4) | [99bcb52](https://github.com/libai2026/my_macos/commit/99bcb525789915121a15fc55323b81d9ccd77248) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51942943629) |
 | [v0.16.0-opd2409.5](https://github.com/libai2026/my_macos/tree/v0.16.0-opd2409.5) | [b982e98](https://github.com/libai2026/my_macos/commit/b982e98c69f2c7a85399882a3a1609237eff7209) | [99d7077f](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/99d7077fe9ae0889d7c428395dc91a27b5b6fb83) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51945606084) |
 | [v0.17.0-opd2409.1](https://github.com/libai2026/my_macos/tree/v0.17.0-opd2409.1) | [94e0b67](https://github.com/libai2026/my_macos/commit/94e0b674cf21d3d36d2d98c9e3274320a491e691) | [8ba1bacd](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8ba1bacd308cd8c9f370867ffa0f331450a854c4) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/51961692082) |
+| [v0.17.0-opd2409.2](https://github.com/libai2026/my_macos/tree/v0.17.0-opd2409.2) | [ea86133](https://github.com/libai2026/my_macos/commit/ea86133c773415df20ac28b86508c82303cb6365) | [8ba1bacd](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/8ba1bacd308cd8c9f370867ffa0f331450a854c4) | [OPD2409](https://github.com/libai2026/my_macos/actions/runs/52035882207) |
 
 1. 只回移上游修复时，用 PR 和本仓库提交号记录差异，保留原标签。上游发布新版本后，先按上节流程审查升级，移除已被新版本包含的补丁。
 2. 升级 PR 合入后，在同一笔 `main` 提交上确认 `check`、`preview`、`installer` 全部成功。仅通过 PR 检查或有任务跳过时，先运行完整构建。

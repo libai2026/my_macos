@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=${1:-"$here/../../upstream"}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+cd "$root"
+python3 - "$out" <<'PY'
+from pathlib import Path
+import sys
+src = Path('drivers/soc/display/Sm8750Dpu/DpuSlices.cpp').read_text()
+out = Path(sys.argv[1])
+# Compile the actual first vote and its failure decision, with virtual time and mocked RPMh operations.
+start = src.index('    gColdVotes.words = ', src.index('void coldInit()'))
+end = src.index('\n  }', start)
+(out / 'start.inc').write_text(src[start:end])
+names = ('constexpr uint32_t kMmTagDisplay ', 'constexpr uint32_t kMmcxNeed ', 'void coldMmSleep(')
+(out / 'defs.inc').write_text('\n'.join(line for line in src.splitlines() if line.startswith(names)))
+PY
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -Idrivers/common/include "$here/mmcx.cpp" -o "$out/check"
+"$out/check"

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "${1:-$here/../../upstream}"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+# Compile the actual slot allocator from the pinned k27 patch. Fail on a
+# missing or ambiguous source instead of silently using a copied model.
+git init -q "$out"
+python3 - "$out" > "$out/latency.inc" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+patch, = Path("kernel/patches").glob("xnu-*/sm8750/k27/0061-*-cpuidle-*.patch")
+source = patch.read_text()
+
+# Rebuild the policy headers and wake polling code, in kernel series order.
+root = patch.parents[2]
+pm_source = 'osfmk/arm64/sm8750_pm.c'
+sources = ['osfmk/arm64/sm8750_pm_policy.h', 'osfmk/arm64/sm8750_s2idle_policy.h', pm_source]
+prefixes = tuple(f'diff --git a/{h} '.encode() for h in sources)
+for name in (root / 'series').read_text().splitlines():
+    if not name or name.startswith('#'):
+        continue
+    file = root / name
+    with file.open('rb') as lines:
+        if not any(line.startswith(prefixes) for line in lines):
+            continue
+    subprocess.run(['git', '-C', sys.argv[1], 'apply', *('--include=' + h for h in sources),
+                    file.resolve()], check=True)
+
+pm = (Path(sys.argv[1]) / pm_source).read_text()
+_, poll = pm.split('static int\nsm8750_wake_poll(')
+(Path(sys.argv[1]) / 'wake-poll.inc').write_text('static int\nsm8750_wake_poll(' + poll.split('\n}', 1)[0] + '\n}\n')
+
+def section(start, end):
+    _, body = source.split('\n+' + start)
+    body, _ = body.split('\n+' + end)
+    for line in body.strip('\n').splitlines():
+        if not line.startswith('+'):
+            raise ValueError("latency section no longer contiguous")
+        print(line[1:])
+
+section("/* Exit-latency holds (sm8750_cpuidle_latency_hold): the tightest one, in us. */",
+        "static _Atomic uint32_t sm8750_latency_us")
+section("/* ---- latency holds ---- */", "/* ---- the report ---- */")
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$out/osfmk/arm64" -Idrivers/soc/ufs -Idrivers/board/erhai/pump -Idrivers/soc/power \
+    "$here/idle.cpp" -o "$out/idle"
+"$out/idle"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$out/osfmk/arm64" "$here/usb-wake.c" -o "$out/usb-wake"
+"$out/usb-wake"

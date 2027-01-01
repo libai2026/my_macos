@@ -1,0 +1,607 @@
+From 34794330bacac82d4a6a5ff330cfcd8baba3b317 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 13:38:25 +0800
+Subject: [PATCH] installer: verify GPT before returning Android boot and
+ changing layout
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Check the disk before either write in a moving-ESP reinstall, and carry
+the existing downstream checks for restore geometry, reconnection,
+discard targets and setup logs to the new installer. Exercise the earlier
+boot write and create a fresh ESP for each restored mapping fixture.
+
+迁移本仓安装和恢复保护，在新版重装提前写回启动镜像之前复核分区表。
+补测诊断改变、重连和内核映射异常，保留新版 ESP 处理顺序。
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ tests/installer/test_install.py |  83 ++++++++++++
+ tests/installer/test_tablet.py  | 224 +++++++++++++++++++++++++++++++-
+ tools/installer/main.py         |  35 +++--
+ tools/installer/setup_server.py |   7 +-
+ tools/installer/tablet.py       |  28 +++-
+ tools/installer/transport.py    |   8 +-
+ 6 files changed, 365 insertions(+), 20 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 1ce1b78e..28e78a34 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -2960,6 +2960,89 @@ class Acceptance(unittest.TestCase):
+         with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
+             inventory(root)
+ 
++    def test_install_requires_healthy_gpt_before_backup_and_boot(self):
++        for keep in (False, True):
++            for apply in (False, True):
++                with self.subTest(keep=keep, apply=apply):
++                    if keep:
++                        app = self.keep_app(f'check-{apply}', installed_table(), self.hooked_android_boot, apply=apply)
++                    else:
++                        app = self.app(apply=apply, table=stock_table())
++                    run = app.channel.run
++
++                    def damaged(command, **kwargs):
++                        if command.startswith('sgdisk --verify '):
++                            return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, **kwargs)
++
++                    app.channel.run = damaged
++                    with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                        self.run_app(app)
++                    self.assertFalse(self.writes(app))
++                    self.assertFalse((app.work / 'backup').exists())
++                    self.assertFalse(any('--backup=' in cmd for cmd in app.channel.commands))
++
++    def test_mixed_gpt_diagnostics_stop_restore_and_resume(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        # Restore the unchanged stock layout, where write_table would have no commands.
++        restore = self.app(action='restore-android', apply=True, table=stock_table())
++        restore.args.backup = installed.work / 'backup'
++        resume = self.app(action='resume', apply=True, table=installed.channel.table)
++        resume.work = installed.work
++        for app in (restore, resume):
++            with self.subTest(action=app.args.action):
++                run = app.channel.run
++
++                def mixed(command, **kwargs):
++                    if command.startswith('sgdisk --verify '):
++                        return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                    return run(command, **kwargs)
++
++                app.channel.run = mixed
++                with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                    self.run_app(app)
++                self.assertFalse(self.writes(app))
++
++    def test_restore_rechecks_the_plan_after_boot_reconnect(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        for unchanged in (False, True):
++            for change, reason in (('partition', 'GPT changed since planning'), ('health', 'GPT verification failed'),
++                                   ('android', 'Android slot changed'), ('descriptor', 'vendor_boot expectation changed')):
++                with self.subTest(unchanged=unchanged, change=change):
++                    table = stock_table() if unchanged else installed.channel.table
++                    app = self.app(action='restore-android', apply=True, table=table)
++                    app.args.backup = installed.work / 'backup'
++                    channel = app.channel
++                    run = channel.run
++
++                    def damaged(command, **kwargs):
++                        if command.startswith('sgdisk --verify '):
++                            return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, **kwargs)
++
++                    def changed():
++                        if change == 'partition':
++                            parts = [replace(p, guid=GUID[:-1] + '2') if p.name == 'userdata' else p for p in table.parts]
++                            channel.table = replace(table, parts=parts)
++                        elif change == 'health':
++                            channel.run = damaged
++                        elif change == 'android':
++                            channel.slots = slots_line(channel.live['vendor_boot_a'], android='b')
++                        else:
++                            channel.slots = slots_line(b'new expectation')
++                        app.connect()
++
++                    app.reconnect = changed
++                    with self.assertRaisesRegex(ValueError, reason):
++                        self.run_app(app)
++                    self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
++                                     ['init_boot_a', 'vendor_boot_a', 'boot_a'])
++                    self.assertFalse([c for c in app.fb.commands if c[0] in ('erase', 'reboot')])
++                    self.assertEqual(channel.commands.count('reboot-bootloader'), 1)
++                    self.assertFalse([c for c in channel.commands if '--setrw' in c or '--delete=' in c])
++
+     def test_restore_and_readonly_restore(self):
+         app = self.app(apply=True)
+         self.run_app(app)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index e25849fa..1db6d47c 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -105,6 +105,7 @@ class Tablet:
+         self.power(80, False)
+         for name, data in [('boot_a', boot), ('init_boot_a', aux[0]), ('vendor_boot_a', aux[1])]:
+             (self.root / 'dev/disk/by-partlabel' / name).write_bytes(data)
++        (self.root / CFG['disk'].lstrip('/')).symlink_to('../sda')
+         for number in range(1, 129):
+             (self.root / f'{CFG["disk"]}{number}'.lstrip('/')).symlink_to(f'../sda{number}')
+         self.sysfs()
+@@ -136,6 +137,7 @@ class Tablet:
+             node.mkdir(parents=True)
+             (node / 'uevent').write_text(f'MAJOR=8\nMINOR={p.number}\nDEVNAME=sda{p.number}\nDEVTYPE=partition\n'
+                                          f'PARTN={p.number}\nPARTNAME={p.name}\n')
++            (node / 'start').write_text(f'{p.first * CFG["sector_bytes"] // 512}\n')
+             (node / 'size').write_text(f'{p.size // 512}\n')
+             device = self.root / f'dev/sda{p.number}'
+             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+@@ -957,6 +959,29 @@ class TabletFlows(unittest.TestCase):
+                 self.run_installer(self.installer(t, 'install', 'macos', run=1))
+                 self.assertEqual(self.backup(t), self.backup(first))
+ 
++    def test_recheck_gpt_before_returning_android_boot_to_its_partition(self):
++        t, _ = self.install('android-macos')
++        before = self.boot_a(t), t.table, t.esp()
++        self.assertNotEqual(before[0], self.android_boot)
++        t.events.clear()
++        app = self.installer(t, 'install', 'android-macos', run=1, sizes=dict(android=96))
++        run = app.channel.run
++        checks = []
++
++        def changed(command, **options):
++            if command.startswith('sgdisk --verify '):
++                checks.append(command)
++                if len(checks) > 1:
++                    return 'Main header: ERROR\nNo problems found.'
++            return run(command, **options)
++
++        app.channel.run = changed
++        with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++            self.run_installer(app)
++        self.assertEqual(len(checks), 2)
++        self.assertEqual(t.events, [])
++        self.assertEqual((self.boot_a(t), t.table, t.esp()), before)
++
+     def test_a_cut_leaves_androids_boot_and_a_way_back_in(self):
+         """Before each write of an installation over an earlier one: Android's original boot image is on the tablet, and where the
+         ESP stays the boot menu starts the installer from it."""
+@@ -1292,6 +1317,185 @@ class TabletFlows(unittest.TestCase):
+         props = HOOK['parse_avb_footer'](self.boot_a(t))['props']
+         self.assertEqual(props['com.android.build.boot.os_version'], VERSION_PROPS['com.android.build.boot.os_version'])
+ 
++    def test_restore_checks_the_saved_disk_before_boot(self):
++        stock = host.stock_table()
++        for name, saved in (('guid', replace(stock, guid='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA')),
++                            ('size', replace(stock, sectors=stock.sectors + 1, last=stock.last + 1))):
++            with self.subTest(name):
++                t, _ = self.install('android-macos', self.tablet(name=name))
++                t.events.clear()
++                app = self.installer(t, 'restore-android')
++                backup = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++                record = json.loads((backup / 'backup.json').read_bytes())
++                data = host.captured(saved).encode()
++                (backup / 'table.txt').write_bytes(data)
++                (backup / 'backup.json').write_text(json.dumps(dict(record, table_sha256=host.sha(data))))
++                with self.assertRaisesRegex(ValueError, 'disk identity or geometry'):
++                    self.run_installer(app)
++                self.assertEqual(t.events, [])
++
++    def test_restore_stops_on_mixed_diagnostics_before_and_after_the_table(self):
++        t, _ = self.install('android-macos')
++        t.events.clear()
++        for after in (False, True):
++            app = self.installer(t, 'restore-android', run=int(after))
++            run = app.channel.run
++
++            def verify(command, *args, **kwargs):
++                if command.startswith('sgdisk --verify ') and (not after or t.table == host.stock_table()):
++                    return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                return run(command, *args, **kwargs)
++
++            app.channel.run = verify
++            with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                self.run_installer(app)
++            self.assertEqual(t.events, [('flash', 'init_boot_a'), ('flash', 'vendor_boot_a'), ('flash', 'boot_a'),
++                                        ('table', 'gpt')] if after else [])
++        t.events.clear()
++        with self.assertRaisesRegex(ValueError, 'no longer present'):
++            self.run_installer(self.installer(t, 'restore-android', run=2))
++        self.assertEqual(t.events, [])
++
++    def test_setup_keeps_failed_preflight_and_restore_logs_off_the_esp(self):
++        t, app = self.install('android-macos')
++        log = app.channel.esp_store(app.esp_device(t.table)) / tablet.LOG
++        log.write_bytes(b'previous log')
++        for index, (mode, after) in enumerate((('install', False), ('reinstall-macos', False),
++                                               ('restore-android', False), ('restore-android', True))):
++            with self.subTest(mode=mode, after=after):
++                sent, power = [], []
++                t.events.clear()
++
++                def make(action, **kw):
++                    app = self.installer(t, action, run=f'{index}-{bool(kw)}', **kw)
++                    run = app.channel.run
++
++                    def damaged(command, *args, **kwargs):
++                        if command.startswith('sgdisk --verify ') and (not after or t.table == host.stock_table()):
++                            return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, *args, **kwargs)
++
++                    if kw.get('events'):
++                        app.channel.run = damaged
++                    return app
++
++                server = setup.Server(lambda line: sent.append(json.loads(line)), installer=make,
++                                      mark=lambda: None, reboot=power.append, release=MACOS)
++                server.online = lambda: True
++                server.start()
++                self.assertTrue(server.esp_ready)
++                server.mode, server.layout = mode, 'android-macos' if mode == 'install' else None
++                server.run()
++                action = 'reboot' if after else 'poweroff'
++                server.handle(dict(action=action))
++                self.assertEqual(power, [action])
++                self.assertEqual(sent[-1]['screen'], 'error', sent[-1])
++                self.assertIn('GPT verification failed', sent[-1]['detail'])
++                self.assertIsNone(sent[-1]['log'])
++                self.assertIn('ERROR ', server.log.text())
++                if after:
++                    self.assertFalse(log.exists())
++                    self.assertEqual(t.table, host.stock_table())
++                else:
++                    self.assertEqual(log.read_bytes(), b'previous log')
++                self.assertEqual(t.events, [('flash', 'init_boot_a'), ('flash', 'vendor_boot_a'), ('flash', 'boot_a'),
++                                            ('table', 'gpt')] if after else [])
++                commands = server.installer.channel.commands
++                self.assertFalse([c for c in commands if 'fsck.fat' in c or 'mount -t vfat -w' in c or 'blkdiscard' in c])
++                if not after:
++                    self.assertFalse([c for c in commands if '--setrw' in c or '--backup=' in c])
++
++    def test_resume_checks_gpt_before_using_saved_state(self):
++        t = self.tablet()
++        self.stop_after(self.installer(t, 'install', 'android-macos'), 'format:macos_esp')
++        before = t.esp()
++        self.assertIn(tablet.STATE, before)
++        t.events.clear()
++        app = self.installer(t, 'install', 'android-macos', run=1)
++        run = app.channel.run
++
++        def damaged(command, *args, **kwargs):
++            if command.startswith('sgdisk --verify '):
++                return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
++            return run(command, *args, **kwargs)
++
++        app.channel.run = damaged
++        with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++            self.run_installer(app)
++        self.assertEqual(t.events, [])
++        self.assertEqual(t.esp(), before)
++        self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++
++    def test_restore_checks_both_kernel_targets_before_either_discard(self):
++        stock = host.stock_table()
++        for target in ('userdata', 'metadata'):
++            number = stock.part(target).number
++            for field in ('start', 'size', 'PARTN', 'PARTNAME', 'DEVNAME', 'DEVTYPE', 'link'):
++                with self.subTest(target=target, field=field):
++                    # Restoring the stock GPT removes the ESP and its backup.
++                    t, _ = self.install('android-macos', self.tablet(name=f'{target}-{field}'))
++                    block = t.root / f'sys/class/block/sda{number}'
++                    link = t.root / f'{CFG["disk"]}{number}'.lstrip('/')
++                    t.events.clear()
++                    app = self.installer(t, 'restore-android')
++                    write = app.write_table
++
++                    def stale(*args):
++                        write(*args)
++                        if field == 'link':
++                            link.unlink()
++                            link.symlink_to(f'../sdb{number}')
++                        elif field in ('start', 'size'):
++                            (block / field).write_text('1\n')
++                        else:
++                            info = block / 'uevent'
++                            info.write_text(info.read_text().replace(field + '=', field + '=other'))
++
++                    app.write_table = stale
++                    with self.assertRaisesRegex(ValueError, target):
++                        self.run_installer(app)
++                    self.assertEqual(t.events, [('flash', name) for name in ('init_boot_a', 'vendor_boot_a', 'boot_a')]
++                                     + [('table', 'gpt')])
++                    self.assertFalse(any(c.startswith('blkdiscard ') for c in app.channel.commands))
++
++    def test_install_and_resume_recheck_linux_before_discard(self):
++        t = self.tablet()
++        for run in (0, 1):
++            app = self.installer(t, 'install', 'android-linux-macos', run=run)
++            if not run:
++                write = app.write_table
++
++                def stale(*args):
++                    write(*args)
++                    number = t.table.part('linux_rootfs').number
++                    (t.root / f'sys/class/block/sda{number}/start').write_text('1\n')
++
++                app.write_table = stale
++            with self.assertRaisesRegex(ValueError, 'linux_rootfs'):
++                self.run_installer(app)
++            self.assertEqual(app.resumed, bool(run))
++            self.assertEqual([event[1] for event in t.events if event[0] == 'erase'], ['userdata', 'metadata'])
++
++    def test_discard_ignores_duplicate_labels_on_an_external_disk(self):
++        t = self.tablet()
++        for mode in ('install', 'restore-android'):
++            with self.subTest(mode=mode):
++                app = self.installer(t, mode, 'android-linux-macos' if mode == 'install' else None)
++                write = app.write_table
++                names = ['userdata', 'metadata'] + (['linux_rootfs', 'linux_data'] if mode == 'install' else [])
++
++                def duplicate(*args):
++                    write(*args)
++                    for name in names:
++                        block = t.root / 'sys/class/block' / ('external-' + name)
++                        block.mkdir()
++                        (block / 'uevent').write_text(f'DEVNAME=sdb1\nPARTNAME={name}\n')
++
++                app.write_table = duplicate
++                self.run_installer(app)
++                self.assertEqual([c for c in app.channel.commands if c.startswith('blkdiscard ')],
++                                 ['blkdiscard /dev/sda' + str(t.table.part(n).number) for n in names])
++
+     def test_restore_android_writes_the_triplet_before_the_table(self):
+         t, _ = self.install('android-macos')
+         t.events.clear()
+@@ -2467,14 +2671,30 @@ class SelfUpdate(unittest.TestCase):
+             shown = self.press(server, action='mode', value='update')
+             self.assertEqual((shown['screen'], shown['download_mib']), ('wifi', mib))
+ 
+-    def test_an_old_log_does_not_describe_a_new_failure(self):
++    def server_with_update(self):
+         server = self.server(lambda: None)
+-        server.installer = server.probe
++        server.installer = server.make('update-installer', **dict(server.options, work=self.dir / 'update'))
++        with contextlib.redirect_stdout(self.log):
++            server.installer.connect()
++        return server
++
++    def test_an_old_log_does_not_describe_a_new_failure(self):
++        server = self.server_with_update()
+         for failure, log in ((None, tablet.LOG), (OSError('No space left on device'), None)):
+             with mock.patch.object(server.installer, 'put_bytes', side_effect=failure):
+                 server.fail('download', RuntimeError('HTTP 404'))
+             self.assertEqual(self.sent[-1], dict(screen='error', step='download', detail='HTTP 404', log=log))
+ 
++    def test_failed_constructor_cannot_flush_with_a_previous_installer(self):
++        server = self.server_with_update()
++        server.mode = 'restore-android'
++        with mock.patch.object(server, 'make', side_effect=ValueError('constructor failed')), \
++                mock.patch.object(server.installer, 'esp') as mount:
++            server.run()
++            server.handle(dict(action='poweroff'))
++        self.assertEqual(self.sent[-1]['detail'], 'constructor failed')
++        mount.assert_not_called()
++
+     def test_a_check_that_the_user_left_does_not_change_the_screen(self):
+         answer = threading.Event()
+ 
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 77e28dcf..1eae539a 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -530,6 +530,7 @@ class Installer:
+         keep = getattr(self.args, 'keep_android_linux', False)
+         self.validate_bundle()
+         self.check_memory()
++        self.verify_gpt()
+         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
+         self.validate_next_boot()
+         new = plan(self.table, self.args.layout, self.manifest['disk_bytes'],
+@@ -658,7 +659,14 @@ class Installer:
+              'partitions. Restore stock Android first (e.g. tools/install restore-android or erhai-switch) before '
+              f'installing --layout {self.args.layout}')
+ 
++    def verify_gpt(self):
++        # sgdisk can reconstruct a damaged copy in memory and then report success for that reconstruction.
++        checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
++        need(re.search(r'^No problems found\.', checked, re.M) and not re.search(r'\b(error|crcs?|corrupt)\b', checked, re.I),
++             'GPT verification failed; keep backup and stop')
++
+     def unchanged(self, table):
++        self.verify_gpt()
+         need(parse(self.channel.run('installer-device inspect')) == table, 'GPT changed since planning')
+ 
+     def write_table(self, original, new, cmd):
+@@ -667,8 +675,7 @@ class Installer:
+         if cmd:
+             self.channel.run('blockdev --setrw ' + CFG['disk'])
+             self.channel.run(shlex.join(cmd))
+-            checked = self.channel.run('sgdisk --verify ' + CFG['disk'])
+-            need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
++            self.verify_gpt()
+         actual = parse(self.channel.run('installer-device inspect'))
+         need(actual == new, 'Written GPT differs from plan')
+ 
+@@ -734,8 +741,7 @@ class Installer:
+         new = Table(saved['sectors'], saved['last'], saved['guid'],
+                     [Partition(**p) for p in saved['parts']])
+         need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
+-        need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']),
+-             'Live GPT is invalid')
++        self.verify_gpt()
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -1419,8 +1425,11 @@ class Installer:
+         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+         saved = parse((backup / 'table.txt').read_text())
+         kind = validate(saved)
++        need((saved.guid, saved.sectors) == (self.table.guid, self.table.sectors),
++             'Backup disk identity or geometry differs')
+         place = lambda table: [(p.number, p.first, p.last, p.name, p.guid) for p in table.parts[:14]]
+         need(place(saved) == place(self.table), 'Protected partitions differ from backup')
++        self.verify_gpt()
+         saved.parts[:14] = self.table.parts[:14]
+         return stock(saved) if kind.endswith('macos') else saved
+ 
+@@ -1466,11 +1475,14 @@ class Installer:
+             self.fb.flash(name, images / (name + '.img'))
+         self.reconnect()
+ 
+-    def restore_table(self, original):
+-        self.write_table(self.table, original, commands(self.table, original))
+-        self.to_bootloader()
++    def erase_android(self, table):
+         for name in ('userdata', 'metadata'):
+             self.fb.run('erase', name)
++
++    def restore_table(self, planned_from, original):
++        self.write_table(planned_from, original, commands(planned_from, original))
++        self.to_bootloader()
++        self.erase_android(original)
+         if self.android == 'b':
+             print('Original GPT restored. Android is in slot B: with the tablet in fastboot, run '
+                   'fastboot --set-active=b && fastboot reboot', flush=True)
+@@ -1483,7 +1495,9 @@ class Installer:
+         record = json.loads((backup / 'backup.json').read_text())
+         original = self.original_table(backup, record)
+         images = self.original_boot(backup, record)
+-        cmd = commands(self.table, original)
++        # restore_boot reconnects and replaces the inspected table and slot report.
++        planned_from = self.table
++        cmd = commands(planned_from, original)
+         show(original)
+         if images:
+             for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
+@@ -1496,8 +1510,11 @@ class Installer:
+             print('Read-only recovery plan. Add --erase-android to restore and erase Android data.')
+             return
+         if images:
++            android, wanted = self.android, self.wanted
+             self.restore_boot(images)
+-        self.restore_table(original)
++            need(self.android == android, 'Android slot changed during restore')
++            need(self.wanted == wanted, 'vendor_boot expectation changed during restore')
++        self.restore_table(planned_from, original)
+         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
+ 
+ 
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index d44b2582..2567554b 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -491,10 +491,12 @@ class Server(tablet.Events):
+     def flush_log(self):
+         """Copy the log to the ESP once it holds the installer's directory. Returns its path there, None when it was not copied."""
+         installer = getattr(self, 'installer', None)
+-        if installer is None or not installer.has_esp():
++        # Restore removes the ESP. Installation may replace it, even when the probe found an old one.
++        if installer is None or installer.mode == 'restore-android':
+             return None
+         state = getattr(installer, 'state', None) or {}
+-        if not (state.get('esp') or self.esp_ready):
++        ready = state.get('esp') if installer.mode in ('install', 'reinstall-macos') else self.esp_ready
++        if not ready or not installer.has_esp():
+             return None
+         try:
+             with installer.esp(write=True) as root:
+@@ -509,6 +511,7 @@ class Server(tablet.Events):
+     # The transaction.
+ 
+     def run(self):
++        self.installer = None
+         self.progress = self.new_progress()
+         self.show_progress()
+         try:
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index e654d278..91c6d8c7 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -630,6 +630,7 @@ class TabletInstaller(main.Installer):
+         self.events.step('check')
+         self.check_power()
+         self.check_memory()
++        self.verify_gpt()
+         self.assembly()['preflight']()
+         esp = self.read_esp()
+         self.state = self.start(esp)
+@@ -694,7 +695,7 @@ class TabletInstaller(main.Installer):
+         handlers = dict(
+             table=lambda name: self.repartition(original, new, cmd, returns),
+             format=lambda name: self.format_esp(new, stays, keep),
+-            erase=lambda name: self.fb.run('erase', name),
++            erase=lambda name: self.fb.discard(self.erase_device(new.part(name))),
+             flash=lambda name: self.flash_nvram(new),
+             environment=lambda name: self.fetch_env(new),
+             assemble=lambda name: self.assemble(new),
+@@ -974,16 +975,39 @@ class TabletInstaller(main.Installer):
+             self.fb.flash('boot_a', backup / 'boot_a.img')
+             raise
+ 
++    def erase_device(self, part):
++        # The kernel may still have the old layout. A USB disk may also carry the same partition label.
++        number = str(part.number)
++        node = self.path(CFG['disk']).resolve().name + number
++        device = '/dev/' + node
++        block = self.path('/sys/class/block') / node
++        info = dict(line.split('=', 1) for line in (block / 'uevent').read_text().splitlines())
++        # As in boot_slot.mark_live, sysfs counts in 512-byte units, even on a 4 KiB disk.
++        start, size = (int((block / key).read_text()) * 512 for key in ('start', 'size'))
++        need(self.path(CFG['disk'] + number).resolve() == self.path(device) and
++             info.get('DEVNAME') == node and info.get('DEVTYPE') == 'partition' and
++             info.get('PARTN') == number and info.get('PARTNAME') == part.name and
++             start == part.first * CFG['sector_bytes'] and size == part.size,
++             f'Kernel partition differs from the planned GPT: {part.name}')
++        return device
++
++    def erase_android(self, table):
++        devices = [self.erase_device(table.part(name)) for name in ('userdata', 'metadata')]
++        for device in devices:
++            self.fb.discard(device)
++
+     def restore_android(self):
+         self.events.step('check')
+         self.check_power()
++        need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
+         backup, record = self.load_backup()
++        planned_from = self.table
+         original, images = self.original_table(backup, record), self.original_boot(backup, record)
+         self.events.step('boot')
+         if images:
+             self.restore_boot(images)
+         self.events.step('partition')
+-        self.restore_table(original)
++        self.restore_table(planned_from, original)
+ 
+     def run(self):
+         try:
+diff --git a/tools/installer/transport.py b/tools/installer/transport.py
+index 22f9b6a4..a33a07bc 100644
+--- a/tools/installer/transport.py
++++ b/tools/installer/transport.py
+@@ -357,9 +357,7 @@ class LocalFastboot:
+         print('LOCAL fastboot ' + shlex.join(args), flush=True)
+         if args[0] == 'getvar':
+             return f'{args[1]}: {self.variable(args[1])}\n'
+-        if args[0] == 'erase':
+-            self.erase(args[1])
+-        elif 'flash' in args:
++        if 'flash' in args:
+             self.flash(args[-2], args[-1])
+         elif args[0] != 'reboot':   # the setup server restarts the tablet once the user has seen the result
+             raise ValueError('Not available on the tablet: fastboot ' + args[0])
+@@ -407,9 +405,9 @@ class LocalFastboot:
+         node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
+         return '/dev/' + node
+ 
+-    def erase(self, name):
++    def discard(self, device):
+         self.shell.run('blockdev --setrw ' + self.disk)
+-        self.shell.run('blkdiscard ' + quote(self.device(name)))
++        self.shell.run('blkdiscard ' + quote(device))
+ 
+     def flash(self, name, path):
+         self.shell.run('blockdev --setrw ' + self.disk)

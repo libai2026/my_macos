@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+cd "$here/../../upstream"
+python3 - "$out" <<'PY'
+from pathlib import Path
+import subprocess, sys
+
+out = Path(sys.argv[1])
+gpu = Path("drivers/soc/gpu/Sm8750Gpu/adreno830")
+header = (gpu / "A830Rings.h").read_text()
+native = (gpu / "NativeAdrenoRing.h").read_text()
+def line(text, marker):
+    found, = (row for row in text.splitlines() if marker in row)
+    return found + "\n"
+
+# Record each kind separately. The subtraction does not impose operand order.
+with (out / "loads.inc").open("w") as f:
+    for method, log in [("lastSubmitted", "submitted"), ("completed", "retired")]:
+        load = line(native, f"uint32_t {method}() const {{return __atomic_load_n")
+        f.write(load.replace("{return", "{" + log + ".push_back(id);return"))
+with (out / "policy.inc").open("w") as f:
+    for marker in ["uint64_t PatienceNs=", "uint64_t AheadNs=", "bool busy(unsigned ring)"]:
+        f.write(line(header, marker))
+source = gpu / "A830Rings.cpp"
+original = subprocess.check_output(["git", "show", "c19de4b5e850b762a1ce3d471b4d2b8133ddfad8:" + str(source)], text=True)
+for name, text in [("Original", original), ("Revised", source.read_text())]:
+    begin = text.index("void A830Rings::charge(")
+    end = text.index("/* a8xx_preempt_trigger", begin)
+    (out / (name + ".inc")).write_text(text[begin:end].replace("A830Rings::", name + "::"))
+PY
+c++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" "$here/ring-reads.cpp" -o "$out/test"
+"$out/test"

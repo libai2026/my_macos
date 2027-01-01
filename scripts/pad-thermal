@@ -1,0 +1,514 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# One read per service per snapshot. Keep registry data in memory and emit only typed scalars.
+set -eu
+export LC_ALL=C
+usage='Usage: pad-thermal [--cpu | --standby | --charge | --bluetooth | --pen | --brightness]'
+case "$#:${1-}" in
+    0:|1:--cpu|1:--standby|1:--charge|1:--bluetooth|1:--pen|1:--brightness) ;;
+    1:--help) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
+if [ "$(uname -s)" != Darwin ]; then
+    echo 'Run this read-only check on the tablet under macOS.' >&2
+    exit 2
+fi
+
+# XNU k27 0061/0062/0064. A suspend attempt can be vetoed before CPUs park.
+# Keep the snapshot tolerant of older kernels. For a comparison require all
+# outcome counters and a consistent total at both ends of the interval.
+sleep_fields() {
+    report=$(sysctl -n machdep.sm8750_sleep 2>/dev/null) || report=
+    printf '%s\n' "$report" | awk -F';' -v mode="$1" '
+        function count(v) { return v ~ /^[0-9]+$/ && v+0 <= 9007199254740991 }
+        function value(v) { return count(v) ? v : "unknown" }
+        BEGIN {
+            split("power-key lid usb volume-down timer irq keyboard cancelled", names, " ")
+            split("aosd cxsd ddr", tags, " ")
+        }
+        {
+            for (i=1; i<=NF; i++) {
+                n=split($i,w," ")
+                if (w[1]=="suspends") {
+                    summaries++
+                    attempts=w[2]
+                    if (w[3]=="(aborted" && w[4] ~ /^[0-9]+\),?$/) {
+                        sub(/\),?$/, "", w[4])
+                        aborted=w[4]
+                    }
+                    if (n==12 && w[5]=="last" && count(w[6]) && w[7]=="ms" && w[8]=="by" &&
+                        w[10]=="total" && w[12]=="ms") total=w[11]
+                } else if (w[1]=="wakes:") {
+                    lists++
+                    for (j=2; j<n; j+=2) wakes[w[j]]=w[j+1]
+                    if (n!=17) bad=1
+                } else if (w[1]=="driver" && w[2]=="cancels") {
+                    cancels++
+                    if (n==5 && count(w[3]) && w[4] ~ /^\([0-9]+$/ && w[5]=="refused)") {
+                        refused=substr(w[4],2)
+                    }
+                } else if (w[1]=="LLCC" && w[2]=="island") {
+                    # The live report contains a semicolon before "boot".
+                    islands++
+                    if ($i !~ /^ LLCC island (reserved|not reserved|not read yet) \(live: [0-9]+ reads, [0-9]+ reserved, last (0|0x[0-9a-f]+)\/(0|0x[0-9a-f]+)$/ ||
+                        $(i+1) !~ /^ boot (reserved|not reserved|not read)\)( \[early\])?$/) continue
+                    reads=w[n-5]
+                    reserved=w[n-3]
+                } else if (w[1]=="rpmh") {
+                    for (j=2; j+4<=n; j+=5) {
+                        tag=(w[j]=="ddr." ? "ddr" : w[j])
+                        if (++seen[tag]!=1 || !count(w[j+1]) || w[j+1]+0>4294967295 ||
+                            w[j+2]!="entries" || w[j+4] !~ /^s,?$/ ||
+                            w[j+3] !~ /^[0-9]+\.[0-9][0-9][0-9]$/) continue
+                        sub(/\./, "", w[j+3])
+                        if (count(w[j+3])) {
+                            ms[tag]=w[j+3]+0
+                            entries[tag]=w[j+1]
+                        }
+                    }
+                }
+            }
+        }
+        END {
+            if (mode=="snapshot") {
+                print "suspends", value(attempts)
+                print "usb_wakes", value(wakes["usb"])
+                print "sleep_aborted", value(aborted)
+                print "sleep_cancelled", value(wakes["cancelled"])
+                print "sleep_total_ms", value(total)
+                exit
+            }
+            if (NR!=1 || $1!="on" || summaries!=1 || lists!=1 || bad ||
+                !count(attempts) || !count(aborted) || !count(total)) exit 2
+            outcomes=aborted+0
+            for (i=1; i<=8; i++) {
+                if (!count(wakes[names[i]])) exit 2
+                outcomes+=wakes[names[i]]
+            }
+            if (attempts+0!=outcomes) exit 2
+            print "sleep_attempts", attempts
+            print "sleep_aborted", aborted
+            print "sleep_cancelled", wakes["cancelled"]
+            print "sleep_ms", total
+            for (i=1; i<=7; i++) {
+                key=names[i]
+                gsub(/-/, "_", key)
+                print key "_wakes", wakes[names[i]]
+            }
+            for (i=1; i<=3; i++) {
+                tag=tags[i]
+                if (seen[tag]==1 && tag in ms) {
+                    printf "%s_ms %.0f\n", tag, ms[tag]
+                    print tag "_entries", entries[tag]
+                } else {
+                    print tag "_ms unknown"
+                    print tag "_entries unknown"
+                }
+            }
+            print "driver_cancel_refused", (cancels==1 ? value(refused) : "unknown")
+            live=islands==1 && count(reads) && count(reserved) && reserved+0<=reads+0
+            print "llcc_reads", (live ? reads : "unknown")
+            print "llcc_reserved", (live ? reserved : "unknown")
+        }'
+}
+
+if [ "${1-}" = --standby ]; then
+    unavailable() {
+        echo 'Sleep counters disabled, missing or inconsistent. No interval reported.' >&2
+        exit 2
+    }
+    before=$(sleep_fields interval) || unavailable
+    echo 'Lock the screen normally. After waking and unlocking, press Return here.' >&2
+    IFS= read -r _ || exit 2
+    after=$(sleep_fields interval) || unavailable
+    printf '%s\n%s\n' "$before" "$after" | awk '
+        !($1 in first) { first[$1]=$2; order[++n]=$1; next }
+        {
+            if ($2=="unknown" || first[$1]=="unknown" || $2+0<first[$1]+0) {
+                if ($1 !~ /^((aosd|cxsd|ddr)_(ms|entries)|llcc_(reads|reserved)|driver_cancel_refused)$/) bad=1
+                delta[$1]="unknown"
+            } else delta[$1]=$2-first[$1]
+        }
+        END {
+            if (bad || (delta["sleep_attempts"]==delta["sleep_aborted"]+delta["sleep_cancelled"] &&
+                        delta["sleep_ms"]!=0)) exit 2
+            split("aosd cxsd ddr", tags, " ")
+            for (i=1; i<=3; i++) {
+                tag=tags[i]
+                if (delta[tag "_entries"]=="unknown" || delta[tag "_ms"]=="unknown")
+                    delta[tag "_entries"]=delta[tag "_ms"]="unknown"
+            }
+            if (delta["llcc_reads"]=="unknown" || delta["llcc_reserved"]=="unknown" ||
+                delta["llcc_reserved"]>delta["llcc_reads"])
+                delta["llcc_reads"]=delta["llcc_reserved"]="unknown"
+            for (i=1; i<=n; i++) {
+                key=order[i]
+                print key "=" (delta[key]=="unknown" ? "unknown" : sprintf("%.0f", delta[key]))
+            }
+        }' || unavailable
+    exit 0
+fi
+
+snapshot() {
+    ioreg -a -r -c "$1" -d 1 2>/dev/null || return 1
+}
+
+field() {
+    value=$(printf '%s' "$data" | plutil -extract "${4:-0}.$2" raw -expect "${3:-integer}" -o - - 2>/dev/null) || value=
+    printf '%s %s\n' "$1" "${value:-unknown}"
+}
+
+# A connected external display may precede the panel in either snapshot.
+# The driver has at most two outputs. Do not choose among ambiguous panels.
+panel_field() {
+    data=$(snapshot NativeGopDisplay) || return 1
+    if printf '%s' "$data" | plutil -type 2 - >/dev/null 2>&1; then return 1; fi
+    for i in 0 1; do
+        if printf '%s' "$data" | plutil -type "$i.NativeGopDisplayRole" - >/dev/null 2>&1; then continue; fi
+        case "$(field external external bool "$i")" in
+            'external false'|'external 0') field "$1" "$2" integer "$i" ;;
+        esac
+    done
+}
+
+if [ "${1-}" = --brightness ]; then
+    brightness_sample() {
+        panel_field brightness_swaps erhai-swap-brightness-count || return 1
+        data=$(snapshot ErhaiBacklight) || data=
+        field backlight_request erhai-backlight-request
+        data=$(snapshot Sm8750Sensors) || data=
+        field light_samples sm8750-sensors-light-valid-samples
+        data=$(snapshot Sm8750Dpu) || data=
+        field dpu_frames sm8750-dpu-frames
+        field dpu_flips sm8750-dpu-flips
+    }
+    brightness_unavailable() {
+        echo 'Built-in brightness counter missing, ambiguous or reset. No interval reported.' >&2
+        exit 2
+    }
+    before=$(brightness_sample) || brightness_unavailable
+    sleep 10 || brightness_unavailable
+    after=$(brightness_sample) || brightness_unavailable
+    # The drivers refresh these counters independently. Report changes only,
+    # not a frame rate or a count of physical backlight writes.
+    printf '%s\n%s\n%s\n' "$before" next_sample "$after" | awk '
+        BEGIN {
+            s=0
+            n=split("brightness_swaps backlight_request light_samples dpu_frames dpu_flips", keys, " ")
+        }
+        $1=="next_sample" { s=1; next }
+        {
+            maxval=($1=="backlight_request" || $1=="dpu_flips") ? 9007199254740991 : 4294967295
+            if (++seen[s,$1]==1 && $2 ~ /^[0-9]+$/ && $2+0<=maxval) v[s,$1]=$2+0
+        }
+        END {
+            for (i=1; i<=n; i++) {
+                k=keys[i]
+                if (seen[0,k]!=1 || seen[1,k]!=1 || !((0,k) in v) || !((1,k) in v) || v[1,k]<v[0,k]) {
+                    if (k=="brightness_swaps") exit 1
+                    print k "_delta=unknown"
+                } else printf "%s_delta=%.0f\n", k, v[1,k]-v[0,k]
+            }
+        }' || brightness_unavailable
+    exit 0
+fi
+
+# The survey is taken once at startup. DPTimingModeId is the selected mode,
+# not the scan rate of an idle panel. External displays reuse the same IDs.
+if [ "${1-}" = --pen ]; then
+    pen_sample() {
+        report=$(sysctl -n machdep.erhai_touch_native 2>/dev/null) || return 1
+        printf '%s\n' "$report" | awk '
+            BEGIN { n=split("sent penframes penbad penlost reloads", keys, " ") }
+            {
+                for (i=1; i<=NF; i++) {
+                    split($i, w, "=")
+                    for (j=1; j<=n; j++) if (w[1]==keys[j]) {
+                        if (++seen[j]>1 || $i !~ /^[a-z]+=[0-9]+$/ || w[2]+0>9007199254740991) bad=1
+                        v[j]=w[2]
+                    }
+                }
+            }
+            END {
+                if (NR!=1 || bad) exit 1
+                for (j=1; j<=n; j++) {
+                    if (!seen[j]) exit 1
+                    print keys[j], v[j]
+                }
+            }' || return 1
+        data=$(snapshot ErhaiTouchHID) || data=
+        field pen_in_use ErhaiPenInUse bool
+        field pen_type ErhaiPenType
+        field pen_scan_error ErhaiPenScanError bool
+        panel_field panel_mode DPTimingModeId || :
+    }
+    pen_unavailable() {
+        echo 'Touch counters missing or reset. No interval reported.' >&2
+        exit 2
+    }
+    data=$(snapshot Sm8750Dpu) || data=
+    survey=$(field survey_millihz sm8750-dpu-refresh-mhz)
+    before=$(pen_sample) || pen_unavailable
+    echo 'Use the pen and a finger on the built-in display for 10 seconds.' >&2
+    sleep 10 || pen_unavailable
+    after=$(pen_sample) || pen_unavailable
+    printf '%s\n%s\n%s\n%s\n' "$survey" "$before" next_sample "$after" | awk '
+        function scalar(v) {
+            if (v=="true") return 1
+            if (v=="false") return 0
+            return v ~ /^[0-9]+$/ && v+0<=9007199254740991 ? v : "unknown"
+        }
+        function mode(s, id) {
+            id=val[s,"panel_mode"]
+            if (count[s]!=1) return "unknown"
+            return id==1000 ? 120 : id==1001 ? 144 : id==1002 ? 90 : "unknown"
+        }
+        BEGIN { s=0; n=split("sent penframes penbad penlost reloads", keys, " ") }
+        $1=="next_sample" { s=1; next }
+        { val[s,$1]=scalar($2); if ($1=="panel_mode") count[s]++ }
+        END {
+            for (i=1; i<=n; i++) {
+                a=val[0,keys[i]]; b=val[1,keys[i]]
+                if (a=="unknown" || b=="unknown" || b+0<a+0) exit 1
+                delta[i]=b-a
+            }
+            print "boot_survey_millihz=" val[0,"survey_millihz"]
+            for (s=0; s<=1; s++) {
+                suffix=s ? "_after=" : "_before="
+                print "panel_nominal_hz" suffix mode(s)
+                print "pen_in_use" suffix val[s,"pen_in_use"]
+                print "pen_type" suffix val[s,"pen_type"]
+                print "pen_scan_error" suffix val[s,"pen_scan_error"]
+            }
+            for (i=1; i<=n; i++) printf "%s_delta=%.0f\n", keys[i], delta[i]
+        }' || pen_unavailable
+    exit 0
+fi
+
+# Values are published by the H4 worker itself, at most once per five
+# seconds. A quiet or stalled worker can leave the same snapshot in place.
+if [ "${1-}" = --bluetooth ]; then
+    bt_sample() {
+        data=$(snapshot Sm8750Bluetooth) || return 1
+        {
+            field bt_rx_bytes sm8750-bt-h4-rx-bytes
+            field bt_tx_bytes sm8750-bt-h4-tx-bytes
+            field bt_irqs sm8750-bt-irq-count
+            field bt_backpressure sm8750-bt-h4-backpressure
+            field bt_resyncs sm8750-bt-h4-resyncs
+        } | awk 'NF!=2 || $2 !~ /^[0-9]+$/ || $2+0>9007199254740991 {exit 1} {print}'
+    }
+    bt_unavailable() {
+        echo 'Bluetooth counters missing or reset. No interval reported.' >&2
+        exit 2
+    }
+    before=$(bt_sample) || bt_unavailable
+    sleep 10 || bt_unavailable
+    after=$(bt_sample) || bt_unavailable
+    printf '%s\n%s\n' "$before" "$after" | awk '
+        !($1 in first) { first[$1]=$2; order[++n]=$1; next }
+        {
+            if ($2+0<first[$1]+0) bad=1
+            delta[$1]=$2-first[$1]
+        }
+        END {
+            if (bad || n!=5 || NR!=10) exit 1
+            for (i=1; i<=n; i++) printf "%s=%.0f\n", order[i], delta[order[i]]
+        }' || bt_unavailable
+    exit 0
+fi
+
+# Take a single snapshot of each service. The adapter rating, UCSI contract
+# and measured input can come from different paths (PowerSourceMap.h).
+if [ "${1-}" = --charge ]; then
+    power=$(snapshot ErhaiPower) || power=
+    battery=$(snapshot AppleSmartBattery) || battery=
+    {
+        data=$power
+        field channel_up PMICChannelUp bool
+        field charger_service_ready ChargerServiceReady bool
+        field telemetry_valid TelemetryValid bool
+        field usb_online ExternalOnline
+        field usb_adapter_type USBAdapterType
+        field path ChargeModel.Path
+        field path_reason ChargeModel.PathReason
+        field usb_input_limit_raw USBInputLimitRaw
+        field contract_backoff_ms ChargeModel.BackoffMS
+        field svooc_backoff_ms ChargeModel.SvoocBackoffMS
+        field svooc_evidence ChargeModel.SvoocEvidence bool
+        field brick_id_tried ChargeModel.BrickIdTried bool
+        field svooc_reserved ChargeModel.SvoocReserved bool
+        field pump_open_timeouts ChargeModel.PumpOpenTimeouts
+        field pump_close_timeouts ChargeModel.PumpCloseTimeouts
+        field last_path LastCharge.Path
+        field last_path_reason LastCharge.PathReason
+        field last_peak_mw LastCharge.PeakMW
+        field last_duration_ms LastCharge.DurationMS
+        field suspended ChargeModel.InputSuspended bool
+        field held ChargeModel.Held bool
+        field charge_cpu_assertion ChargeCpuAssertion bool
+        field contract_known AdapterContractKnown bool
+        field contract_mv ContractMillivolts
+        field contract_ma ContractMilliamps
+        field connector_known ConnectorStatusKnown bool
+        field ucsi_stage UCSIStage
+        field ucsi_error UCSIError
+        field ucsi_timeouts UCSITimeouts
+        field ucsi_quarantined ChargeModel.UCSIQuarantined bool
+        field ucsi_relinks ChargeModel.UCSIRelinks
+        field refresh_ms LastRefreshUptimeMS
+        field status_ms UCSIStatusUptimeMS
+        data=$battery
+        field external AppleRawExternalConnected bool
+        field charging IsCharging bool
+        field adapter_w AdapterDetails.Watts
+        field input_mv PowerTelemetryData.SystemVoltageIn
+        field input_ma PowerTelemetryData.SystemCurrentIn
+        field input_w PowerTelemetryData.SystemPowerIn
+    } | awk '
+        {
+            key=$1
+            v=$2
+            if (v=="true") v=1
+            if (v=="false") v=0
+            if (NF!=2 || v !~ /^-?[0-9]+$/ || v+0 > 9007199254740991) v="unknown"
+            else if (key=="usb_input_limit_raw" && v+0>=4294967295) v="unknown"
+            else if (key=="ucsi_error") {
+                if (v+0 < -2147483648 || v+0 > 4294967295) v="unknown"
+                else if (v+0 >= 2147483648) v=sprintf("%.0f",v-4294967296)
+            } else if (v+0 < 0) v="unknown"
+            value[key]=v
+            if (key!="refresh_ms" && key!="status_ms") order[++n]=key
+        }
+        END {
+            age="unknown"
+            if (value["status_ms"]+0>0 && value["refresh_ms"]+0>=value["status_ms"]+0)
+                age=sprintf("%.0f",value["refresh_ms"]-value["status_ms"])
+            if (value["contract_known"]!="1")
+                value["contract_mv"]=value["contract_ma"]="unknown"
+            if (value["telemetry_valid"]!="1" || value["external"]!="1" ||
+                value["input_mv"]+0<=0 || value["input_ma"]+0<=0 || value["input_w"]=="unknown")
+                value["input_w"]="unknown"
+            else value["input_w"]=sprintf("%.3f",value["input_w"]/1000)
+            for (i=1; i<=n; i++) print order[i] "=" value[order[i]]
+            print "ucsi_age_at_refresh_ms=" age
+            if (value["channel_up"]=="unknown" && value["external"]=="unknown") exit 2
+        }'
+    exit 0
+fi
+
+# A single sample, before running plutil. comm excludes arguments. Never
+# print arbitrary executable names, paths, PIDs or the original ps output.
+cpu_load() {
+    # A failed ps may already have produced some rows. Reject that sample.
+    { ps -A -ww -o pcpu= -o rss= -o comm= 2>/dev/null || printf '\nfailed\n'; } | awk '
+        BEGIN {
+            n=split("ToDesk WindowServer VTDecoderXPCService kernel_task MTLCompilerService loginwindow corebrightnessd PerfPowerServices ControlCenter logd", names, " ")
+            split("todesk windowserver vtdecoder kernel mtlcompiler loginwindow corebrightnessd perfpower controlcenter logd other", keys, " ")
+            for (i=1; i<=n; i++) group[names[i]]=i
+        }
+        # The target has eight logical CPUs. Process load is per core.
+        NF < 3 || $1 !~ /^[0-9]+([.][0-9]+)?$/ || $1+0 > 800 ||
+            $2 !~ /^[0-9]+$/ || $2+0 > 9007199254740991 { bad=1; next }
+        {
+            pct=$1+0
+            rss=$2+0
+            sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[0-9]+[[:space:]]+/, "")
+            sub(/^.*\//, "")
+            sub(/[[:space:]]+$/, "")
+            i=($0 in group) ? group[$0] : n+1
+            seen[i]++
+            load[i]+=pct
+            if (i==n+1 && pct>other_max) other_max=pct
+            # Adding resident sizes could count the same shared pages more than once.
+            if (i==group["MTLCompilerService"] && rss>largest) largest=rss
+        }
+        END {
+            if (bad || !NR) exit 1
+            for (i=1; i<=n+1; i++) {
+                printf "%s_processes=%d\n", keys[i], seen[i]
+                printf "%s_cpu_pct=%s\n", keys[i], seen[i] ? sprintf("%.1f", load[i]) : "unknown"
+            }
+            printf "other_max_cpu_pct=%s\n", seen[n+1] ? sprintf("%.1f", other_max+0) : "unknown"
+            printf "mtlcompiler_max_rss_kib=%s\n", seen[group["MTLCompilerService"]] ? sprintf("%.0f", largest+0) : "unknown"
+        }'
+}
+
+# Capture before starting the individual plutil processes. These reads are sequential.
+cpu_failed=0
+if [ "${1-}" = --cpu ]; then
+    if load=$(cpu_load); then
+        printf '%s\n' "$load"
+    else
+        echo 'Process CPU sample unavailable. Reporting thermal readings only.' >&2
+        cpu_failed=1
+    fi
+fi
+thermal=$(snapshot Sm8750Thermal) || thermal=
+policy=$(snapshot Sm8750Policy) || policy=
+battery=$(snapshot AppleSmartBattery) || battery=
+sleep_status=$(sleep_fields snapshot)
+
+{
+    data=$thermal
+    field thermal_state thermal-state
+    field thermal_warning_level thermal-warning-level
+    field cpu_thermal_limit_pct cpu-speed-limit
+    field cpu_c hottest-cpu-deci-c
+    field gpu_c gpu-temp-deci-c
+    field skin_c skin-mC
+    field xo_c xo-mC
+    field gpu_cooling_state gpu-cooling-state
+    field gpu_thermal_limit_mhz gpu-ceiling-khz
+    field thermal_lpm low-power-mode bool
+    for n in 0 1; do
+        field "cpu${n}_c" "cpu$n-temp-deci-c"
+        field "cpu${n}_cooling_state" "cpu$n-cooling-state"
+        field "cpu${n}_mhz" "cpu$n-current-khz"
+        field "cpu${n}_ceiling_mhz" "cpu$n-ceiling-khz"
+    done
+    data=$policy
+    field policy_lpm sm8750-policy-lpm
+    field gpu_policy_limit_mhz sm8750-policy-gpu-khz
+    data=$battery
+    field battery_c Temperature
+    field system_w PowerTelemetryData.SystemLoad
+    field external AppleRawExternalConnected bool
+    field charging IsCharging bool
+    printf '%s\n' "$sleep_status"
+} | awk '
+    BEGIN { scale["cpu_c"]=scale["cpu0_c"]=scale["cpu1_c"]=scale["gpu_c"]=10
+            scale["battery_c"]=100; scale["skin_c"]=scale["xo_c"]=1000 }
+    {
+        key=$1
+        v=$2
+        if (v == "true") v=1
+        if (v == "false") v=0
+        # Critical publishes the trip in place of the CPU peak, then skips the
+        # normal sensor, frequency and cooling properties. Do not reuse those.
+        if (critical && (key ~ /^cpu[01]_/ || key ~ /^(cpu_c|gpu_c|skin_c|xo_c|gpu_cooling_state|gpu_thermal_limit_mhz)$/))
+            v="unknown"
+        if (v !~ /^-?[0-9]+$/ || NF != 2) v="unknown"
+        else if (key=="thermal_state") {
+            if (v<0 || v>3) v="unknown"
+            critical=(v==3)
+        } else if (key=="cpu_thermal_limit_pct" && (v<1 || v>100)) v="unknown"
+        else if ((key ~ /_cooling_state$/ || key=="gpu_thermal_limit_mhz" || key=="thermal_warning_level") && (v<0 || v>4294967295)) v="unknown"
+        else if (key in scale) {
+            # IORegistry may expose signed 32-bit temperatures as unsigned integers.
+            if (v >= 2147483648) v-=4294967296
+            v=sprintf("%.2f", v / scale[key])
+            if (key != "battery_c") have_temp=1
+        } else if (key ~ /_mhz$/ || key == "system_w") v=sprintf("%.3f", v / 1000)
+        print key "=" v
+        if (key == "policy_lpm") policy=v
+        if (key == "thermal_lpm") thermal=v
+    }
+    END {
+        result="unknown"
+        if (policy ~ /^[01]$/ && thermal ~ /^[01]$/)
+            result=(policy != thermal ? "mismatch" : (policy ? "on" : "off"))
+        print "lpm_agreement=" result
+        if (!have_temp) exit 2
+    }'
+[ "$cpu_failed" = 0 ] || exit 2

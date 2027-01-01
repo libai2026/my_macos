@@ -1,0 +1,99 @@
+From 9cdf30e1c08aca76d5fd620fe573ba2764d3499c Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:19:11 +0800
+Subject: [PATCH] power: ignore backward sleep samples before accounting a wake
+
+A smaller gap between reading the two clocks can lower the apparent
+cumulative sleep. Subtracting it unsigned replays a wake, forgets known
+writes and can reinstate USB supervision. Keep the high water mark and
+the existing 100 ms threshold. Test both sides of it with the model.
+
+Report the worker's CPU assertion separately from charge limit hold so
+an observer can tell when supervision actually requests wakefulness.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/power/ChargeModel.h    |  9 +++++++++
+ drivers/soc/power/ErhaiPower.cpp   |  7 +++----
+ drivers/soc/power/tests/charge.cpp | 16 ++++++++++++++++
+ 3 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soc/power/ChargeModel.h b/drivers/soc/power/ChargeModel.h
+index 523c0c9c..ced39972 100644
+--- a/drivers/soc/power/ChargeModel.h
++++ b/drivers/soc/power/ChargeModel.h
+@@ -18,6 +18,15 @@
+ #include "BatteryLimit.h"             // the board's: with charge pumps or without
+ 
+ namespace erhaipower {
++// The two clocks are sampled in sequence. A smaller read skew on the
++// next pass can move the apparent cumulative sleep back a millisecond.
++inline uint64_t sleepDeltaMs(uint64_t total, uint64_t &seen) {
++    if (total <= seen || total - seen < 100) return 0;
++    const uint64_t slept = total - seen;
++    seen = total;
++    return slept;
++}
++
+ struct ChargeSummary {
+     Supply::Path path = Supply::Base;
+     Supply::Reason reason = Supply::InUse;
+diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
+index 6444d197..411ebc29 100644
+--- a/drivers/soc/power/ErhaiPower.cpp
++++ b/drivers/soc/power/ErhaiPower.cpp
+@@ -158,10 +158,7 @@ static uint64_t sleptMs() {
+     const uint64_t awakeFor = mach_absolute_time();
+     uint64_t ns;
+     absolutetime_to_nanoseconds(mach_continuous_time() - awakeFor, &ns);
+-    const uint64_t total = ns / 1000000, slept = total - seen;
+-    if (slept < 100) return 0;   // the clocks are read one after the other
+-    seen = total;
+-    return slept;
++    return sleepDeltaMs(ns / 1000000, seen);
+ }
+ static void signal() {
+     runtime.wake = true;
+@@ -649,6 +646,7 @@ static void keepAwake(bool want) {
+     if (want) awake = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn,
+                                               runtime.service, "org.erhai.driver.ErhaiPower.charging");
+     else { root->releasePMAssertion(awake); awake = 0; }
++    flag("ChargeCpuAssertion", awake != 0);
+ }
+ 
+ /* One decision per finished battery manager cycle, never with a write in
+@@ -1019,6 +1017,7 @@ static bool start(IOService *service) {
+     session.model.pumpSourceUA = ERHAI_PUMP_SOURCE_5V_UA;
+     session.model.otgBoostMa = ERHAI_OTG_BOOST_MA;
+     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
++    flag("ChargeCpuAssertion", false);
+     thread_t th;
+     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {
+         IOLockFree(runtime.lock); bzero(&runtime, sizeof(runtime)); return false;
+diff --git a/drivers/soc/power/tests/charge.cpp b/drivers/soc/power/tests/charge.cpp
+index d0598c0c..0c62e273 100644
+--- a/drivers/soc/power/tests/charge.cpp
++++ b/drivers/soc/power/tests/charge.cpp
+@@ -133,6 +133,22 @@ struct Sim {
+ };
+ 
+ int main() {
++    {   // Read skew must not replay a wake or forget an acknowledged write.
++        Sim s;
++        uint64_t seen = 0;
++        const auto sample = [&](uint64_t total) {
++            const uint64_t slept = sleepDeltaMs(total, seen);
++            if (slept) s.m.wake(slept);
++            return slept;
++        };
++        assert(sample(0) == 0 && sample(60001) == 60001);
++        s.m.online = true; s.m.charging.durationMs = 500;
++        s.m.levers.applied[Icl] = {true, 1500000};
++        assert(!sample(60001) && !sample(60000) && !sample(60100));
++        assert(seen == 60001 && s.m.charging.durationMs == 500 && s.m.levers.same(Icl, 1500000));
++        assert(sample(60101) == 100 && !s.m.levers.applied[Icl].known);
++        assert(!sample(60101) && sample(90101) == 30000 && s.m.charging.durationMs == 30600);
++    }
+     { // Fixed PD, then PPS. The computer plugged in to read the result must not replace it until unplugged.
+         Sim s; s.pps(3000); s.f.pump.exhausted = true;
+         const uint64_t start = s.now;

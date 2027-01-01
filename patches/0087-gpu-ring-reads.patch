@@ -1,0 +1,33 @@
+From cdd99318e90769f9e8a6d1a9afd740a35fcf9cae Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:19:58 +0800
+Subject: [PATCH] gpu: skip the unused desktop busy read in A830Rings::turn
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Take only the short circuit from stmtc233's MIT change e85cbbd1
+in yzddmr6/onepluspad-2pro-macos#1076. Keep the current ring
+sample, trace history, power policy and wake path unchanged.
+
+仅移植桌面环调度的短路判断。保留当前环采样、跟踪历史、
+供电策略与唤醒路径，不引入新的定时或切换状态。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
+index 272372d0..bad38848 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
+@@ -133,7 +133,7 @@ unsigned A830Rings::turn(uint64_t *again)
+ {
+     const uint64_t now=GpuNow(),ahead=GpuNsToAbs(AheadNs);
+     charge(now);
+-    const bool desktop=busy(Desktop),here=busy(current_);
++    const bool desktop=current_!=Desktop && busy(Desktop),here=busy(current_);
+     working_=current_!=Desktop && here;
+     unsigned other=current_;                           /* of the applications' other rings */
+     for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;

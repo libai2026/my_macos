@@ -1,0 +1,66 @@
+From afdb5f189a1f305a2d17631d859e8c9eefb7e430 Mon Sep 17 00:00:00 2001
+From: John962-65 <73239766+John962-65@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:20:55 +0800
+Subject: [PATCH] tests: let active callbacks finish when taking manual control
+
+A bind can wake a test before the worker returns. HostRunCalls skips
+running calls, so settling the rig could leave a callback using it
+after the test returned.
+
+Block new worker starts under the scheduler mutex and wait for the
+running calls to finish. Leave queued work to the manual runner.
+Check for idle immediately after the sparse bind test settles.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ tests/kernel/HostSched.cpp     | 5 ++++-
+ tests/kernel/HostSched.h       | 5 +++--
+ tests/kernel/sparse-memory.cpp | 1 +
+ 3 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/tests/kernel/HostSched.cpp b/tests/kernel/HostSched.cpp
+index fc04522..6d36547 100644
+--- a/tests/kernel/HostSched.cpp
++++ b/tests/kernel/HostSched.cpp
+@@ -216,9 +216,12 @@ void GpuDelayUs(uint32_t microseconds)
+ 
+ void HostManualCalls(bool manual)
+ {
+-    std::lock_guard<std::mutex> g(lock());
++    std::unique_lock<std::mutex> g(lock());
+     gManual=manual;
+     changed().notify_all();
++    if(manual)changed().wait(g,[] {
++        return std::none_of(calls().begin(),calls().end(),[](GpuCall *call) {return call->running;});
++    });
+ }
+ 
+ unsigned HostRunCalls(bool ignore_deadline)
+diff --git a/tests/kernel/HostSched.h b/tests/kernel/HostSched.h
+index 453d25f..57cd69d 100644
+--- a/tests/kernel/HostSched.h
++++ b/tests/kernel/HostSched.h
+@@ -10,8 +10,9 @@
+ void HostAbort(std::thread::id thread);
+ /* Threads currently waiting (asserted, not yet woken) on event. */
+ unsigned HostWaiting(void *event);
+-/* Thread calls: manual mode runs nothing by itself; HostRunCalls runs every pending call whose deadline passed (or all
+- * pending ones with ignore_deadline) once, in the caller's thread, and returns how many ran. */
++/* Switching to manual mode waits for active calls to return and leaves pending calls for HostRunCalls.
++ * HostRunCalls runs every pending call whose deadline passed (or all pending ones with ignore_deadline)
++ * once in the caller's thread and returns how many ran. */
+ void HostManualCalls(bool manual);
+ unsigned HostRunCalls(bool ignore_deadline);
+ /* Pending/started state and run count of one call. */
+diff --git a/tests/kernel/sparse-memory.cpp b/tests/kernel/sparse-memory.cpp
+index 76aa849..92804f4 100644
+--- a/tests/kernel/sparse-memory.cpp
++++ b/tests/kernel/sparse-memory.cpp
+@@ -111,6 +111,7 @@ static void order()
+     CHECK(!a.wait({{a.q.handle,5}},GpuNow()+UINT64_C(5000000000)));
+     HostManualCalls(true);
+     rig.settle();
++    CHECK(HostCallsIdle(0));
+     CHECK(rig.load(a.at(0))==9 && rig.faults.empty());
+ }
+ 

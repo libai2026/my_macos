@@ -1,0 +1,304 @@
+From 870a0219486b1919af02a28a5dd3ecddfec19af4 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:29:03 +0800
+Subject: [PATCH] gpu: respect the current ceiling in GMU wake targets
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The power tick can restart the GMU before the active vote corrects a
+stale ordinary target. Update the fixed selection or clamp the ordinary
+pair along with the submit and touch pairs before the tick. Publish the
+resume pair on slumber entry. Check actual start arguments for touch,
+screen wake, submit, deferred resume and IFPC including a cap handoff.
+
+Use relaxed atomic accesses for the two ceiling levels shared with the
+display thread. Exercise noteFrame alongside ceiling and park updates.
+
+在电源切换前校正普通目标和唤醒档位，修复旧目标越过本轮上限的问题。
+补测触摸、亮屏、提交、延后恢复和首次 IFPC 切换，保留现有输入提频。
+用原子操作读写显示线程共享的两项上限，补充并发测试。
+
+Adapted from the wake-ceiling part of stmtc233's #1260 only.
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos/commit/0c09e3ecaf00af048c906abf70b7f0349d62ca8d
+Co-Authored-By: Gemini Neon (High) <noreply@google.com>
+Co-Authored-By: GPT-6.3-Astra <noreply@openai.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp  |  36 +++--
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h    |   2 +-
+ drivers/soc/gpu/tests/opp-policy.cpp          | 137 ++++++++++++++++++
+ 3 files changed, 164 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index d9c6b00a..4c15d1fd 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -61,7 +61,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
+     /* UniXNU-piano: a ceiling set before S10 holds from the first vote (pagani-gpu-dcvs=0's at start included). */
+     {
+         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
+-        externalCeiling_=khz?levelAtMost(khz):0;
++        __atomic_store_n(&externalCeiling_,khz?levelAtMost(khz):0,__ATOMIC_RELAXED);
+     }
+     power_->setTarget(level_,bus_);
+     updateWakeTargets();
+@@ -83,9 +83,10 @@ void A830Dcvs::setAcd(bool running)
+             if(!table_.levels[i].acd)withoutAcd=table_.levels[i].khz;
+         if(maxKhz>withoutAcd) {maxKhz=withoutAcd;why|=A830DcvsCeilingAcdOff;}
+     }
+-    knobCeiling_=levelAtMost(maxKhz);
++    const uint8_t top=levelAtMost(maxKhz);
++    __atomic_store_n(&knobCeiling_,top,__ATOMIC_RELAXED);
+     stats_.ceilingWhy=why;
+-    if(floor_>knobCeiling_)floor_=knobCeiling_;
++    if(floor_>top)floor_=top;
+ }
+ 
+ IOReturn A830Dcvs::start()
+@@ -139,8 +140,10 @@ uint8_t A830Dcvs::busOf(uint8_t level) const
+ 
+ uint8_t A830Dcvs::ceiling() const
+ {
+-    uint8_t ceiling=knobCeiling_;
+-    if(externalCeiling_)ceiling=min8(ceiling,externalCeiling_);
++    // noteFrame runs on the display thread. Each limit is a level, with no dependent data to publish.
++    uint8_t ceiling=knobCeiling();
++    const uint8_t external=__atomic_load_n(&externalCeiling_,__ATOMIC_RELAXED);
++    if(external)ceiling=min8(ceiling,external);
+     if(const uint32_t cap=boostCap(env_.nowNs(env_.context)))ceiling=min8(ceiling,levelAtMost(cap));
+     return ceiling?ceiling:1;
+ }
+@@ -167,7 +170,15 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
+ 
+ void A830Dcvs::updateWakeTargets()
+ {
++    // wakeLocked takes the higher of the ordinary and wake targets. IFPC uses the ordinary target alone.
++    if(!config_.governor) {
++        const uint8_t level=fixedLevel(),bus=busOf(level);
++        power_->setTarget(level,bus);
++        power_->setWakeTargets(level,bus,level,bus);
++        return;
++    }
+     const uint8_t top=ceiling();
++    if(power_->target().level>top)power_->setTarget(top,busOf(top));
+     const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
+     const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
+     power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+@@ -262,16 +273,19 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         return nextStatus_;
+     }
+     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
+-    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
+-        knobCeiling_=1;floor_=1;
+-        updateWakeTargets();
++    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling()!=1 || floor_!=1)) {
++        __atomic_store_n(&knobCeiling_,1,__ATOMIC_RELAXED);
++        floor_=1;
+     }
+     /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
+     {
+         const uint32_t khz=__atomic_load_n(&gExternalCeilingKhz,__ATOMIC_ACQUIRE);
+         const uint8_t want=khz?levelAtMost(khz):0;
+-        if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
++        if(want!=__atomic_load_n(&externalCeiling_,__ATOMIC_RELAXED))
++            __atomic_store_n(&externalCeiling_,want,__ATOMIC_RELAXED);
+     }
++    // A temporary cap can change independently of the external ceiling, including before a system suspend.
++    updateWakeTargets();
+     /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
+     if(power_->config().screenSlumber!=A830SlumberOff) {
+         const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
+@@ -314,6 +328,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         haveSample_=false;
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+         governor_.pause();
++        if(!idle_)updateWakeTargets();   // A submit can wake the GPU before the next tick.
+         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+         const uint8_t level=wanted(now);
+         power_->setTarget(level,busOf(level));
+@@ -474,7 +489,8 @@ void A830Dcvs::sampleThermal()
+     Sm8750ThermalUpdate(&thermal_,read,&sample);   /* the zone (Unknown, Critical) and the last usable reading: reported only */
+     if(thermal_.ever_valid)stats_.tempDeci=thermal_.last_deci;
+     stats_.zone=uint8_t(thermal_.zone);
+-    stats_.limiting=externalCeiling_ && externalCeiling_<knobCeiling_;
++    const uint8_t external=__atomic_load_n(&externalCeiling_,__ATOMIC_RELAXED);
++    stats_.limiting=external && external<knobCeiling();
+     publishThermal(true);
+ }
+ 
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+index 4823bedc..8c23b678 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.h
+@@ -110,7 +110,7 @@ public:
+     uint8_t level() const {return level_;}
+     uint8_t bus() const {return bus_;}
+     uint8_t ceiling() const;            /* min(knob/ACD ceiling, external ceiling, a boost's cap) */
+-    uint8_t knobCeiling() const {return knobCeiling_;}   /* the ACD-off ceiling */
++    uint8_t knobCeiling() const {return __atomic_load_n(&knobCeiling_,__ATOMIC_RELAXED);}   /* the ACD-off ceiling */
+     const A830DcvsStats &stats() const {return stats_;}
+     const Sm8750Thermal &thermal() const {return thermal_;}
+     /* adreno830_thermal_state(): lock-free, any thread. */
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index 2ddb688f..0f86b981 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
+ #include "GpuDesk.h"
++#include <thread>
+ #include "ErhaiGpuInputs.h"
+ #include "A830Suspend.h"
+ #include "Adreno830OppMax.h"
+@@ -630,6 +631,139 @@ static void testInputPrewakeAndBoost()
+     adreno830_dcvs_set_ceiling(0);
+ }
+ 
++// Inspect the M9 start pair. A later active vote can hide a stale start.
++static void checkStart(const A830Dcvs &dcvs,uint32_t khz)
++{
++    CHECK(gOps.count("gmuStart")==1);
++    CHECK(dcvs.khz(gOps.lastArgs.level)==khz && gOps.lastArgs.bus==dcvs.busOf(gOps.lastArgs.level));
++}
++
++static void testWakeCeilings()
++{
++    constexpr uint64_t Ms=1000000;
++    enum { Touch, Screen, Capped, Expired, Park, Fixed, Submit };
++    for(int test:{Touch,Screen,Capped,Expired,Park,Fixed,Submit}) {
++        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++        A830DcvsConfig c;
++        c.acd=true;c.governor=test!=Fixed;c.fixedLevel=4;
++        A830PowerConfig pc;
++        if(test==Screen)pc.screenSlumber=A830SlumberCxKeep;
++        else pc.slumber=A830SlumberFull;
++        initBin2(power,recovery,dcvs,c,pc);
++        pagani_screen_state=test==Screen;
++        dcvs.serviceTick(gEnv.now);
++        gEnv.now+=Ms*(test==Screen?pc.screenIdleMs:pc.idleMs);
++        dcvs.serviceTick(gEnv.now);
++        CHECK(power.phase()==A830PowerSlumber);
++        if(test==Submit) {
++            // No intervening service tick after slumber entry.
++            CHECK(power.acquire()==kIOReturnSuccess);
++            checkStart(dcvs,734000);
++            power.release();
++            continue;
++        }
++        if(test==Expired) {
++            dcvs.requestBoost(525000,100,525000);
++            dcvs.serviceTick(gEnv.now);
++            CHECK(dcvs.khz(power.target().level)==525000);
++            gEnv.now+=100*Ms;
++        } else if(test!=Fixed) {
++            dcvs.requestBoost(832000,500);
++            dcvs.serviceTick(gEnv.now);
++            CHECK(dcvs.khz(power.target().level)==832000);
++            if(test==Park)dcvs.park();
++            else if(test==Capped)dcvs.requestBoost(832000,100,525000);
++            else adreno830_dcvs_set_ceiling(525000);
++        }
++        if(test==Screen)pagani_screen_state=0;
++        else dcvs.noteInput();
++        dcvs.serviceTick(gEnv.now);
++        CHECK(power.phase()==A830PowerActive);
++        CHECK(test==Screen?power.stats().screenWakes==1:power.stats().touchWakes==1);
++        checkStart(dcvs,test==Fixed?dcvs.khz(c.fixedLevel):test==Expired?734000:test==Park?160000:525000);
++        adreno830_dcvs_set_ceiling(0);
++    }
++
++    // The system may suspend an active idle GPU independently of tick().
++    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++    A830DcvsConfig c;
++    c.acd=true;
++    initBin2(power,recovery,dcvs,c);
++    dcvs.serviceTick(gEnv.now);
++    gEnv.now+=c.idleMs*Ms;
++    dcvs.serviceTick(gEnv.now);
++    CHECK(dcvs.isIdle() && power.phase()==A830PowerActive);
++    dcvs.requestBoost(832000,500,525000);
++    dcvs.serviceTick(gEnv.now);
++    CHECK(power.suspend(nullptr)==kIOReturnSuccess && power.resume(false,nullptr)==kIOReturnSuccess);
++    CHECK(power.acquire()==kIOReturnSuccess);
++    checkStart(dcvs,525000);
++    power.release();
++}
++
++static void testIfpcCeilings()
++{
++    // Defer the first IFPC cycle until a holder lets go. IFPC uses the ordinary target alone.
++    enum { Temporary, ClearFixed, Handoff };
++    for(int test:{Temporary,ClearFixed,Handoff}) {
++        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++        A830PowerConfig pc;
++        pc.ifpc=true;
++        A830DcvsConfig c;
++        c.acd=true;c.governor=test==Temporary;c.fixedLevel=10; // bin 2: 832 MHz
++        A830PowerEnv env=gPowerEnv;
++        uint64_t advance=0;
++        env.context=&advance;
++        env.nowNs=[](void *p) {
++            auto &step=*static_cast<uint64_t *>(p);
++            const uint64_t t=gEnv.now;
++            gEnv.now+=step;
++            step=0;
++            return t;
++        };
++        initBin2(power,recovery,dcvs,c,pc,env);
++        CHECK(power.acquire()==kIOReturnSuccess);
++        if(test==ClearFixed)adreno830_dcvs_set_ceiling(525000);
++        else dcvs.requestBoost(832000,500);
++        dcvs.serviceTick(gEnv.now);
++        if(test==Handoff) {
++            // The cap expires after pre-wake selection, before the ordinary active vote.
++            dcvs.requestBoost(832000,1,525000);
++            advance=1000000;
++            dcvs.serviceTick(gEnv.now);
++        }
++        CHECK(!power.ifpcActive() && dcvs.khz(power.target().level)==(test==ClearFixed?525000u:832000u));
++        power.release();
++        if(test==Temporary)dcvs.requestBoost(832000,100,525000);
++        else adreno830_dcvs_set_ceiling(test==ClearFixed?0:525000);
++        dcvs.serviceTick(gEnv.now);
++        CHECK(power.ifpcActive() && gOps.lastArgs.ifpc);
++        checkStart(dcvs,test==ClearFixed?832000:525000);
++        adreno830_dcvs_set_ceiling(0);
++    }
++}
++
++// Under ThreadSanitizer, check the display's ceiling read against both service-thread writers.
++static void testFrameCeilings()
++{
++    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++    A830DcvsConfig c;
++    c.acd=true;c.governor=false;c.fixedLevel=10;
++    initBin2(power,recovery,dcvs,c);
++    for(bool park:{false,true}) {
++        if(park)dcvs.park();
++        else adreno830_dcvs_set_ceiling(525000);
++        const uint64_t now=gEnv.now;
++        std::thread display([&dcvs,now] {
++            dcvs.noteFrame(now,now+Desk::Step,now+Desk::Refresh-Desk::Margin,Desk::Refresh);
++        });
++        dcvs.serviceTick(now);
++        display.join();
++        CHECK(dcvs.khz(power.target().level)==(park?160000u:525000u));
++    }
++    adreno830_dcvs_set_ceiling(0);
++}
++
+ int main()
+ {
+     testOppMaxPublication();
+@@ -648,6 +782,9 @@ int main()
+     testScreenDeadlines();
+     testRecoveryAccounting();
+     testInputPrewakeAndBoost();
++    testFrameCeilings();
++    testWakeCeilings();
++    testIfpcCeilings();
+     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
+                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
+                 "input pre-wake and boost\n");

@@ -1,0 +1,48 @@
+From 4dea6e628413de22cb8be7e491c31dc264eb68ba Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:53:55 +0800
+Subject: [PATCH] installer: retain the planned GPT across host recovery
+ reconnects
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+保留重连前的计划输入，改表和接受原布局前复查 GPT。 Keep the pre-park table and check GPT health before editing or accepting an unchanged layout.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tools/installer/main.py | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 8c9ae5aa..58fb9a48 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -620,6 +620,7 @@ class Installer:
+ 
+     def write_table(self, original, new, cmd):
+         """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
++        self.verify_gpt()
+         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+         if cmd:
+             self.channel.run('blockdev --setrw ' + CFG['disk'])
+@@ -1414,7 +1415,9 @@ class Installer:
+     def restore_android(self):
+         backup = self.args.backup.resolve()
+         original = self.original_table(backup, json.loads((backup / 'backup.json').read_text()))
+-        cmd = commands(self.table, original)
++        # park_boot reconnects and replaces self.table. Retain the input to this plan across that restart.
++        planned_from = self.table
++        cmd = commands(planned_from, original)
+         show(original)
+         self.preview('sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
+                      'sha256sum /dev/disk/by-partlabel/boot_a')
+@@ -1429,7 +1432,7 @@ class Installer:
+         self.channel.reboot_bootloader()
+         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+         self.park_boot()
+-        self.write_table(self.table, original, cmd)
++        self.write_table(planned_from, original, cmd)
+         self.channel.reboot_bootloader()
+         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+         for name in ('userdata', 'metadata'):

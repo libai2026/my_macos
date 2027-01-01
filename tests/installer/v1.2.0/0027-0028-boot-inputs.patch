@@ -1,0 +1,583 @@
+From a9c9f9b3e6b90687624f47a1b64c3158fb45728a Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:01:39 +0800
+Subject: [PATCH] installer: check Android inputs before moving the ESP or
+ resuming
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Use the checked RAM backup for early return and final composition.
+Check a raw return even for standalone layouts, without imposing Stage
+0 placement on it. Recheck the slot and auxiliary images on resume.
+Allow a cut copy to be rebuilt from an independent switch archive.
+
+移动 ESP 或续装前核对原件、槽位和辅助镜像。提前回写时核对内核和
+AVB 尾部，组合启动时复用跳转检查。保留从独立 Linux 归档重新复制的路径。
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ tests/installer/test_tablet.py  | 270 +++++++++++++++++++++++++++++++-
+ tools/boot-hook.py              |   7 +-
+ tools/installer/setup_server.py |   2 +
+ tools/installer/tablet.py       | 118 +++++++++-----
+ 4 files changed, 352 insertions(+), 45 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 8189ec4a..0a6cadc6 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -203,6 +203,8 @@ class FakeShell(LocalSerial):
+             return '\n'.join(f'{n} {len(self.read(n))}\n{host.sha(self.read(n))}  /dev/disk/by-partlabel/{n}'
+                              for n in main.TRIPLET + main.BOOTLOADER if (t.root / 'dev/disk/by-partlabel' / n).is_file())
+         if command == 'installer-device android-archive':
++            if self.path('/run/linux/var/lib/erhai/switch/android').is_dir():
++                return ''
+             raise RuntimeError(f'mount: mounting {CFG["disk"]}16 on /run/linux failed: Invalid argument')
+         if command == 'installer-device sensors':
+             (self.root / 'run/sensors').mkdir(parents=True, exist_ok=True)
+@@ -949,6 +951,192 @@ class TabletFlows(unittest.TestCase):
+                 self.assertEqual(HOOK['parse_avb_footer'](self.boot_a(t))['props']['com.android.build.boot.security_patch'],
+                                  '2026-11-05')
+ 
++    def refuse_boot_input(self, t, mode, reason, run, layout='android-macos'):
++        t.events.clear()
++        sent, power = [], []
++        before = t.esp()
++        server = setup.Server(lambda line: sent.append(json.loads(line)), mark=lambda: None, reboot=power.append,
++                              installer=lambda m, **kw: self.installer(t, m, run=f'{run}-{bool(kw)}', **kw), release=MACOS)
++        server.online = lambda: True
++        server.start()
++        self.assertEqual(sent[-1]['screen'], 'welcome')
++        server.mode, server.layout = mode, layout if mode == 'install' else None
++        server.run()
++        server.handle(dict(action='poweroff'))
++        self.assertEqual(power, ['poweroff'])
++        self.assertEqual(sent[-1]['screen'], 'error', sent[-1])
++        self.assertEqual(sent[-1]['step'], 'check')
++        self.assertRegex(sent[-1]['detail'], reason)
++        self.assertIsNone(sent[-1]['log'])
++        self.assertEqual(t.events, [])
++        self.assertFalse([c for c in server.installer.channel.commands if '--setrw' in c or 'mount -t vfat -w' in c])
++        self.assertEqual(t.esp(), before)
++
++    def test_first_backup_is_checked_before_install_or_reinstall(self):
++        for index, fault in enumerate(('damage', 'missing', 'owner', 'json', 'orphan', 'partial')):
++            with self.subTest(fault=fault):
++                t, app = self.install('android-macos', self.tablet(name=fault))
++                directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++                path = directory / 'android/boot_a.img'
++                manifest = directory / tablet.RECORD
++                if fault == 'damage':
++                    path.write_bytes(bytes(path.stat().st_size))
++                    reason = 'triplet backup differs'
++                elif fault == 'missing':
++                    path.unlink()
++                    reason = 'incomplete'
++                elif fault == 'owner':
++                    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), serial='other')))
++                    reason = 'different tablet'
++                elif fault == 'json':
++                    manifest.write_text('{')
++                    reason = 'backup record'
++                elif fault == 'orphan':
++                    manifest.unlink()
++                    reason = 'backup record'
++                else:
++                    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), android_source=None, android={})))
++                    reason = 'incomplete'
++                for mode in ('install', 'reinstall-macos'):
++                    with self.subTest(mode=mode):
++                        self.refuse_boot_input(t, mode, reason, index + 1)
++
++    def test_resume_checks_originals_before_any_saved_progress_or_erase(self):
++        t = self.tablet()
++        first = self.installer(t, 'install', 'android-macos')
++        self.stop_after(first, 'format:macos_esp')
++        directory = first.channel.esp_store(first.esp_device(t.table)) / tablet.BACKUP
++        image = directory / 'android/init_boot_a.img'
++        data = image.read_bytes()
++        image.write_bytes(bytes(len(data)))
++        self.refuse_boot_input(t, 'install', 'triplet backup differs', 1)
++        image.write_bytes(data)
++        moved = directory.rename(directory.with_name('missing'))
++        self.refuse_boot_input(t, 'install', 'backup record', 2)
++        moved.rename(directory)
++        self.run_installer(self.installer(t, 'install', 'android-macos', run=3))
++        self.assertIn(('erase', 'userdata'), t.events)
++
++    def test_only_interrupted_update_needs_the_originals(self):
++        t, installed = self.install('android-macos')
++        directory = installed.channel.esp_store(installed.esp_device(t.table)) / tablet.BACKUP
++        image = directory / 'android/boot_a.img'
++        data = image.read_bytes()
++        image.write_bytes(bytes(len(data)))
++        t.events.clear()
++        self.run_installer(self.installer(t, 'update'))
++        self.assertNotIn(('flash', 'boot_a'), t.events)
++        live = t.root / 'dev/disk/by-partlabel/boot_a'
++        live.write_bytes(live.read_bytes()[:-60] + bytes(60))
++        self.assertFalse(installed.inspect_boot(live)[0])
++        self.refuse_boot_input(t, 'update', 'triplet backup differs', 1)
++        image.write_bytes(data)
++        self.run_installer(self.installer(t, 'update', run=2))
++        self.assertIn(('flash', 'boot_a'), t.events)
++
++    def test_resume_rechecks_slot_and_auxiliary_images_before_erase(self):
++        for fault, reason in (('b', 'Android is in slot B'), ('updating', 'has not finished a system update'),
++                              ('init_boot_a', 'Live init_boot_a differ'), ('vendor_boot_a', 'Live vendor_boot_a differ')):
++            with self.subTest(fault=fault):
++                t = self.tablet(name=fault)
++                self.stop_after(self.installer(t, 'install', 'android-macos'), 'format:macos_esp')
++                if fault in ('b', 'updating'):
++                    t.slots = host.slots_line(self.aux[1], android=fault)
++                else:
++                    path = t.root / 'dev/disk/by-partlabel' / fault
++                    path.write_bytes(bytes(path.stat().st_size))
++                self.refuse_boot_input(t, 'install', reason, 1)
++
++    def test_interrupted_update_rechecks_live_auxiliary_images(self):
++        t, _ = self.install('android-macos')
++        live = t.root / 'dev/disk/by-partlabel'
++        boot = live / 'boot_a'
++        boot.write_bytes(boot.read_bytes()[:-60] + bytes(60))
++        vendor = live / 'vendor_boot_a'
++        vendor.write_bytes(bytes(vendor.stat().st_size))
++        self.refuse_boot_input(t, 'update', 'Live vendor_boot_a differ', 1)
++
++    def test_install_checks_board_capacity_and_selected_kernel_before_partitioning(self):
++        for delta in (-BLOCK, BLOCK):
++            with self.subTest(delta=delta):
++                t = self.tablet(name=f'capacity-{delta}')
++                boot = t.root / 'dev/disk/by-partlabel/boot_a'
++                size = boot.stat().st_size + delta
++                boot.write_bytes(boot.read_bytes()[:size].ljust(size, b'\0'))
++                app = self.installer(t, 'install', 'android-macos')
++                with self.assertRaisesRegex(ValueError, 'boot_a size differs'):
++                    self.run_installer(app)
++                self.assertEqual(t.events, [])
++                self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++        oversized = host.make_arm64_image(image_size=HOOK['BRANCH_LIMIT'] + HOOK['PAGE'])
++        for index, (kernel, reason) in enumerate(((bytes(HOOK['PAGE']), 'Android kernel'), (oversized, 'Stage 0 placement'))):
++            with self.subTest(reason=reason):
++                t, app = self.install('android-macos', self.tablet(name=f'kernel-{index}'))
++                directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++                image = directory / 'android/boot_a.img'
++                HOOK['seal_boot_image'](host.make_v4_android_raw(kernel), host.BOOT_BYTES, None, host.AVBTOOL, image)
++                self.assertEqual(HOOK['read_android_v4'](image.read_bytes())['kernel'], kernel)
++                manifest = directory / tablet.RECORD
++                record = json.loads(manifest.read_text())
++                for group in ('current', 'android'):
++                    record[group]['boot_a']['sha256'] = main.digest(image)
++                manifest.write_text(json.dumps(record))
++                self.refuse_boot_input(t, 'install', reason, 1)
++
++    def test_moving_esp_checks_the_raw_android_return_even_for_standalone(self):
++        oversized = host.make_arm64_image(image_size=HOOK['BRANCH_LIMIT'] + HOOK['PAGE'])
++        for index, (layout, kernel, reason) in enumerate((
++                ('linux-macos', bytes(HOOK['PAGE']), 'Android kernel'),
++                ('linux-macos', self.fx.android_kernel, 'AVB footer'),
++                ('android-linux-macos', self.fx.android_kernel, 'AVB footer'),
++                ('linux-macos', oversized, None))):
++            with self.subTest(layout=layout, reason=reason):
++                t, first = self.install('android-macos', self.tablet(name=f'return-{index}'))
++                directory = first.channel.esp_store(first.esp_device(t.table)) / tablet.BACKUP
++                image = directory / 'android/boot_a.img'
++                data = host.sealed_android(kernel, VERSION_PROPS)
++                if reason == 'AVB footer':
++                    data = data[:-64] + bytes(64)
++                image.write_bytes(data)
++                self.assertEqual(HOOK['read_android_v4'](data)['kernel'], kernel)
++                manifest = directory / tablet.RECORD
++                record = json.loads(manifest.read_text())
++                for group in ('current', 'android'):
++                    record[group]['boot_a']['sha256'] = main.digest(image)
++                manifest.write_text(json.dumps(record))
++                before = self.boot_a(t), t.table, t.esp()
++                t.events.clear()
++                app = self.installer(t, 'install', layout, run=1)
++                if reason:
++                    with self.assertRaisesRegex(ValueError, reason):
++                        self.run_installer(app)
++                    self.assertEqual(t.events, [])
++                    self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++                    self.assertEqual((self.boot_a(t), t.table, t.esp()), before)
++                else:
++                    self.stop_after(app, 'table:gpt')
++                    self.assertEqual(self.boot_a(t), data)
++
++    def test_cut_standalone_boot_checks_the_saved_version_source_before_install(self):
++        t, app = self.install('macos')
++        directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++        image = directory / 'android/boot_a.img'
++        live = t.root / 'dev/disk/by-partlabel/boot_a'
++        for path in (image, live):
++            path.write_bytes(path.read_bytes()[:-60] + bytes(60))
++        manifest = directory / tablet.RECORD
++        record = json.loads(manifest.read_text())
++        for group in ('current', 'android'):
++            record[group]['boot_a']['sha256'] = main.digest(image)
++        manifest.write_text(json.dumps(record))
++        self.refuse_boot_input(t, 'install', 'invalid AVB footer', 1, layout='macos')
++
++    def test_missing_original_does_not_turn_a_standalone_boot_into_android(self):
++        t, app = self.install('macos')
++        directory = app.channel.esp_store(app.esp_device(t.table)) / tablet.BACKUP
++        shutil.rmtree(directory)
++        self.refuse_boot_input(t, 'install', 'Android boot image|no-Android', 1)
++
+     def test_a_later_installation_keeps_the_first_backup(self):
+         first, _ = self.install('android-macos', self.tablet(name='first'))
+         for stop in (None, 'flash:macos_nvram'):
+@@ -959,6 +1147,19 @@ class TabletFlows(unittest.TestCase):
+                 self.run_installer(self.installer(t, 'install', 'macos', run=1))
+                 self.assertEqual(self.backup(t), self.backup(first))
+ 
++    def test_damaged_original_stops_before_returning_boot_and_moving_the_esp(self):
++        t, first = self.install('android-macos')
++        image = first.channel.esp_store(first.esp_device(t.table)) / tablet.BACKUP / 'android/boot_a.img'
++        image.write_bytes(bytes(image.stat().st_size))
++        before = self.boot_a(t), t.table, t.esp()
++        t.events.clear()
++        app = self.installer(t, 'install', 'android-macos', run=1, sizes=dict(android=96))
++        with self.assertRaisesRegex(ValueError, 'triplet backup differs'):
++            self.run_installer(app)
++        self.assertEqual(t.events, [])
++        self.assertFalse(any('--setrw' in c for c in app.channel.commands))
++        self.assertEqual((self.boot_a(t), t.table, t.esp()), before)
++
+     def test_recheck_gpt_before_returning_android_boot_to_its_partition(self):
+         t, _ = self.install('android-macos')
+         before = self.boot_a(t), t.table, t.esp()
+@@ -966,19 +1167,20 @@ class TabletFlows(unittest.TestCase):
+         t.events.clear()
+         app = self.installer(t, 'install', 'android-macos', run=1, sizes=dict(android=96))
+         run = app.channel.run
+-        checks = []
+-
+         def changed(command, **options):
+             if command.startswith('sgdisk --verify '):
+-                checks.append(command)
+-                if len(checks) > 1:
+-                    return 'Main header: ERROR\nNo problems found.'
++                return 'Main header: ERROR\nNo problems found.'
+             return run(command, **options)
+ 
+-        app.channel.run = changed
++        repartition = app.repartition
++
++        def moving(*args):
++            app.channel.run = changed
++            return repartition(*args)
++
++        app.repartition = moving
+         with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
+             self.run_installer(app)
+-        self.assertEqual(len(checks), 2)
+         self.assertEqual(t.events, [])
+         self.assertEqual((self.boot_a(t), t.table, t.esp()), before)
+ 
+@@ -1080,6 +1282,60 @@ class TabletFlows(unittest.TestCase):
+         self.run_installer(app)
+         self.assertEqual(self.esp_files(t)['EFI/DARWIN/erhai-sensors.pack'], pack)
+ 
++    def test_cut_first_backup_can_be_rebuilt_from_the_linux_switch_archive(self):
++        t, installed = self.install('android-linux-macos')
++        store = installed.channel.esp_store(installed.esp_device(t.table))
++        switch = t.root / 'run/linux/var/lib/erhai/switch/android'
++        switch.mkdir(parents=True)
++        for name in main.TRIPLET:
++            shutil.copyfile(store / tablet.BACKUP / 'android' / (name + '.img'), switch / (name.removesuffix('_a') + '.img'))
++        shutil.rmtree(store / tablet.DIR)
++        first = self.installer(t, 'reinstall-macos')
++        put = first.put
++
++        def cut(root, rel, source):
++            if rel == tablet.BACKUP + '/' + tablet.RECORD:
++                raise Stop
++            put(root, rel, source)
++
++        first.put = cut
++        with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
++            first.run()
++        directory = store / tablet.BACKUP
++        self.assertFalse((directory / tablet.RECORD).exists())
++        partial = directory / 'android/boot_a.img'
++        partial.write_bytes(bytes(partial.stat().st_size))
++        self.run_installer(self.installer(t, 'reinstall-macos', run=1))
++        self.assertEqual(json.loads((directory / tablet.RECORD).read_text())['android_source'], 'erhai-switch-android-archive')
++        self.assertEqual(partial.read_bytes(), self.android_boot)
++
++    def test_reinstall_can_repeat_a_cut_first_backup_without_originals(self):
++        t, installed = self.install('android-linux-macos')
++        store = installed.channel.esp_store(installed.esp_device(t.table))
++        shutil.rmtree(store / tablet.DIR)
++        table, identity = t.table, t.esp()[main.identity.FILE]
++        first = self.installer(t, 'reinstall-macos')
++        put = first.put
++
++        def cut(root, rel, source):
++            if rel == tablet.BACKUP + '/' + tablet.RECORD:
++                raise Stop
++            put(root, rel, source)
++
++        first.put = cut
++        with self.assertRaises(Stop), contextlib.redirect_stdout(self.log):
++            first.run()
++        directory = store / tablet.BACKUP
++        self.assertTrue((directory / 'current/boot_a.img').is_file())
++        self.assertFalse((directory / 'android').exists())
++        self.assertFalse((directory / tablet.RECORD).exists())
++        retry = self.installer(t, 'reinstall-macos', run=1)
++        self.run_installer(retry)
++        self.assertEqual((t.table, t.esp()[main.identity.FILE]), (table, identity))
++        self.assertNotIn('restore-android', retry.modes())
++        self.assertIsNone(json.loads((directory / tablet.RECORD).read_text())['android_source'])
++        self.assertTrue(HOOK['inspect_hooked_boot'](self.boot_a(t))['have_android'])
++
+     def test_reinstall_macos_from_computer_linux_layout_without_esp_backup(self):
+         t, _ = self.install('android-linux-macos')
+         identity_before = self.esp_files(t)[main.identity.FILE]
+diff --git a/tools/boot-hook.py b/tools/boot-hook.py
+index c65952bb..7bd86202 100755
+--- a/tools/boot-hook.py
++++ b/tools/boot-hook.py
+@@ -721,10 +721,15 @@ def pack_meta(stage0, meta_pos, board, *, stage0_off, orig_code1, have_android,
+     return bytes(buf)
+ 
+ 
+-def compose_with_android(kernel, stage0, meta_pos, shim, board, ramdisk_len):
++def android_stage0(kernel):
+     orig_code1, orig_img_size = inspect_android_kernel(kernel)
+     stage0_off = align(orig_img_size, PAGE)
+     need(stage0_off - 4 < BRANCH_LIMIT, 'Stage 0 placement exceeds arm64 unconditional branch range')
++    return orig_code1, orig_img_size, stage0_off
++
++
++def compose_with_android(kernel, stage0, meta_pos, shim, board, ramdisk_len):
++    orig_code1, orig_img_size, stage0_off = android_stage0(kernel)
+     uefi_off = align(stage0_off + len(stage0), SHIM_ALIGN)
+     end = uefi_off + len(shim)
+     total_img_size = align(end, PAGE)
+diff --git a/tools/installer/setup_server.py b/tools/installer/setup_server.py
+index 2567554b..7b2ef4fc 100644
+--- a/tools/installer/setup_server.py
++++ b/tools/installer/setup_server.py
+@@ -494,6 +494,8 @@ class Server(tablet.Events):
+         # Restore removes the ESP. Installation may replace it, even when the probe found an old one.
+         if installer is None or installer.mode == 'restore-android':
+             return None
++        if installer.mode == 'update' and (self.progress is None or self.progress.state['check'] != 'done'):
++            return None
+         state = getattr(installer, 'state', None) or {}
+         ready = state.get('esp') if installer.mode in ('install', 'reinstall-macos') else self.esp_ready
+         if not ready or not installer.has_esp():
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 91c6d8c7..5972ee2b 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -331,9 +331,14 @@ class TabletInstaller(main.Installer):
+                     found['systems'], found['default'] = parsed['systems'], parsed['default']
+                 except (OSError, ValueError):
+                     pass   # none, or one edited into something the boot menu does not read either
++                directory = root / BACKUP
+                 if 'backup' in found:
+-                    android = root / BACKUP / 'android'
+-                    found['android'] = all((android / (name + '.img')).is_file() for name in main.TRIPLET)
++                    images = [directory / 'android' / (name + '.img') for name in main.TRIPLET]
++                    found['android'] = all(path.is_file() for path in images)
++                    found['any_android'] = any(path.exists() for path in images)
++                else:
++                    # A cut first copy without originals can leave current/ alone.
++                    found['orphan_android'] = (directory / 'android').exists()
+                 return found
+         except RuntimeError:
+             return {}
+@@ -364,14 +369,17 @@ class TabletInstaller(main.Installer):
+             self.esp_checked = False
+             self.channel.run('blockdev --setro ' + CFG['disk'])
+ 
++    def live_boot(self):
++        boot = self.work / 'live-boot_a.img'
++        if not boot.is_file():
++            self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
++        return boot
++
+     def installed_layout(self):
+         """The layout installed now, from the GPT and boot_a, or None when macOS is not installed."""
+         if self.existing not in ('macos', 'linux-macos'):
+             return None
+-        boot = self.work / 'live-boot_a.img'
+-        if not boot.is_file():
+-            self.channel.download('/dev/disk/by-partlabel/boot_a', boot)
+-        _, hooked = self.inspect_boot(boot)
++        _, hooked = self.inspect_boot(self.live_boot())
+         android = bool(hooked and hooked['have_android'])
+         if not hooked:
+             # Half written, or Android's own full package replaced it: the ESP's state or its menu says what boot_a is to hold.
+@@ -585,16 +593,59 @@ class TabletInstaller(main.Installer):
+             raise refusal
+         print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
+ 
+-    def prepare_backup(self, esp):
+-        """The host's backup. The ESP's from an earlier installation stays the one to keep, unless Android was installed again."""
+-        kept = None
+-        if esp.get('android'):
+-            self.earlier_backup, kept = self.load_backup()
+-        made = self.backup(self.boot_info())
+-        record = json.loads((made / RECORD).read_text())
+-        renewed = record['android_source'] == 'current-stock-layout' and kept and record['android'] != kept['android']
+-        self.backup_source = self.earlier_backup if kept and not renewed else made
+-        return record
++    def prepare_backup(self, esp, stays=True):
++        """Check the selected backup in RAM. Return whether boot_a must be restored before the GPT changes."""
++        info = self.boot_info()
++        hook = runpy.run_path(str(main.HOOK_TOOL))
++        board = hook['load_board_config'](self.board_toml, self.gop_toml)
++        need(info['boot_a']['bytes'] == board['boot_bytes'], 'boot_a size differs from this board')
++        record = esp.get('backup')
++        if 'backup' in esp or esp.get('state') or self.mode == 'update':
++            need(isinstance(record, dict) and 'android_source' in record, 'Missing or invalid ESP backup record')
++            if record['android_source'] is None:
++                need(record.get('android') == {} and not esp['any_android'], 'The ESP backup is incomplete')
++                need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
++            else:
++                need(esp['android'], 'The ESP backup is incomplete')
++                self.earlier_backup, saved = self.load_backup()
++                need(saved == record, 'ESP backup record changed')
++                self.original_table(self.earlier_backup, saved)
++                self.check_originals(self.earlier_backup / 'android', saved, info)
++        source = self.earlier_backup
++        returns = False
++        if not self.resumed and self.mode != 'update':
++            made = self.backup(info)
++            current = json.loads((made / RECORD).read_text())
++            # A cut copy has no record. Rebuild only from an independent source, never the partial ESP files.
++            if esp.get('orphan_android'):
++                need(current['android_source'] in ('current-stock-layout', 'erhai-switch-android-archive'),
++                     'Missing ESP backup record')
++            renewed = current['android_source'] == 'current-stock-layout' and source and current['android'] != record['android']
++            self.backup_source = source if source and not renewed else made
++            source, record = made, current
++            # Only restore-android writes init_boot_a and vendor_boot_a: where they are not the original ones either, boot_a alone
++            # is no way back to Android.
++            changed = [name for name in main.TRIPLET if record['android'].get(name, record['current'][name]) != record['current'][name]]
++            returns = changed == ['boot_a'] and not (stays and esp.get('android'))
++        self.original_image = source / 'android/boot_a.img' if record['android_source'] else None
++        if not self.original_image:
++            need(self.inspect_boot(self.live_boot())[0],
++                 'Writing boot_a was cut short, and the ESP holds no original Android backup')
++        android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
++        if android and self.original_image:
++            self.check_aux_boot(info, record)
++        if android or returns:
++            image = hook['read_android_v4']((self.original_image or self.live_boot()).read_bytes())
++            if returns:
++                # ABL refuses fastboot boot without a footer on the image returned before repartitioning.
++                need(image['avb'] is not None, 'Missing AVB footer on original boot_a')
++            if android:
++                hook['android_stage0'](image['kernel'])
++            else:
++                hook['inspect_android_kernel'](image['kernel'])
++        elif self.original_image:
++            hook['parse_avb_footer'](self.original_image.read_bytes())
++        return returns
+ 
+     # The transactions.
+ 
+@@ -633,8 +684,8 @@ class TabletInstaller(main.Installer):
+         self.verify_gpt()
+         self.assembly()['preflight']()
+         esp = self.read_esp()
+-        self.state = self.start(esp)
+-        resumed = self.resumed = self.state is not None
++        state = self.start(esp)
++        resumed = self.resumed = state is not None
+         if keep and not resumed:
+             need(self.installed_layout() is not None and esp.get('identity'),
+                  'macOS is not installed here; choose install')
+@@ -643,7 +694,10 @@ class TabletInstaller(main.Installer):
+         need(self.args.layout in LAYOUT_SYSTEMS, 'Choose a layout')
+         need(self.region in REGIONS, 'Choose a region')
+         self.manifest['layout'] = self.args.layout
++        self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
+         if resumed:
++            self.prepare_backup(esp)
++            self.state = state
+             # The assembled ESP files lived only in RAM: re-run assemble before files:macos_esp (like main.py verify-boot).
+             if f'assemble:{MACOS_NAME}' in self.state['completed'] and 'files:macos_esp' not in self.state['completed']:
+                 self.state['completed'] = [k for k in self.state['completed'] if k != f'assemble:{MACOS_NAME}']
+@@ -660,7 +714,6 @@ class TabletInstaller(main.Installer):
+                 self.state.update(region=self.region, account=bool(self.account))
+                 self.save_state()
+         else:
+-            self.check_slot('android' in LAYOUT_SYSTEMS[self.args.layout], keep)
+             new = self.table if keep else plan(self.table, self.args.layout, 0, android_gib=self.args.android_gib,
+                                                linux_gib=self.args.linux_gib)
+             new.parts = [replace(p, guid=str(uuid.uuid4()).upper()) if not p.guid else p for p in new.parts]
+@@ -671,13 +724,7 @@ class TabletInstaller(main.Installer):
+                 self.keep_installed_files(self.work / 'kept')
+             self.sensor_pack()
+             self.identity_file()
+-            record = self.prepare_backup(esp)
+-            if 'android' in LAYOUT_SYSTEMS[self.args.layout] and record['android_source']:
+-                self.check_aux_boot(record['current'], record)
+-            # Only restore-android writes init_boot_a and vendor_boot_a: where they are not the original ones either, boot_a alone
+-            # is no way back to Android.
+-            changed = [name for name in main.TRIPLET if record['android'].get(name, record['current'][name]) != record['current'][name]]
+-            returns = changed == ['boot_a'] and not (stays and esp.get('android'))
++            returns = self.prepare_backup(esp, stays)
+             self.state = dict(mode=self.mode, serial=self.args.serial, layout=self.args.layout, region=self.region,
+                               account=bool(self.account), table=asdict(new), completed=[], esp=False, keep_android_linux=keep,
+                               debug_channel=bool(esp.get('debug')))
+@@ -711,7 +758,7 @@ class TabletInstaller(main.Installer):
+         where the next start finds it if this one stops before the new ESP holds it."""
+         if returns:
+             self.unchanged(original)
+-            self.fb.flash('boot_a', self.work / 'backup/android/boot_a.img')
++            self.fb.flash('boot_a', self.original_image)
+         self.write_table(original, new, cmd)
+ 
+     def format_esp(self, table, stays, keep):
+@@ -798,19 +845,13 @@ class TabletInstaller(main.Installer):
+         if keep and whole and self.keeps_boot(live):
+             print('this release does not change boot_a; not written', flush=True)
+             return
+-        backup = self.work / 'backup/android/boot_a.img'
+-        if not backup.is_file() and self.has_esp():
+-            with self.esp() as root:
+-                if (root / BACKUP / 'android/boot_a.img').is_file():
+-                    backup.parent.mkdir(parents=True, exist_ok=True)
+-                    shutil.copyfile(root / BACKUP / 'android/boot_a.img', backup)
++        backup = self.original_image
+         android = 'android' in LAYOUT_SYSTEMS[self.args.layout]
+-        need(whole or backup.is_file(), 'Writing boot_a was cut short, and the ESP holds no backup of the original one: install '
+-             'from a computer with --android-backup')
++        need(whole or backup, 'Writing boot_a was cut short, and the ESP holds no original Android backup')
+         hook = runpy.run_path(str(main.HOOK_TOOL))
+         target = self.work / 'boot-target.img'
+         hook['hook_boot_image'](
+-            android_path=(backup if backup.is_file() else live) if android else None, no_android=not android,
++            android_path=(backup or live) if android else None, no_android=not android,
+             stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'), output_path=target,
+             board_path=self.board_toml, gop_path=self.gop_toml, avbtool_path=main.AVBTOOL)
+         sealed = hook['seal_boot_version'](target, live if whole else backup, main.AVBTOOL, self.work / 'boot-sealed.img')
+@@ -874,6 +915,9 @@ class TabletInstaller(main.Installer):
+         layout = self.installed_layout()
+         need(layout is not None, 'macOS is not installed here')
+         self.args.layout = layout
++        interrupted = not self.inspect_boot(self.live_boot())[0]
++        if interrupted:
++            self.prepare_backup(self.read_esp())
+         self.name_staged(self.installed_system(), self.esp_device())
+         self.events.step('download')
+         self.fetch_env(self.table)
+@@ -884,7 +928,7 @@ class TabletInstaller(main.Installer):
+         self.manifest = dict(version, layout=layout, store_bytes=self.table.part(MACOS_NAME).size, files=files)
+         if not change:
+             self.events.step('boot')
+-        if not self.inspect_boot(self.work / 'live-boot_a.img')[0]:
++        if interrupted:
+             self.write_boot(False)
+         with self.esp(write=True) as root:
+             self.keep_bootloader(root)

@@ -1,0 +1,158 @@
+From 3e25d4b18414cfef28efa7a684fc6b951ac2beae Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:59:57 +0800
+Subject: [PATCH] installer: recheck Android recovery files and live inputs on
+ host resume
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+电脑续装重新核对原厂备份、当前启动分区容量和安装包布局。保留 Android 时复核两个辅助分区，避免重启后沿用过期检查结果。
+
+Use the restore checks on the same host backup before resume preview or execution. Check the live auxiliary digests only for Android layouts. Cover changed inputs and successful retries with a simulated OPD2409.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 73 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 23 +++++++++--
+ 2 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index aa36902f..9b1cd170 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -1475,6 +1475,79 @@ class Acceptance(unittest.TestCase):
+                                      (app.work / 'identity/IDENTITY.BIN').read_bytes())
+                     shutil.rmtree(app.work, ignore_errors=True)
+ 
++    def resume_app(self, first, apply):
++        app = self.app(action='resume', apply=apply, table=first.channel.table, bundle=first.bundle)
++        app.work = app.args.work = first.work
++        app.channel.project_id = first.channel.project_id
++        app.channel.live = dict(first.channel.live)
++        app.channel.files = dict(first.channel.files)
++        if getattr(first.args, 'keep_android_linux', False):
++            app.args.erase_android, app.args.execute = False, apply
++        return app
++
++    def refuse_resume(self, first, reason):
++        journal = first.work / 'install-state.json'
++        before = journal.read_bytes()
++        for apply in (False, True):
++            app = self.resume_app(first, apply)
++            with self.subTest(apply=apply):
++                with self.assertRaisesRegex(ValueError, reason):
++                    self.run_app(app)
++                self.assertFalse(self.writes(app))
++                self.assertNotIn('reboot-bootloader', app.channel.commands)
++                self.assertNotIn(('reboot',), app.fb.commands)
++                self.assertEqual(journal.read_bytes(), before)
++
++    def test_opd2409_resume_rechecks_backup_and_auxiliary_partitions(self):
++        from layout import DISK_PRESETS
++        sectors = DISK_PRESETS[256]
++        stock = model_stock_table(MODEL_SUPER_LAST['opd2409'])
++        stock = replace(stock, sectors=sectors, last=sectors - 6,
++                        parts=stock.parts[:-1] + [replace(stock.parts[-1], last=sectors - 6)])
++        bundle, _ = self.make_bundle('android-macos', model='opd2409', disk_sectors=sectors)
++        first = self.app(apply=True, layout='android-macos', table=stock, bundle=bundle)
++        first.channel.project_id = '24924'
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        self.assertEqual(first.state['completed'], [])
++        self.assertEqual(abl_target(first.channel.live['boot_a']), 'installer')
++        for name in ('init_boot_a', 'vendor_boot_a'):
++            with self.subTest(partition=name):
++                original = first.channel.live[name]
++                first.channel.live[name] = bytes(len(original))
++                self.refuse_resume(first, 'Live ' + name + ' differ')
++                first.channel.live[name] = original
++        path = first.work / 'backup/android/boot_a.img'
++        content = path.read_bytes()
++        path.write_bytes(self.hooked_android_boot)
++        self.refuse_resume(first, 'triplet backup differs')
++        path.write_bytes(content)
++        journal = first.work / 'install-state.json'
++        saved = journal.read_bytes()
++        for change, reason in [(dict(layout='macos'), 'layout'), (dict(boot_bytes=BOOT_BYTES - 1), 'boot_a size')]:
++            journal.write_text(json.dumps(dict(first.state, **change)))
++            self.refuse_resume(first, reason)
++        journal.write_bytes(saved)
++        resumed = self.resume_app(first, True)
++        self.run_app(resumed)
++        self.assertEqual(resumed.fb.trial_boots, 1)
++        self.assertEqual(resumed.state['completed'][-1], 'flash-boot:boot_a')
++
++    def test_macos_resume_needs_recovery_files_but_not_stock_auxiliary_contents(self):
++        first = self.app(apply=True, table=stock_table())
++        with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        first.channel.live['vendor_boot_a'] = bytes(AUX_BYTES)
++        path = first.work / 'backup/android/vendor_boot_a.img'
++        original = path.read_bytes()
++        path.write_bytes(original[:-1])
++        self.refuse_resume(first, 'triplet backup differs')
++        path.write_bytes(original)
++        self.run_app(self.resume_app(first, False))
++        resumed = self.resume_app(first, True)
++        self.run_app(resumed)
++        self.assertEqual(resumed.fb.trial_boots, 1)
++
+     def test_resume_rejects_changed_table_and_bundle(self):
+         app = self.app(apply=True, layout='linux-macos')
+         self.run_app(app)
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 956988bf..34c0102a 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -682,15 +682,28 @@ class Installer:
+         need(self.state['serial'] == self.args.serial and
+              self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
+              'Resume requires the original tablet and bundle')
++        need(self.state['layout'] == self.manifest['layout'], 'Resume layout differs from bundle')
+         self.args.layout = self.state['layout']
+-        keep = self.state.get('keep_android_linux', False)
++        keep, rehook = self.state.get('keep_android_linux'), self.state.get('rehook_boot')
++        need(isinstance(keep, bool) and isinstance(rehook, bool) and (keep or rehook), 'Invalid resume mode')
+         need(keep or not self.args.execute, 'This installation erases userdata and metadata; resume it with --erase-android')
+         self.validate_next_boot()
+         saved = self.state['table']
+         new = Table(saved['sectors'], saved['last'], saved['guid'],
+                     [Partition(**p) for p in saved['parts']])
+         need(self.table == new, 'Live GPT differs from saved plan; restore GPT before continuing')
+-        self.verify_gpt()
++        info = self.boot_info()
++        backup = self.work / 'backup'
++        record = json.loads((backup / 'backup.json').read_text())
++        original, _ = self.checked_backup_table(backup, record, info)
++        need(keep == (original == new), 'Resume mode differs from the original partition table')
++        systems = LAYOUT_SYSTEMS[self.args.layout]
++        need((self.existing == 'linux-macos') == ('linux' in systems), 'Linux presence differs from bundle layout')
++        need(new.part(MACOS_NAME).size == self.manifest['store_bytes'], 'macos partition size differs from bundle')
++        need(type(self.state['boot_bytes']) is int and self.state['boot_bytes'] == info['boot_a']['bytes'],
++             'Resume boot_a size differs from saved plan')
++        if 'android' in systems:
++            self.check_aux_boot(info, record)
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -1397,6 +1410,10 @@ class Installer:
+     def original_table(self, backup, record, info):
+         """Check that BACKUP is whole and this tablet's. The table Android goes back to: the saved one or, when macOS was
+         already on the disk as it was saved, the stock one."""
++        saved, kind = self.checked_backup_table(backup, record, info)
++        return stock(saved) if kind.endswith('macos') else saved
++
++    def checked_backup_table(self, backup, record, info):
+         need(self.owns_backup(record), 'Backup belongs to a different tablet or disk')
+         need(digest(backup / 'table.txt') == record['table_sha256'], 'GPT backup differs from saved record')
+         saved = parse((backup / 'table.txt').read_text())
+@@ -1417,7 +1434,7 @@ class Installer:
+                  'Original Android triplet backup differs')
+         self.check_original_boot((backup / 'android/boot_a.img').read_bytes())
+         self.verify_gpt()
+-        return stock(saved) if kind.endswith('macos') else saved
++        return saved, kind
+ 
+     def restore_android(self):
+         backup = self.args.backup.resolve()

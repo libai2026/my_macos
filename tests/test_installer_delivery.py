@@ -2,7 +2,9 @@
 """Exercise the hosted delivery check using a small, synthetic upstream boot fixture."""
 import json
 from pathlib import Path
+import runpy
 import socket
+import struct
 import subprocess
 import sys
 import unittest
@@ -13,6 +15,20 @@ import test_network  # noqa: E402
 
 
 class InstallerDelivery(unittest.TestCase):
+    def test_crash_log_uses_the_board_address_even_with_an_old_node_name(self):
+        check = runpy.run_path(str(ROOT / 'scripts/check-installer.py'))['check_ramoops']
+        fdt = runpy.run_path(str(ROOT / 'upstream/tests/boot/test_boot_compose.py'))['fdt']
+        board = runpy.run_path(str(ROOT / 'upstream/tools/board.py'))['CONFIG']
+        base = board['boot']['firmware']['ramoops_base']
+        name = 'ramoops@afff00000'
+        good = (name, {'reg': struct.pack('>QQ', base, 0x100000)})
+        check(fdt(good))
+        for children in [(), ((name, {}),), (good, ('ramoops@0', good[1])),
+                         ((name, {'reg': struct.pack('>QQ', 0xafff00000, 0x100000)}),),
+                         ((name, {'reg': struct.pack('>QQ', base, 0)}),)]:
+            with self.subTest(children=children), self.assertRaisesRegex(ValueError, 'ramoops'):
+                check(fdt(*children))
+
     def test_matching_build_and_wrong_source(self):
         fixture = test_network.SelfImage()
         fixture.setUp()
@@ -39,3 +55,7 @@ class InstallerDelivery(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('rejected a different initramfs', result.stdout)
+                (fixture.dir / 'release.json').write_text(json.dumps(dict(version=version, assets=base)))
+                result = subprocess.run([*command, fixture.dir], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Archive source differs', result.stderr)

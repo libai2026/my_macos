@@ -1,0 +1,61 @@
+From 545f6c277d260af743408eacccb574b2d812a319 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:52:02 +0800
+Subject: [PATCH] installer: verify the GPT before planning a host installation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+电脑端安装先检查分区表再规划和备份。 Check the GPT before planning, backing up or parking boot on the host path.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 22 ++++++++++++++++++++++
+ tools/installer/main.py         |  1 +
+ 2 files changed, 23 insertions(+)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 87083590..aa36902f 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -2888,6 +2888,28 @@ class Acceptance(unittest.TestCase):
+         with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
+             inventory(root)
+ 
++    def test_install_requires_healthy_gpt_before_backup_and_boot(self):
++        for keep in (False, True):
++            for apply in (False, True):
++                with self.subTest(keep=keep, apply=apply):
++                    if keep:
++                        app = self.keep_app(f'check-{apply}', installed_table(), self.hooked_android_boot, apply=apply)
++                    else:
++                        app = self.app(apply=apply, table=stock_table())
++                    run = app.channel.run
++
++                    def damaged(command, **kwargs):
++                        if command.startswith('sgdisk --verify '):
++                            return 'Backup header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, **kwargs)
++
++                    app.channel.run = damaged
++                    with self.assertRaisesRegex(ValueError, 'GPT verification failed'):
++                        self.run_app(app)
++                    self.assertFalse(self.writes(app))
++                    self.assertFalse((app.work / 'backup').exists())
++                    self.assertFalse(any('--backup=' in cmd for cmd in app.channel.commands))
++
+     def test_mixed_gpt_diagnostics_stop_restore_and_resume(self):
+         installed = self.app(apply=True, table=stock_table())
+         self.run_app(installed)
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index c8e11931..8c9ae5aa 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -484,6 +484,7 @@ class Installer:
+         keep = getattr(self.args, 'keep_android_linux', False)
+         self.validate_bundle()
+         self.check_memory()
++        self.verify_gpt()
+         need(self.manifest.get('layout') == self.args.layout, 'Bundle was built for a different layout')
+         self.validate_next_boot()
+         new = plan(self.table, self.args.layout, self.manifest['disk_bytes'],

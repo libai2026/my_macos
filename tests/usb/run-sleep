@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream/drivers/soc/usb/Sm8750Dwc3"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+# Reuse the upstream timed-out PM caller and its lock assertions. Exercise
+# the actual worker as well, with an interruptible power-up in place of MMIO.
+sed '/^int main()/,$d' tests/usb_sleep_ask_host.cpp > "$out/pm.inc"
+sed -n '/^enum : uint32_t { kAskNone/,/^uint32_t gSleepAsk/p; /^IOReturn Sm8750Dwc3::setPowerState(/,/^}/p' \
+  Sm8750Dwc3.cpp > "$out/usb-sleep-ask.inc"
+sed -n '/^bool sleepStep()/,/^}/p' Sm8750Dwc3.cpp > "$out/worker.inc"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I. -I"$out" "$here/sleep.cpp" -o "$out/sleep"
+"$out/sleep"

@@ -1,4 +1,4 @@
-From 1f37c68be9fac07de5976f6d840fb9901639b568 Mon Sep 17 00:00:00 2001
+From 0d9d0c00aa11b7e57d4a9c9299f0fea31a40e356 Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:12:28 +0800
 Subject: [PATCH] tests: verify both GPT copies and disk cache dependencies
@@ -12,10 +12,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 57 insertions(+)
 
 diff --git a/tests/build/test_build_cache.py b/tests/build/test_build_cache.py
-index 95128287..743a1654 100755
+index 790e0dab..9d30bec4 100755
 --- a/tests/build/test_build_cache.py
 +++ b/tests/build/test_build_cache.py
-@@ -580,6 +580,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
+@@ -558,6 +558,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                                                   'return max(64, (content * 4 // 3 >> 20) + 33)'))
              id1 = root_inputs.identity(False)
              key1 = vol_mod['disk_cache_key'](id1, 'd' * 64, 102400, tools)
@@ -26,10 +26,10 @@ index 95128287..743a1654 100755
          self.assertEqual(id0, id1)
          self.assertNotEqual(key0, key1)
 diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
-index fcf51c90..b10b6dea 100644
+index 36c2d40e..5023ec1f 100644
 --- a/tests/image/test_tablet_assembly.py
 +++ b/tests/image/test_tablet_assembly.py
-@@ -77,6 +77,60 @@ class PartitionTableEnd(unittest.TestCase):
+@@ -99,6 +99,60 @@ class PartitionTableEnd(unittest.TestCase):
          self.assertEqual(max(pages), logical // PAGE - 1)
  
  

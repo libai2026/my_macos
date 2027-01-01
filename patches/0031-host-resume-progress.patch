@@ -1,0 +1,225 @@
+From a2982b9fedcff2d79e61a38c14cf3d7c2f74f8ee Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:02:57 +0800
+Subject: [PATCH] installer: validate host resume progress against the disk and
+ boot state
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+续装按原始分区表判断是否保留数据，并复用实际操作列表检查进度。试启动前确认安装器驻留，已完成的启动写入须与试启动摘要相符。
+
+Check mode flags, geometry, ordered steps and trial evidence before host resume. Keep valid retries when a verified write was not recorded, and stop before another trial if the RAM installer is absent. Cover interrupted and completed transactions.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 89 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 59 ++++++++++++++++------
+ 2 files changed, 132 insertions(+), 16 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 9b1cd170..99202091 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -1275,6 +1275,13 @@ class Acceptance(unittest.TestCase):
+             return run(*args)
+ 
+         app.fb.run = abl
++        finish = app.finish_install
++
++        def check_parked(table):
++            self.run_app(self.resume_app(app, False))
++            finish(table)
++
++        app.finish_install = check_parked
+         self.run_app(app)
+         self.assertEqual(parked, [version])
+         self.assertEqual(sha(app.channel.live['boot_a']), main.digest(app.work / 'boot-target.img'))
+@@ -1548,6 +1555,88 @@ class Acceptance(unittest.TestCase):
+         self.run_app(resumed)
+         self.assertEqual(resumed.fb.trial_boots, 1)
+ 
++    def test_resume_requires_the_mode_saved_with_the_table(self):
++        for keep in (False, True):
++            first = (self.keep_app('cut', installed_table(), self.android_boot_bytes) if keep else
++                     self.app(apply=True, layout='android-macos', table=stock_table()))
++            with patch.object(first, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++                self.run_app(first)
++            self.assertEqual(first.state['completed'], [])
++            self.assertTrue(first.state['rehook_boot'])
++            journal = first.work / 'install-state.json'
++            saved = journal.read_bytes()
++            for change in (dict(keep_android_linux=not keep), dict(keep_android_linux=int(keep)),
++                           dict(rehook_boot='false'), dict(rehook_boot=False), {}):
++                with self.subTest(keep=keep, change=change):
++                    record = dict(first.state, **change)
++                    if not change:
++                        del record['keep_android_linux'], record['rehook_boot']
++                    journal.write_text(json.dumps(record))
++                    self.refuse_resume(first, 'mode|boot_a|--erase-android')
++            journal.write_bytes(saved)
++            self.run_app(self.resume_app(first, False))
++
++    def test_resume_rejects_impossible_progress_and_rechecks_completed_boot(self):
++        first = self.app(apply=True, layout='android-macos', table=stock_table())
++        with patch.object(first, 'flash_verified_boot', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        journal = first.work / 'install-state.json'
++        saved = journal.read_bytes()
++        steps = first.state['completed']
++        self.assertEqual(steps[-1], 'verify-boot:boot_a')
++        for change in (dict(completed=[]), dict(completed=steps[1:]), dict(completed=steps + steps[-1:]),
++                       dict(completed=steps[:-1] + ['flash-boot:boot_a']), dict(completed='erase:userdata'),
++                       dict(verified_boot_sha256=None), dict(verified_boot_sha256='x' * 64)):
++            with self.subTest(change=change):
++                journal.write_text(json.dumps(dict(first.state, **change)))
++                self.refuse_resume(first, 'progress|trial')
++        journal.write_bytes(saved)
++        done = self.resume_app(first, True)
++        self.run_app(done)
++        self.assertEqual(done.fb.trial_boots, 0)
++        self.assertEqual(done.state['completed'][-1], 'flash-boot:boot_a')
++        self.run_app(self.resume_app(done, False))
++        done.channel.live['boot_a'] = self.android_boot_bytes
++        self.refuse_resume(done, 'boot_a')
++
++    def test_resume_needs_the_parked_installer_before_trial(self):
++        first = self.keep_app('before-park', installed_table(), self.android_boot_bytes)
++        with patch.object(first, 'park_boot', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        self.assertTrue(first.state['rehook_boot'])
++        self.refuse_resume(first, 'parked')
++        kept = self.keep_app('unchanged', installed_table(), self.hooked_android_boot)
++        with patch.object(kept, 'finish_install', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(kept)
++        self.assertFalse(kept.state['rehook_boot'])
++        kept.state['rehook_boot'] = True
++        kept.save_state()
++        self.refuse_resume(kept, 'parked')
++        kept.state['rehook_boot'] = False
++        kept.save_state()
++        kept.channel.live['boot_a'] = self.android_boot_bytes
++        self.refuse_resume(kept, 'boot_a')
++
++    def test_resume_rechecks_parked_boot_if_another_trial_is_needed(self):
++        first = self.app(apply=True, table=stock_table())
++        with patch.object(first, 'flash_verified_boot', side_effect=InterruptedError), self.assertRaises(InterruptedError):
++            self.run_app(first)
++        # A reset after the final write but before recording it can leave the verified target already in boot_a.
++        first.channel.live['boot_a'] = (first.work / 'boot-target.img').read_bytes()
++        before = (first.work / 'install-state.json').read_bytes()
++        changed = self.resume_app(first, True)
++        changed.board_toml = self.root / 'changed.toml'
++        changed.board_toml.write_text(self.board_toml.read_text().replace('sdam_offset = 0x50', 'sdam_offset = 0x68'))
++        with self.assertRaisesRegex(ValueError, 'parked'):
++            self.run_app(changed)
++        self.assertFalse(self.writes(changed))
++        self.assertNotIn('reboot-bootloader', changed.channel.commands)
++        self.assertEqual((first.work / 'install-state.json').read_bytes(), before)
++        same = self.resume_app(first, True)
++        self.run_app(same)
++        self.assertEqual(same.fb.trial_boots, 0)
++        self.assertEqual(same.state['completed'][-1], 'flash-boot:boot_a')
++
+     def test_resume_rejects_changed_table_and_bundle(self):
+         app = self.app(apply=True, layout='linux-macos')
+         self.run_app(app)
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 34c0102a..5aa669cc 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -676,6 +676,12 @@ class Installer:
+         finally:
+             os.close(fd)
+ 
++    def check_parked_boot(self, live):
++        # A trial resets into the RAM installer. park_boot uses the original image when no version needs sealing.
++        parked = self.work / 'installer-parked.img'
++        installer = self.args.installer_image or self.file('installer')
++        need(live == digest(parked if parked.is_file() else installer), 'RAM installer is not parked in boot_a')
++
+     def resume(self):
+         self.validate_bundle()
+         self.state = json.loads((self.work / 'install-state.json').read_text())
+@@ -704,6 +710,24 @@ class Installer:
+              'Resume boot_a size differs from saved plan')
+         if 'android' in systems:
+             self.check_aux_boot(info, record)
++        done = self.state.get('completed')
++        steps = [op + ':' + name for op, name, _ in self.install_actions()]
++        need(isinstance(done, list) and done == steps[:len(done)], 'Invalid resume progress')
++        need('verified_boot_sha256' in self.state, 'Missing saved trial status')
++        verified = self.state['verified_boot_sha256']
++        if 'verify-boot:boot_a' in done:
++            need(isinstance(verified, str) and re.fullmatch('[0-9a-f]{64}', verified), 'Invalid saved trial digest')
++        else:
++            need(verified is None, 'Unexpected saved trial digest')
++        live = info['boot_a']['sha256']
++        if not rehook:
++            current = backup / 'current/boot_a.img'
++            need(live == record['current']['boot_a']['sha256'] == digest(current) and self.keeps_boot(current),
++                 'Kept boot_a differs from this installation')
++        elif 'flash-boot:boot_a' in done:
++            need(live == verified, 'Completed boot_a write differs from the verified image')
++        elif verified is None:
++            self.check_parked_boot(live)
+         show(new)
+         if self.args.next_boot:
+             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+@@ -714,8 +738,13 @@ class Installer:
+                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
+         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
+         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
+-        if self.state.get('rehook_boot', True):
+-            self.compose_boot_target(self.state['boot_bytes'])
++        if rehook:
++            target = self.compose_boot_target(self.state['boot_bytes'])
++            if verified and 'flash-boot:boot_a' not in done and verified != digest(target):
++                self.check_parked_boot(live)
++                done.remove('verify-boot:boot_a')
++                self.state['verified_boot_sha256'] = None
++                self.save_state()
+         if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
+             self.sensor_pack()
+         self.finish_install(new)
+@@ -1023,20 +1052,9 @@ class Installer:
+         self.channel.reboot_bootloader()
+         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+ 
+-    def finish_install(self, new):
+-        keep = self.state.get('keep_android_linux', False)
+-        rehook = self.state.get('rehook_boot', True)
+-        self.channel.reboot_bootloader()
+-        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+-        for part in new.parts[14:]:
+-            size = int(self.fb.variable('partition-size:' + part.name), 16)
+-            need(size == part.size, f'Fastboot has stale geometry for {part.name}')
++    def install_actions(self):
++        keep, rehook = self.state['keep_android_linux'], self.state['rehook_boot']
+         boot_target = self.work / 'boot-target.img'
+-        if 'verify-boot:boot_a' in self.state['completed'] and 'flash-boot:boot_a' not in self.state['completed']:
+-            if self.state.get('verified_boot_sha256') != digest(boot_target):
+-                self.state['completed'] = [k for k in self.state['completed'] if k != 'verify-boot:boot_a']
+-                self.state['verified_boot_sha256'] = None
+-                self.save_state()
+         actions = [] if keep else [('erase', name, None) for name in ('userdata', 'metadata')]
+         actions += [('flash', name, file) for name, file in [
+             ('macos_esp', self.work / 'esp.sparse'), ('macos_nvram', self.work / 'nvram-init.sparse'),
+@@ -1048,7 +1066,16 @@ class Installer:
+         if rehook:
+             actions.append(('verify-boot', 'boot_a', boot_target))
+             actions.append(('flash-boot', 'boot_a', boot_target))
+-        for operation, name, file in actions:
++        return actions
++
++    def finish_install(self, new):
++        keep, rehook = self.state['keep_android_linux'], self.state['rehook_boot']
++        self.channel.reboot_bootloader()
++        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
++        for part in new.parts[14:]:
++            size = int(self.fb.variable('partition-size:' + part.name), 16)
++            need(size == part.size, f'Fastboot has stale geometry for {part.name}')
++        for operation, name, file in self.install_actions():
+             key = operation + ':' + name
+             if key in self.state['completed']:
+                 continue

@@ -1,0 +1,445 @@
+From 01cada86fe2493762a542d1ef9d35e78c62144d8 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 07:03:31 +0800
+Subject: [PATCH] gpu: share the DCVS status deadline during ordinary slumber
+
+A ceiling change can arm a second one-second schedule between status
+updates. Keep the screen rule's display checks and use the existing
+status decision otherwise. Refresh sleeping GMU targets on expiry
+instead of relying on staggered polls.
+
+A wake between sampling and blocking would otherwise wait longer.
+Latch it in the S10 event and check it after arming the existing
+absolute wait. Exercise that gap, both display entry states, the
+timed calls, boost expiries and the next GMU start in the host model.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp  |  20 +-
+ .../Sm8750Gpu/adreno830/A830PowerState.cpp    |  12 +-
+ .../gpu/Sm8750Gpu/adreno830/A830PowerState.h  |  20 +-
+ .../Sm8750Gpu/adreno830/Adreno830Start.cpp    |  11 +-
+ .../adreno830/tests/test_a830powerstate.cpp   |   6 +-
+ drivers/soc/gpu/tests/opp-policy.cpp          | 221 +++++++++++++++++-
+ 6 files changed, 267 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+index 4dfcd73b..6308e53a 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
+@@ -279,8 +279,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+     }
+     sampleInput(now);
+     /* 3. Slumber, pre-wake, IFPC switch. */
+-    uint64_t next=power_->tick(now);
+-    const bool active=power_->phase()==A830PowerActive;
++    const bool statusDue=now>=nextStatus_;
++    uint64_t next=power_->tick(now,statusDue);
++    const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
++    const A830PowerPhase phase=power_->phase();
++    const bool active=phase==A830PowerActive;
+     if(active) {
+         /* After a wake or a recovery the GMU runs what it was started with. */
+         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+@@ -300,10 +303,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         const uint8_t level=wanted(now);
+         vote(now,level,busOf(level),lastBusyPermille_);
+         seenSubmits_=submits;
+-        const auto lookAt=[&](uint64_t when) {if(when>now && when<next)next=when;};
+         lookAt(lastSample_+period());
+-        lookAt(touchUntil_);
+-        lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
+         /* A submission that still saw the GPU busy woke nobody. */
+         if(idle_ && __atomic_load_n(&submits_,__ATOMIC_SEQ_CST)!=submits)next=now;
+     } else {
+@@ -317,6 +317,14 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         const uint8_t level=wanted(now);
+         power_->setTarget(level,busOf(level));
+     }
++    /* Without the separate slumber row, refresh the cached GMU start target at the actual boost deadlines. */
++    if(active || (phase==A830PowerSlumber && power_->config().screenSlumber==A830SlumberOff && !power_->suspended())) {
++        if(active || config_.governor) {
++            lookAt(touchUntil_);
++            lookAt(__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE));
++        }
++        if(!active)lookAt(__atomic_load_n(&boostCapUntilNs_,__ATOMIC_ACQUIRE));
++    }
+     /* 5. Hang watchdog every 500 ms while work is in flight. */
+     if(recovery_) {
+         const uint64_t period=ms(recovery_->config().watchdogPeriodMs);
+@@ -324,7 +332,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         if(power_->inFlight() && nextWatchdog_<next)next=nextWatchdog_;
+     }
+     /* 6. Once a second: status rows, memory row, unwired fault lines. */
+-    if(now>=nextStatus_) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
++    if(statusDue) {periodic(now);nextStatus_=now+ms(config_.statusMs);}
+     if(nextStatus_<next)next=nextStatus_;
+     return next>now?next:now+ms(1);
+ }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+index 1a28d593..de73d23b 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.cpp
+@@ -196,7 +196,7 @@ void A830PowerState::setScreenOff(bool off,uint64_t now)
+     __atomic_store_n(&screenOff_,off,__ATOMIC_RELEASE);
+ }
+ 
+-uint64_t A830PowerState::tick(uint64_t now)
++uint64_t A830PowerState::tick(uint64_t now,bool statusDue)
+ {
+     /* UniXNU-piano: the system suspend owns the GPU until resume(): no slumber, no pre-wake, no IFPC cycle. */
+     if(suspended()) {touchPending_=false;return now+NsPerS;}
+@@ -215,8 +215,14 @@ uint64_t A830PowerState::tick(uint64_t now)
+             return now+idleNs;
+         }
+         touchPending_=false;
+-        if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+NsPerS;}
+-        return nextSlumberRow_;
++        /* The screen rule also polls the display word here, even for a GPU that slept while lit. */
++        if(config_.screenSlumber!=A830SlumberOff) {
++            if(now>=nextSlumberRow_) {publishSlumber(now);nextSlumberRow_=now+NsPerS;}
++            return nextSlumberRow_;
++        }
++        /* Otherwise an intervening event must not start a second cadence beside the DCVS status deadline. */
++        if(statusDue)publishSlumber(now);
++        return now+NsPerS;
+     case A830PowerActive: break;
+     default: touchPending_=false;return now+NsPerS;
+     }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+index 5aa20f71..f780a5ad 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.h
+@@ -57,6 +57,24 @@ struct A830PowerEnv {
+     void (*wakeEvent)(void *context,const void *event);
+ };
+ 
++/* One service thread. A wake after serviceTick sampled its inputs but before waitEvent armed must survive. */
++struct A830ServiceEvent {
++    bool pending=false;
++    void wake(const A830PowerEnv &env)
++    {
++        (void)__atomic_exchange_n(&pending,true,__ATOMIC_ACQ_REL);
++        env.wakeEvent(env.context,this);
++    }
++    void wait(const A830PowerEnv &env,uint64_t deadlineNs)
++    {
++        env.waitEvent(env.context,this,[](void *p) {
++            return __atomic_load_n(&static_cast<A830ServiceEvent *>(p)->pending,__ATOMIC_ACQUIRE);
++        },this,deadlineNs);
++        /* Consume all events before the next service sample. A later wake stays pending for the next wait. */
++        (void)__atomic_exchange_n(&pending,false,__ATOMIC_ACQUIRE);
++    }
++};
++
+ /* Arguments of A830PowerOps::gmuStart. */
+ struct A830GmuStartArgs {
+     uint8_t level,bus;      /* GMU level and DDR bus level of the first GX_BW_PERF_VOTE (HFI M9) */
+@@ -204,7 +222,7 @@ public:
+     void accessEnd(bool gx);
+ 
+     /* Service thread: idle -> slumber, touch pre-wake, IFPC switch, the screen rule. Returns the next deadline it needs (ns). */
+-    uint64_t tick(uint64_t now);
++    uint64_t tick(uint64_t now,bool statusDue=false);
+     void noteTouch();                       /* a touch was seen (service thread, from the DCVS touch sampler) */
+     /* The display's power as the DCVS service thread read it (pagani_screen_state bit 0) at `now`; ignored without
+      * config.screenSlumber. screenSlept: the GPU sleeps and the display was off when it went to sleep (the display coming back
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+index 37372ea2..418bcf7c 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+@@ -155,7 +155,7 @@ struct Adreno830Device {
+     A830Dcvs dcvs;
+     Sm8750TsensIo tsens_io;
+     void *power_mutex;
+-    char power_event;
++    A830ServiceEvent power_event;
+     bool power_bound;
+ };
+ 
+@@ -855,13 +855,8 @@ void envSleepUs(void *,uint32_t us) {os().sleep_us(us);}
+ void envDelayUs(void *,uint32_t us) {os().delay_us(us);}
+ void envLock(void *) {os().mutex_lock(g830.power_mutex);}
+ void envUnlock(void *) {os().mutex_unlock(g830.power_mutex);}
+-void envWait(void *,uint64_t deadline_ns)
+-{
+-    const uint64_t now=nowUs()*1000;
+-    const uint64_t us=deadline_ns>now?(deadline_ns-now+999)/1000:1;
+-    os().wait(&g830.power_event,uint32_t(us>4000000000ull?4000000000ull:us));
+-}
+-void envWake(void *) {os().wake(&g830.power_event);}
++void envWait(void *,uint64_t deadline_ns) {g830.power_event.wait(g830.power_env,deadline_ns);}
++void envWake(void *) {g830.power_event.wake(g830.power_env);}
+ void envWaitEvent(void *,const void *event,bool (*ready)(void *),void *argument,uint64_t deadline_ns)
+ {
+     os().wait_until(event,ready,argument,deadline_ns/1000);
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+index 1b7a27f3..53e6d45d 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830powerstate.cpp
+@@ -28,8 +28,12 @@ static A830PowerConfig full() {A830PowerConfig c;c.slumber=A830SlumberFull;retur
+ static void runFor(unsigned ms)
+ {
+     const uint64_t end=gEnv.now+uint64_t(ms)*1000000;
++    const uint64_t period=uint64_t(A830DcvsConfig{}.statusMs)*1000000;
++    uint64_t status=gEnv.now+period;
+     while(gEnv.now<end) {
+-        const uint64_t next=gPower.tick(gEnv.now);
++        const bool due=gEnv.now>=status;
++        if(due)status=gEnv.now+period;
++        const uint64_t next=gPower.tick(gEnv.now,due);
+         gEnv.now=next>gEnv.now && next<end?next:gEnv.now+1000000;
+     }
+ }
+diff --git a/drivers/soc/gpu/tests/opp-policy.cpp b/drivers/soc/gpu/tests/opp-policy.cpp
+index f40287df..e0a232b6 100644
+--- a/drivers/soc/gpu/tests/opp-policy.cpp
++++ b/drivers/soc/gpu/tests/opp-policy.cpp
+@@ -13,16 +13,17 @@ static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT,
+ static uint32_t temperature = 450;
+ static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
+ 
+-static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
++static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c,
++                     A830PowerConfig pc={},const A830PowerEnv &env=gPowerEnv)
+ {
+     resetAll();
+-    CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+-    CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
++    CHECK(power.init(pc,gIo,env,gPowerOps)==kIOReturnSuccess);
++    CHECK(recovery.init(A830RecoveryConfig{},gIo,env,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+     power.start(c.initialLevel,c.initialBus);
+     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+     static const Sm8750TsensIo sensors={nullptr,tsens};
+     temperature=450;
+-    CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
++    CHECK(dcvs.init(c,table,gIo,env,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+     CHECK(dcvs.start()==kIOReturnSuccess);
+ }
+ 
+@@ -314,6 +315,213 @@ static void testSlumberAfterFailure()
+     CHECK(power.stats().entries==entries+1 && power.phase()==A830PowerSlumber);
+ }
+ 
++// An external ceiling can wake the service thread between two status updates without waking the GPU.
++static void testSlumberDeadlines()
++{
++    constexpr uint64_t Ms=1000000;
++    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++    A830DcvsConfig c;
++    c.acd=true;c.initialLevel=1;
++    A830PowerConfig pc;
++    pc.slumber=A830SlumberFull;pc.idleMs=c.statusMs;
++    initBin2(power,recovery,dcvs,c,pc);
++    const uint64_t period=c.statusMs*Ms;
++    dcvs.serviceTick(gEnv.now);
++    const uint64_t entry=gEnv.now+period;
++    gEnv.now=entry;
++    dcvs.serviceTick(gEnv.now);
++    CHECK(power.phase()==A830PowerSlumber && gStatus.slumber.size()==1 && gOps.seconds==1);
++    const size_t logged=gHw.log.size(),votes=gOps.votes.size();
++    const unsigned wakes=gEnv.wakes;
++    gEnv.now=entry+period/4;
++    adreno830_dcvs_set_ceiling(525000);
++    CHECK(gEnv.wakes==wakes+1);
++    uint64_t next=dcvs.serviceTick(gEnv.now);
++    const size_t rows=gStatus.slumber.size();
++    unsigned ticks=0;
++    while(next<=entry+5*period) {
++        CHECK(next>gEnv.now);
++        gEnv.now=next;
++        next=dcvs.serviceTick(gEnv.now);
++        ++ticks;
++    }
++    std::printf("Slumber: %u timed ticks for %u periodic callbacks\n",ticks,gOps.seconds-1);
++    CHECK(ticks==5 && gOps.seconds==6 && next==entry+6*period);
++    CHECK(rows==1 && gStatus.slumber.size()==6);
++    for(unsigned i=0;i<=5;++i)CHECK(gStatus.slumber[i][0]==i);
++    CHECK(power.phase()==A830PowerSlumber && gHw.log.size()==logged && gOps.votes.size()==votes);
++
++    // A touch on the status boundary takes priority over the sleeping row.
++    gEnv.now=next;
++    sm8750_gpu_input_boost();
++    dcvs.serviceTick(gEnv.now);
++    CHECK(power.stats().touchWakes==1 && dcvs.khz(gOps.lastArgs.level)==525000);
++    CHECK(gStatus.slumber.size()==6 && gOps.seconds==7 && power.phase()==A830PowerActive);
++    adreno830_dcvs_set_ceiling(0);
++}
++
++// Drive the board's service event between the DCVS sample and its next wait, with a single virtual waiter.
++static void testServiceEvent()
++{
++    struct Waiter {
++        A830ServiceEvent event;
++        A830PowerEnv env=gPowerEnv;
++        const void *armed=nullptr;
++        unsigned wakes=0;
++        enum {Quiet,BeforeCheck,AfterCheck} inject=Quiet;
++    } w;
++    w.env.context=&w;
++    w.env.wake=[](void *ctx) {
++        auto &w=*static_cast<Waiter *>(ctx);
++        w.event.wake(w.env);
++    };
++    w.env.wakeEvent=[](void *ctx,const void *channel) {
++        auto &w=*static_cast<Waiter *>(ctx);
++        CHECK(channel==&w.event);
++        if(w.armed==channel)++w.wakes;
++    };
++    w.env.waitEvent=[](void *ctx,const void *channel,bool (*ready)(void *),void *arg,uint64_t deadline) {
++        auto &w=*static_cast<Waiter *>(ctx);
++        CHECK(channel==&w.event);
++        w.armed=channel;
++        const unsigned before=w.wakes;
++        if(w.inject==Waiter::BeforeCheck)w.event.wake(w.env);
++        const bool pending=ready(arg);
++        if(w.inject==Waiter::BeforeCheck)CHECK(pending);
++        if(w.inject==Waiter::AfterCheck) {
++            CHECK(!pending);
++            w.event.wake(w.env);
++            CHECK(w.wakes==before+1);
++        }
++        if(!pending && before==w.wakes)gEnv.now=deadline;
++        w.armed=nullptr;
++    };
++    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++    A830DcvsConfig c;
++    c.acd=true;
++    A830PowerConfig pc;
++    pc.slumber=A830SlumberFull;pc.idleMs=c.statusMs;
++    initBin2(power,recovery,dcvs,c,pc,w.env);
++    dcvs.serviceTick(gEnv.now);
++    gEnv.now+=uint64_t(c.statusMs)*1000000;
++    const uint64_t deadline=dcvs.serviceTick(gEnv.now),sample=gEnv.now;
++    CHECK(power.phase()==A830PowerSlumber && deadline>sample);
++    dcvs.noteInput();
++    dcvs.noteInput();
++    w.event.wait(w.env,deadline);
++    CHECK(!w.wakes && gEnv.now==sample);
++    dcvs.serviceTick(gEnv.now);
++    CHECK(power.phase()==A830PowerActive && power.stats().touchWakes==1);
++    for(auto inject:{Waiter::BeforeCheck,Waiter::AfterCheck}) {
++        w.inject=inject;
++        w.event.wait(w.env,deadline);
++        CHECK(gEnv.now==sample);
++    }
++    w.inject=Waiter::Quiet;
++    w.event.wait(w.env,deadline);
++    CHECK(gEnv.now==deadline);
++}
++
++static void testFirstSlumberCheck()
++{
++    constexpr uint64_t Ms=1000000;
++    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++    A830DcvsConfig c;
++    A830PowerConfig pc;
++    pc.slumber=A830SlumberFull;pc.idleMs=200;
++    initBin2(power,recovery,dcvs,c,pc);
++    const uint64_t start=gEnv.now;
++    dcvs.serviceTick(start);
++    gEnv.now=start+200*Ms;
++    const uint64_t first=dcvs.serviceTick(gEnv.now);
++    CHECK(power.phase()==A830PowerSlumber && first==start+400*Ms);
++    gEnv.now=first;
++    CHECK(dcvs.serviceTick(first)==start+c.statusMs*Ms && gStatus.slumber.size()==1);
++}
++
++// A cap can end before its overlapping floor. Refresh the sleeping target without waiting for the next status.
++static void testSlumberBoostExpiry()
++{
++    constexpr uint64_t Ms=1000000;
++    for(bool fixed:{false,true}) {
++        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++        A830DcvsConfig c;
++        c.governor=!fixed;c.acd=true;
++        A830PowerConfig pc;
++        pc.slumber=A830SlumberFull;pc.idleMs=c.statusMs;pc.touchPrewake=false;
++        initBin2(power,recovery,dcvs,c,pc);
++        const uint64_t start=gEnv.now;
++        dcvs.serviceTick(start);
++        gEnv.now=start+1000*Ms;
++        dcvs.serviceTick(gEnv.now);
++        CHECK(power.phase()==A830PowerSlumber);
++        const size_t logged=gHw.log.size(),votes=gOps.votes.size();
++        gEnv.now=start+1250*Ms;
++        dcvs.requestBoost(832000,900);
++        dcvs.noteInput();
++        if(fixed) {
++            CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms);
++            CHECK(power.targetLevel()==c.fixedLevel);
++            continue;
++        }
++        dcvs.requestBoost(832000,500,525000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+1550*Ms && dcvs.khz(power.targetLevel())==525000);
++        gEnv.now=start+1550*Ms;
++        CHECK(dcvs.serviceTick(gEnv.now)==start+1750*Ms);
++        gEnv.now=start+1750*Ms;
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms && dcvs.khz(power.targetLevel())==832000);
++        gEnv.now=start+2000*Ms;
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2150*Ms && dcvs.khz(power.targetLevel())==832000);
++        gEnv.now=start+2150*Ms;
++        CHECK(dcvs.serviceTick(gEnv.now)==start+3000*Ms && dcvs.khz(power.targetLevel())==160000);
++        CHECK(gStatus.slumber.size()==2 && power.phase()==A830PowerSlumber);
++        CHECK(gHw.log.size()==logged && gOps.votes.size()==votes);
++        gEnv.now=start+2500*Ms;
++        CHECK(power.acquire()==kIOReturnSuccess && gOps.lastArgs.level && dcvs.khz(gOps.lastArgs.level)<832000);
++        power.release();
++    }
++}
++
++// The display callback only stores a word. Preserve the earlier look even for P1 entered while lit.
++static void testScreenDeadlines()
++{
++    constexpr uint64_t Ms=1000000;
++    for(bool dark:{false,true}) {
++        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
++        A830DcvsConfig c;
++        c.acd=true;
++        A830PowerConfig pc;
++        pc.slumber=A830SlumberFull;pc.idleMs=c.statusMs;pc.screenSlumber=A830SlumberCxKeep;
++        initBin2(power,recovery,dcvs,c,pc);
++        const uint64_t start=gEnv.now;
++        pagani_screen_state=dark;
++        dcvs.serviceTick(start);
++        gEnv.now=start+1000*Ms;
++        dcvs.serviceTick(gEnv.now);
++        CHECK(power.phase()==A830PowerSlumber && power.screenSlept()==dark);
++        gEnv.now=start+1250*Ms;
++        adreno830_dcvs_set_ceiling(525000);
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2000*Ms);
++        pagani_screen_state=1;
++        gEnv.now=start+2000*Ms;
++        CHECK(dcvs.serviceTick(gEnv.now)==start+2250*Ms);
++        gEnv.now=start+2100*Ms;
++        pagani_screen_state=0;
++        gEnv.now=start+2250*Ms;
++        const uint64_t next=dcvs.serviceTick(gEnv.now);
++        if(dark) {
++            CHECK(power.stats().screenWakes==1 && power.phase()==A830PowerActive);
++        } else {
++            CHECK(power.phase()==A830PowerSlumber && dcvs.khz(power.targetLevel())==525000);
++            CHECK(next==start+3000*Ms);
++            gEnv.now=next;
++            dcvs.serviceTick(gEnv.now);
++            CHECK(dcvs.khz(power.targetLevel())==160000 && !power.stats().screenWakes);
++        }
++        adreno830_dcvs_set_ceiling(0);
++    }
++}
++
+ static void testInputPrewakeAndBoost()
+ {
+     constexpr uint64_t Ms=1000000ull;
+@@ -384,6 +592,11 @@ int main()
+     testDisplayedFrames();
+     testIdleAndResume();
+     testIdleRace();
++    testSlumberDeadlines();
++    testServiceEvent();
++    testFirstSlumberCheck();
++    testSlumberBoostExpiry();
++    testScreenDeadlines();
+     testInputPrewakeAndBoost();
+     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
+                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "

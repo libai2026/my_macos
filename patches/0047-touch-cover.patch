@@ -1,0 +1,513 @@
+From 0c9b6b3622ed4fe290cb2c4b096522a10c0fa475 Mon Sep 17 00:00:00 2001
+From: Kkverse404 <63134671+Kkverse404@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:14:04 +0800
+Subject: [PATCH] touch: sleep on a closed keyboard cover while the panel is
+ lit
+
+Adapt Kkverse404 PR #992 (22896abd) for #969. Follow the existing initial worker report, serialize state with replacement and drain notifiers outside the lock. Treat missing, terminated or unwatched hall state as open.
+
+Co-Authored-By: OpenAI Codex v0.180.0-alpha.5.1 (gpt-6.3-astra) <noreply@openai.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/board/erhai/touch/Nt36536.cpp         |  18 ++-
+ .../board/erhai/touch/Sm8750KeyboardHall.h    | 137 ++++++++++++++++++
+ .../board/erhai/touch/tests/hall_watch.cpp    | 124 ++++++++++++++++
+ drivers/board/erhai/touch/tests/wake.cpp      |  17 +++
+ .../include/tests/display_follow_fixture.h    |  19 ++-
+ drivers/common/touch/TouchWake.h              |   6 +
+ tests/host-tests.toml                         |  12 ++
+ 7 files changed, 327 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/board/erhai/touch/Sm8750KeyboardHall.h
+ create mode 100644 drivers/board/erhai/touch/tests/hall_watch.cpp
+
+diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
+index 9352e26c..863477f6 100644
+--- a/drivers/board/erhai/touch/Nt36536.cpp
++++ b/drivers/board/erhai/touch/Nt36536.cpp
+@@ -35,6 +35,7 @@
+ #include "ErhaiBoard.h"
+ #include "TouchFirmware.h"
+ #include "TouchWake.h"
++#include "Sm8750KeyboardHall.h"
+ #include "TouchRotation.h"
+ #include "TouchScreen.h"
+ #include "TouchInject.h"
+@@ -234,6 +235,7 @@ class ErhaiTouchHID : public IOService {
+     void *pendingSleepRef = nullptr;
+     volatile uint32_t stopping = 0, running = 0;
+     volatile uint32_t displayDark = 0, systemAsleep = 0;
++    HallWatch keyboardHall{};
+     bool configured = false, wide = false, recoveryPending = false;
+     uint8_t bootFwVer = 0;
+     TouchWakeMachine wakeState{};
+@@ -242,14 +244,17 @@ class ErhaiTouchHID : public IOService {
+     sm8750display::Follow displayFollow{};
+     static void irqThread(void *context, wait_result_t);
+     static void displayPowerChanged(void *context, int state);
++    static void keyboardHallChanged(void *context, int hall);
+     static void displayPublished(void *context, IOService *display);
+     static IOReturn sleepWakeEntry(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t);
+     IOWorkLoop *pollLoop = nullptr;
+     IOTimerEventSource *pollTimer = nullptr;
+     bool pollAdded = false;
+     bool shouldSleep() const {
+-        return __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0 ||
+-               __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0;
++        return touchSleepRequested(
++            __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) != 0,
++            __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) != 0,
++            keyboardHall.hall());
+     }
+     bool irqHwArmed() const { return interrupt.regs && (interrupt.regs[2] & sm8750irq::tlmm::kCfgEnable) != 0; }
+     void ackPendingSleep();
+@@ -760,6 +765,12 @@ bool ErhaiTouchHID::report() {
+     return true;
+ }
+ 
++void ErhaiTouchHID::keyboardHallChanged(void *context, int) {
++    auto *self = static_cast<ErhaiTouchHID *>(context);
++    if (!self || __atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE)) return;
++    self->kickWorker();
++}
++
+ void ErhaiTouchHID::displayPowerChanged(void *context, int state) {
+     auto *t = static_cast<ErhaiTouchHID *>(context);
+     const uint32_t dark = state == sm8750display::kOff ? 1u : 0u;
+@@ -947,6 +958,7 @@ void ErhaiTouchHID::releaseBus() {
+     unregisterTouchSysctls();
+     __atomic_store_n(&stopping, 1u, __ATOMIC_RELEASE);
+     displayFollow.stop();
++    keyboardHall.stop();
+     if (sleepNotifier) {
+         sleepNotifier->remove();
+         sleepNotifier = nullptr;
+@@ -1050,6 +1062,8 @@ bool ErhaiTouchHID::start(IOService *provider) {
+         IOLog("ErhaiTouch: failed to watch NativeGopDisplay\n");
+     }
+     __atomic_store_n(&displayDark, displayFollow.dark() ? 1u : 0u, __ATOMIC_RELEASE);
++    const bool watchingKeyboard = keyboardHall.start(&ErhaiTouchHID::keyboardHallChanged, this);
++    if (!watchingKeyboard) IOLog("ErhaiTouch: failed to watch %s\n", SM8750_KEYBOARD_SERVICE);
+     setName(SM8750_TOUCH_SERVICE);
+     if (screen.sync(this)) publishNativeProps();
+     if (!screen.device) {
+diff --git a/drivers/board/erhai/touch/Sm8750KeyboardHall.h b/drivers/board/erhai/touch/Sm8750KeyboardHall.h
+new file mode 100644
+index 00000000..5eb61b05
+--- /dev/null
++++ b/drivers/board/erhai/touch/Sm8750KeyboardHall.h
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Notification-driven hall watcher for ErhaiKeyboard's 0=closed, 1=open property.
++#ifndef SM8750_KEYBOARD_HALL_H
++#define SM8750_KEYBOARD_HALL_H
++
++#include <IOKit/IOMessage.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/c++/OSNumber.h>
++#include <Sm8750BoardServices.h>
++#include <string.h>
++
++namespace sm8750touch {
++
++constexpr const char *kKeyboardHallKey = "erhai-keyboard-hall";
++
++inline int readKeyboardHall(IOService *service)
++{
++    if (service == nullptr) return -1;
++    OSObject *object = service->copyProperty(kKeyboardHallKey);
++    int hall = -1;
++    if (OSNumber *number = OSDynamicCast(OSNumber, object)) {
++        const uint64_t value = number->unsigned64BitValue();
++        hall = value <= 1 ? int(value) : -1;
++    }
++    OSSafeReleaseNULL(object);
++    return hall;
++}
++
++class HallWatch {
++public:
++    using ChangeFn = void (*)(void *context, int hall);
++
++    bool start(ChangeFn fn, void *context)
++    {
++        if (lock_ != nullptr) return true;
++        callback_ = fn;
++        context_ = context;
++        lock_ = IOLockAlloc();
++        if (lock_ == nullptr) return false;
++        stopped_ = false;
++        OSDictionary *matching = IOService::nameMatching(SM8750_KEYBOARD_SERVICE);
++        if (matching == nullptr) {
++            IOLockFree(lock_);
++            lock_ = nullptr;
++            callback_ = nullptr;
++            context_ = nullptr;
++            return false;
++        }
++        notifier_ = IOService::addMatchingNotification(gIOFirstPublishNotification, matching,
++                                                       &HallWatch::published, this, nullptr);
++        matching->release();
++        if (notifier_ == nullptr) {
++            stop();
++            return false;
++        }
++        return true;
++    }
++
++    // Serialized with start. Drain matching first so no replacement can outlive the lock.
++    void stop()
++    {
++        if (!lock_) return;
++        IOLockLock(lock_);
++        stopped_ = true;
++        IOLockUnlock(lock_);
++        if (notifier_) notifier_->remove();
++        if (interest_) interest_->remove();
++        OSSafeReleaseNULL(provider_);
++        notifier_ = interest_ = nullptr;
++        __atomic_store_n(&hall_, 1, __ATOMIC_RELEASE);
++        IOLockFree(lock_);
++        lock_ = nullptr;
++    }
++
++    int hall() const { return __atomic_load_n(&hall_, __ATOMIC_ACQUIRE); }
++    bool closed() const { return hall() == 0; }
++
++private:
++    // Called under lock. The consumer only kicks its worker, which reads hall() directly.
++    void update(int hall)
++    {
++        const int value = hall == 0 ? 0 : 1;
++        if (__atomic_exchange_n(&hall_, value, __ATOMIC_ACQ_REL) != value && callback_)
++            callback_(context_, value);
++    }
++
++    static bool published(void *target, void *, IOService *service, IONotifier *)
++    {
++        auto &self = *static_cast<HallWatch *>(target);
++        IOLockLock(self.lock_);
++        if (self.stopped_ || self.provider_ == service) {
++            IOLockUnlock(self.lock_);
++            return true;
++        }
++        auto *old = self.provider_;
++        auto *prior = self.interest_;
++        service->retain();
++        self.provider_ = service;
++        self.interest_ = service->registerInterest(gIOGeneralInterest, &HallWatch::interest, &self, nullptr);
++        self.active_ = self.interest_ && !service->isInactive();
++        self.update(self.active_ ? readKeyboardHall(service) : 1);
++        IOLockUnlock(self.lock_);
++        if (prior) prior->remove();
++        OSSafeReleaseNULL(old);
++        return true;
++    }
++
++    static IOReturn interest(void *target, void *, UInt32 type, IOService *service, void *arg, vm_size_t)
++    {
++        const bool terminated = type == kIOMessageServiceIsTerminated;
++        if (!terminated && type != kIOMessageServicePropertyChange) return kIOReturnUnsupported;
++        if (!terminated && arg && strcmp(static_cast<const char *>(arg), kKeyboardHallKey)) return kIOReturnSuccess;
++        auto &self = *static_cast<HallWatch *>(target);
++        IOLockLock(self.lock_);
++        if (!self.stopped_ && self.active_ && self.provider_ == service) {
++            // Do not remove a notifier from its own callback. Replacement or stop drains it.
++            if (terminated || service->isInactive()) self.active_ = false;
++            self.update(self.active_ ? readKeyboardHall(service) : 1);
++        }
++        IOLockUnlock(self.lock_);
++        return kIOReturnSuccess;
++    }
++
++    IOLock *lock_ = nullptr;
++    IONotifier *notifier_ = nullptr;
++    IONotifier *interest_ = nullptr;
++    IOService *provider_ = nullptr;
++    ChangeFn callback_ = nullptr;
++    void *context_ = nullptr;
++    bool stopped_ = false, active_ = false;
++    int hall_ = 1;
++};
++
++}  // namespace sm8750touch
++
++#endif
+diff --git a/drivers/board/erhai/touch/tests/hall_watch.cpp b/drivers/board/erhai/touch/tests/hall_watch.cpp
+new file mode 100644
+index 00000000..5066034f
+--- /dev/null
++++ b/drivers/board/erhai/touch/tests/hall_watch.cpp
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for the keyboard hall service watcher.
++#include "Sm8750KeyboardHall.h"
++#include <assert.h>
++#include <cstdio>
++
++namespace {
++struct Harness {
++    sm8750touch::HallWatch watch{};
++    int changes = 0;
++    int lastHall = 1;
++    static void onHall(void *ctx, int hall) {
++        auto *h = static_cast<Harness *>(ctx);
++        ++h->changes;
++        h->lastHall = hall;
++    }
++};
++IOService *keyboard(int hall, bool publish)
++{
++    auto *service = new IOService(SM8750_KEYBOARD_SERVICE);
++    if (hall >= 0) service->setProp("erhai-keyboard-hall", new OSNumber(uint32_t(hall)));
++    if (publish) host_iokit::publishService(service);
++    return service;
++}
++void testAlreadyPublishedAndFiltering()
++{
++    host_iokit::reset();
++    auto *kb = keyboard(0, true);
++    Harness h;
++    assert(h.watch.start(&Harness::onHall, &h));
++    assert(h.watch.hall() == 0 && h.watch.closed());
++    assert(h.changes == 1 && h.lastHall == 0);
++    const int changes = h.changes;
++    kb->messagePropertyChange("other");
++    assert(h.changes == changes);
++    kb->setProp("erhai-keyboard-hall", new OSNumber(1));
++    kb->messagePropertyChange("erhai-keyboard-hall");
++    assert(h.watch.hall() == 1 && !h.watch.closed() && h.changes == changes + 1);
++    kb->messagePropertyChange("erhai-keyboard-attached");
++    assert(h.changes == changes + 1);
++    h.watch.stop();
++    assert(kb->interestCount() == 0);
++    kb->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++void testLatePublishUnknownAndTermination()
++{
++    host_iokit::reset();
++    Harness h;
++    assert(h.watch.start(&Harness::onHall, &h));
++    assert(h.watch.hall() == 1 && h.changes == 0);
++    auto *kb = keyboard(-1, true);
++    assert(h.watch.hall() == 1 && h.changes == 0);
++    kb->messagePropertyChange("erhai-keyboard-hall");
++    assert(h.changes == 0);
++    kb->setProp("erhai-keyboard-hall", new OSNumber(0));
++    kb->messagePropertyChange("erhai-keyboard-hall");
++    assert(h.watch.closed());
++    kb->message(kIOMessageServiceIsTerminated, nullptr);
++    kb->messagePropertyChange("erhai-keyboard-hall");
++    assert(h.watch.hall() == 1 && !h.watch.closed() && h.changes == 2);
++    h.watch.stop();
++    assert(kb->interestCount() == 0);
++    kb->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++void testProviderReplacementAndStop()
++{
++    host_iokit::reset();
++    auto *first = keyboard(0, true);
++    Harness h;
++    assert(h.watch.start(&Harness::onHall, &h));
++    assert(h.watch.hall() == 0 && h.changes == 1);
++    host_iokit::replayOnRemove = true;
++    auto *second = keyboard(1, true);
++    assert(h.watch.hall() == 1 && h.changes == 2);
++    assert(first->interestCount() == 0 && first->retainCount() == 1);
++    assert(second->interestCount() == 1 && second->retainCount() == 2);
++    second->setProp("erhai-keyboard-hall", new OSNumber(0));
++    h.watch.stop();
++    assert(h.changes == 2 && !h.watch.closed());
++    assert(second->interestCount() == 0);
++    first->release();
++    second->release();
++    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++}
++void testSubscription()
++{
++    for (int mode : {0, 1, 2}) {
++        host_iokit::reset();
++        Harness h;
++        static IOService *kb;
++        kb = keyboard(0, true);
++        host_iokit::failInterest = mode == 0;
++        kb->inactive = mode == 1;
++        if (mode == 2) host_iokit::onSubscribe = [] {
++            kb->setProp("erhai-keyboard-hall", new OSNumber(1));
++        };
++        assert(h.watch.start(&Harness::onHall, &h));
++        assert(!h.watch.closed() && !h.changes);
++        kb->setProp("erhai-keyboard-hall", new OSNumber(0));
++        kb->messagePropertyChange("erhai-keyboard-hall");
++        assert(h.watch.closed() == (mode == 2));
++        kb->setProp("erhai-keyboard-hall", new OSNumber(2));
++        kb->messagePropertyChange("erhai-keyboard-hall");
++        assert(!h.watch.closed());
++        kb->setProp("erhai-keyboard-hall", new OSNumber(1ULL << 32));
++        kb->messagePropertyChange("erhai-keyboard-hall");
++        assert(!h.watch.closed());
++        h.watch.stop();
++        kb->release();
++        assert(!host_iokit::liveLocks && !host_iokit::liveNotifiers && !host_iokit::liveObjects);
++    }
++}
++}
++int main()
++{
++    testAlreadyPublishedAndFiltering();
++    testLatePublishUnknownAndTermination();
++    testProviderReplacementAndStop();
++    testSubscription();
++    std::printf("PASS keyboard hall watch host\n");
++    return 0;
++}
+diff --git a/drivers/board/erhai/touch/tests/wake.cpp b/drivers/board/erhai/touch/tests/wake.cpp
+index 6a0d2155..c66ae7d1 100644
+--- a/drivers/board/erhai/touch/tests/wake.cpp
++++ b/drivers/board/erhai/touch/tests/wake.cpp
+@@ -82,6 +82,14 @@ struct FakeTouchHw {
+ int main()
+ {
+     using namespace sm8750touch;
++    // The three independent sleep requests share one gate. A missing or unknown hall value is open.
++    assert(touchSleepRequested(false, false, 0));
++    assert(!touchSleepRequested(false, false, 1));
++    assert(!touchSleepRequested(false, false, -1));
++    assert(!touchSleepRequested(false, false, 2));
++    assert(touchSleepRequested(true, false, 1));
++    assert(touchSleepRequested(false, true, 1));
++
+ 
+     // 1. Display sleep -> wake after panel reset (SRAM lost) + latched falling edges:
+     //    pauses cleanly on sleep, reloads cascade firmware on wake, drains latched edges,
+@@ -193,5 +201,14 @@ int main()
+         assert(m.step(hw, false, false) == kFallbackPollMs && hw.frameReads == 0);
+     }
+ 
++    {
++        FakeTouchHw hw;
++        TouchWakeMachine m;
++        assert(m.step(hw, touchSleepRequested(false, false, 0), true) == kAsleepWaitMs);
++        assert(m.phase == WakePhase::Asleep && hw.sleepCalls == 1 && hw.frameReads == 0);
++        assert(m.step(hw, touchSleepRequested(false, false, 1), true) == kActiveIdleWaitMs);
++        assert(m.phase == WakePhase::Active && hw.reloadCalls == 1 && hw.irqArmed);
++    }
++
+     return 0;
+ }
+diff --git a/drivers/common/include/tests/display_follow_fixture.h b/drivers/common/include/tests/display_follow_fixture.h
+index 501a9915..85071c95 100644
+--- a/drivers/common/include/tests/display_follow_fixture.h
++++ b/drivers/common/include/tests/display_follow_fixture.h
+@@ -21,6 +21,8 @@ constexpr IOReturn kIOReturnSuccess = 0;
+ constexpr IOReturn kIOReturnUnsupported = static_cast<IOReturn>(0xe00002c7u);
+ constexpr UInt32 kIOMessageServicePropertyChange = 0xe0000130u;
+ 
++constexpr UInt32 kIOMessageServiceIsTerminated = 0xe0000010u;
++
+ class OSSymbol {};
+ inline OSSymbol gIOPublishNotificationObj;
+ inline OSSymbol gIOFirstPublishNotificationObj;
+@@ -40,6 +42,8 @@ inline int liveObjects = 0;
+ inline int liveNotifiers = 0;
+ inline bool failMatching = false;
+ inline bool failInterest = false;
++inline bool replayOnRemove = false;
++inline void (*onSubscribe)() = nullptr;
+ inline void (*onInterestRemove)() = nullptr;
+ inline void (*onPowerCopy)() = nullptr;
+ }
+@@ -112,12 +116,13 @@ private:
+ 
+ class OSNumber : public OSObject {
+ public:
+-	explicit OSNumber(uint32_t v) : value_(v) {}
+-	static OSNumber *withNumber(uint64_t v, unsigned) { return new OSNumber(uint32_t(v)); }
+-	uint32_t unsigned32BitValue() const { return value_; }
++	explicit OSNumber(uint64_t v) : value_(v) {}
++	static OSNumber *withNumber(uint64_t v, unsigned) { return new OSNumber(v); }
++	uint32_t unsigned32BitValue() const { return uint32_t(value_); }
++	uint64_t unsigned64BitValue() const { return value_; }
+ 
+ private:
+-	uint32_t value_;
++	uint64_t value_;
+ };
+ 
+ class OSString : public OSObject {
+@@ -184,6 +189,8 @@ reset()
+ 	matchRegs.clear();
+ 	failMatching = false;
+ 	failInterest = false;
++	replayOnRemove = false;
++	onSubscribe = nullptr;
+ 	onInterestRemove = nullptr;
+ 	onPowerCopy = nullptr;
+ }
+@@ -200,6 +207,8 @@ public:
+ 		}
+ 	}
+ 
++	bool inactive = false;
++	bool isInactive() const { return inactive; }
+ 	const std::string &className() const { return cls_; }
+ 
+ 	struct MetaClass {
+@@ -281,6 +290,7 @@ public:
+ 		reg->target = target;
+ 		reg->ref = ref;
+ 		interests_.push_back(reg);
++		if (host_iokit::onSubscribe) host_iokit::onSubscribe();
+ 		return reg;
+ 	}
+ 
+@@ -360,6 +370,7 @@ MatchReg::remove()
+ inline void
+ InterestReg::remove()
+ {
++	if (replayOnRemove) fn(target, ref, kIOMessageServicePropertyChange, service, nullptr, 0);
+ 	active = false;
+ 	if (service != nullptr) {
+ 		service->removeInterest(this);
+diff --git a/drivers/common/touch/TouchWake.h b/drivers/common/touch/TouchWake.h
+index 0739ff86..97cef359 100644
+--- a/drivers/common/touch/TouchWake.h
++++ b/drivers/common/touch/TouchWake.h
+@@ -27,6 +27,12 @@ static constexpr uint32_t kFallbackPollMs = 20;
+ // Linux drivers/input/touchscreen/nt36536/nt36536.c 2 ms frame yield when latched burst exceeds 8 frames.
+ static constexpr uint32_t kDrainYieldMs = 2;
+ 
++// A hall value of zero is the only closed-cover reading. Missing and unknown values remain open.
++constexpr bool touchSleepRequested(bool displayDark, bool systemAsleep, int hallOpen)
++{
++    return displayDark || systemAsleep || hallOpen == 0;
++}
++
+ struct TouchWakeMachine {
+     WakePhase phase = WakePhase::Active;
+     bool forceReload = false;
+diff --git a/tests/host-tests.toml b/tests/host-tests.toml
+index c555779a..757e7c4f 100644
+--- a/tests/host-tests.toml
++++ b/tests/host-tests.toml
+@@ -115,6 +115,18 @@ name = "pmic-irq"
+ paths = ["drivers/common/irq/"]
+ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/irq drivers/common/irq/tests/pmic_irq.cpp -o $OUT/t && $OUT/t"
+ 
++[[test]]
++name = "touch-keyboard-hall"
++paths = ["drivers/board/erhai/touch/", "drivers/common/include/tests/display_follow_fixture.h"]
++run = '''
++mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++"
++for h in IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMessage.h IOKit/IONotifier.h IOKit/IOService.h libkern/c++/OSBoolean.h libkern/c++/OSNumber.h; do
++  echo '#include "display_follow_fixture.h"' > "$OUT/host/$h"
++done
++c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -I"$OUT" -Idrivers/common/include/tests -Idrivers/common/include -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/hall_watch.cpp -o "$OUT/t"
++"$OUT/t"
++'''
++
+ [[test]]
+ name = "touch-wake"
+ paths = ["drivers/board/erhai/touch/", "drivers/common/touch/"]

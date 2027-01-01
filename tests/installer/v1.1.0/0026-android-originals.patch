@@ -1,0 +1,194 @@
+From d14ff4c41ad8d58aa8512cc28e7a0bffa6dd8c0f Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:13:54 +0800
+Subject: [PATCH] installer: check saved Android originals against live
+ partition lengths
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A truncated image can have a matching saved length and digest. Check
+the selected triplet against the live lengths before restoring slot A.
+Check stock identity and known non-original markers on the applicable
+paths. Keep B and the explicit replacement archive for newer Android.
+
+恢复 A 槽前按实际分区长度核对三份原件，检查原厂记录一致性和
+已知非原件标记。保留 B 槽及更新后另选镜像路径，覆盖截断和多写。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 63 +++++++++++++++++++++++++++++++++
+ tests/installer/test_tablet.py  | 15 ++++++++
+ tools/installer/main.py         | 38 +++++++++++++-------
+ 3 files changed, 103 insertions(+), 13 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 3fa497f8..c30e1509 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -3028,6 +3028,69 @@ class Acceptance(unittest.TestCase):
+                     self.assertEqual(channel.commands.count('reboot-bootloader'), 1)
+                     self.assertFalse([c for c in channel.commands if '--setrw' in c or '--delete=' in c])
+ 
++    def test_restore_requires_whole_live_partition_lengths_and_stock_records(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        backup = installed.work / 'backup'
++        manifest = backup / 'backup.json'
++        saved = manifest.read_bytes()
++
++        def refused(reason, override=None):
++            app = self.app(action='restore-android', apply=True, table=installed.channel.table)
++            app.args.backup, app.args.android_backup = backup, override
++            with self.assertRaisesRegex(ValueError, reason):
++                self.run_app(app)
++            self.assertFalse(self.writes(app))
++            self.assertNotIn('reboot-bootloader', app.channel.commands)
++
++        for name in main.TRIPLET:
++            path = backup / 'android' / (name + '.img')
++            data = path.read_bytes()
++            for changed in (data[:-1], data + b'X'):
++                with self.subTest(name=name, size=len(changed)):
++                    record = json.loads(saved)
++                    record['current'][name] = record['android'][name] = dict(bytes=len(changed), sha256=sha(changed))
++                    manifest.write_text(json.dumps(record))
++                    path.write_bytes(changed)
++                    refused('whole partition')
++                    refused('whole partition', path.parent)
++            path.write_bytes(data)
++        for field in ('android_source', 'current', 'android'):
++            with self.subTest(field=field):
++                record = json.loads(saved)
++                if field == 'android_source':
++                    record[field] = 'unknown'
++                elif field == 'current':
++                    record[field]['boot_a']['sha256'] = '0' * 64
++                else:
++                    record[field]['boot_a']['bytes'] = float(BOOT_BYTES)
++                manifest.write_text(json.dumps(record))
++                refused('known source' if field == 'android_source' else 'triplet backup differs')
++
++    def test_non_original_archives_are_refused_at_capture_and_restore(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        backup = installed.work / 'backup'
++        images = backup / 'android'
++        for index, (marker, reason) in enumerate(((main.INSTALLER_MARK, 'RAM installer'), (b'erhai.boot=mainline', 'Linux'),
++                                                  (main.STAGE0_META_MAGIC, 'already carries Stage 0'))):
++            for action in ('capture', 'switch', 'restore-android'):
++                with self.subTest(marker=marker, action=action):
++                    image = marker + self.android_boot_bytes[len(marker):]
++                    (images / 'boot_a.img').write_bytes(image)
++                    app = self.app(action='restore-android' if action == 'restore-android' else 'install', apply=True)
++                    app.work = self.root / f'{action}-{index}'
++                    app.args.backup = backup
++                    if action == 'switch':
++                        app.channel.live['boot_a'] = self.hooked_android_boot
++                        app.channel.files['/run/linux/var/lib/erhai/switch/android/boot.img'] = image
++                    else:
++                        app.args.android_backup = images
++                    with self.assertRaisesRegex(ValueError, reason):
++                        self.run_app(app)
++                    self.assertFalse(self.writes(app))
++                    self.assertFalse((app.work / 'backup/backup.json').exists())
++
+     def test_restore_and_readonly_restore(self):
+         app = self.app(apply=True)
+         self.run_app(app)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index f589aa86..96b54f8a 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -1228,6 +1228,21 @@ class TabletFlows(unittest.TestCase):
+         props = HOOK['parse_avb_footer'](self.boot_a(t))['props']
+         self.assertEqual(props['com.android.build.boot.os_version'], VERSION_PROPS['com.android.build.boot.os_version'])
+ 
++    def test_restore_refuses_a_short_original_even_when_the_record_agrees(self):
++        t, installed = self.install('android-macos')
++        backup = installed.channel.esp_store(installed.esp_device(t.table)) / tablet.BACKUP
++        path = backup / 'android/init_boot_a.img'
++        path.write_bytes(path.read_bytes()[:-1])
++        manifest = backup / tablet.RECORD
++        record = json.loads(manifest.read_bytes())
++        record['current']['init_boot_a'] = record['android']['init_boot_a'] = dict(
++            bytes=path.stat().st_size, sha256=main.digest(path))
++        manifest.write_text(json.dumps(record))
++        t.events.clear()
++        with self.assertRaisesRegex(ValueError, 'whole partition'):
++            self.run_installer(self.installer(t, 'restore-android'))
++        self.assertEqual(t.events, [])
++
+     def test_restore_checks_the_saved_disk_before_boot(self):
+         stock = host.stock_table()
+         for name, saved in (('guid', replace(stock, guid='AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA')),
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index dfeb5a8a..5cb70808 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -317,6 +317,8 @@ class Installer:
+         if record['android_source'] == 'current-stock-layout':
+             for name in TRIPLET:
+                 need(record['android'][name] == info[name], f'Incomplete original {name} backup; refusing writes')
++        elif record['android_source']:
++            self.check_original_boot((android / 'boot_a.img').read_bytes())
+         save_json(backup / 'backup.json', record)
+         return backup
+ 
+@@ -379,12 +381,10 @@ class Installer:
+         """A stock GPT alone does not prove a stock boot. Refuse installer, Linux and Stage 0 markers."""
+         head = raw_boot[:4096]
+         need(INSTALLER_MARK not in head,
+-             'boot_a holds the RAM installer that an earlier installation put there before it stopped; it is not '
+-             'the original Android boot. Run again with that installation\'s Android backup, '
+-             '--android-backup EARLIER_WORK/backup/android, or first flash EARLIER_WORK/backup/current/boot_a.img '
+-             'to boot_a')
+-        need(b'erhai.boot=mainline' not in head, 'Current boot is Linux; supply --android-backup')
+-        need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; supply --android-backup')
++             'This boot_a image holds the RAM installer and is not the original Android boot. '
++             'Supply the original triplet with --android-backup')
++        need(b'erhai.boot=mainline' not in head, 'This boot_a image contains Linux; supply the original Android backup')
++        need(STAGE0_META_MAGIC not in raw_boot, 'This boot_a image already carries Stage 0; supply the original Android backup')
+ 
+     def fetch_switch_archive(self, android, info):
+         """The original Android triplet Ubuntu's boot switcher keeps in linux_rootfs.
+@@ -1424,6 +1424,24 @@ class Installer:
+         saved.parts[:14] = self.table.parts[:14]
+         return stock(saved) if kind.endswith('macos') else saved
+ 
++    def check_originals(self, images, record, info, *, override=False):
++        source = record.get('android_source')
++        need(override or source in ('current-stock-layout', 'host-archive', 'erhai-switch-android-archive'),
++             'The backup holds no original Android boot from a known source')
++        for name in TRIPLET:
++            path = images / (name + '.img')
++            current = record['current'][name]
++            # A cut can change the live contents, but not the size of the partition to be written.
++            need(path.is_file() and type(current['bytes']) is int and
++                 0 < info[name]['bytes'] == current['bytes'] == path.stat().st_size,
++                 f'{path} is not an image of the whole partition')
++            if not override:
++                original = record['android'][name]
++                need(type(original['bytes']) is int and original['bytes'] == current['bytes'] and
++                     (source != 'current-stock-layout' or original == current) and digest(path) == original['sha256'],
++                     'Original Android triplet backup differs')
++        self.check_original_boot((images / 'boot_a.img').read_bytes())
++
+     def original_boot(self, backup, record):
+         """The directory of the boot images that go with the Android in slot A; None for one in slot B, which has its own."""
+         if self.android == 'updating':
+@@ -1432,13 +1450,7 @@ class Installer:
+         if self.android == 'b':
+             return None
+         images = self.args.android_backup or backup / 'android'
+-        need(self.args.android_backup or record.get('android_source'), 'The backup holds no original Android boot')
+-        for name in TRIPLET:
+-            path = images / (name + '.img')
+-            need(path.is_file() and path.stat().st_size == record['current'][name]['bytes'],
+-                 f'{path} is not an image of the whole partition')
+-            need(self.args.android_backup or digest(path) == record['android'][name]['sha256'],
+-                 'Original Android triplet backup differs')
++        self.check_originals(images, record, self.boot_info(), override=bool(self.args.android_backup))
+         vendor = images / 'vendor_boot_a.img'
+         need(self.described(vendor) or digest(vendor) == self.channel.run('sha256sum /dev/disk/by-partlabel/vendor_boot_a').split()[0],
+              'Android was updated after this backup was made, and the boot images in the backup do not fit the updated system; '

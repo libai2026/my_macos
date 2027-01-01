@@ -1,0 +1,196 @@
+From beba1579ea7a047b7faa310df2af3fe0be2c22a2 Mon Sep 17 00:00:00 2001
+From: matytan <matytan920@gmail.com>
+Date: Mon, 28 Dec 2026 12:12:32 +0800
+Subject: [PATCH] installer: show busy label and disable button on reboot and
+ power off
+
+Disable the tapped Restart or Power off button and switch its label to Restarting... / Powering off... via a shared mark_busy() helper (also reused by on_change_network()) so the UI gives immediate feedback while setup_server flushes logs and syncs before shutdown.
+
+Update the done-screen countdown label in place in done_tick() instead of calling redraw() (eliminating the lv_async_call race with manual Restart taps) and clear the countdown label when reboot begins.
+
+Co-Authored-By: Gemini 3.1 Pro <noreply@google.com>
+---
+ boot/installer/ui/test-protocol | 16 +++++++++---
+ boot/installer/ui/ui.c          | 46 ++++++++++++++++++++++++++-------
+ 2 files changed, 48 insertions(+), 14 deletions(-)
+
+diff --git a/boot/installer/ui/test-protocol b/boot/installer/ui/test-protocol
+index 8eb0fccb..3ff479a2 100755
+--- a/boot/installer/ui/test-protocol
++++ b/boot/installer/ui/test-protocol
+@@ -60,7 +60,7 @@ def main():
+         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=boot)),
+         {'tap': '默认系统'}, {'tap': '点选即保存'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
+         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=dict(boot, default='android', saved=True))),
+-        {'tap': '已保存'}, {'tap': '立即重启'},
++        {'tap': '已保存'}, {'tap': '立即重启'}, {'tap': '正在重启…'},
+         welcome_installed, {'tap': '检查新版本'},
+         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (0.14.0)',
+                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
+@@ -98,14 +98,14 @@ def main():
+         {'screen': 'progress', 'percent': 10, 'eta_s': None, 'steps': [
+             {'id': 'download', 'state': 'active', 'done_bytes': 1, 'total_bytes': 2, 'rate_bps': None}]},
+         {'tap': '更换网络或代理'},
+-        {'screen': 'done', 'reboot_in': 2}, {'tap': '重启进入 macOS'}, {'wait': 2500},
+-        {'screen': 'done', 'reboot_in': 2}, {'wait': 2500},
++        {'screen': 'done', 'reboot_in': 2}, {'tap': '重启进入 macOS'}, {'tap': '正在重启…'}, {'wait': 2500},
++        {'screen': 'done', 'reboot_in': 2}, {'wait': 1500}, {'tap': '1 秒后自动重启'}, {'wait': 1000}, {'tap': '正在重启…'},
+         *(step for m, versions in zip(changes, ['27.3 (26C62) → 27.3.1 (26C91)', '27.3.1 (26C91)'])
+           for step in (m, {'tap': f'macOS {versions}，需要两段各 24 GiB 的空闲空间'})),
+         *restore,
+         *(step for m, label in zip(environment, ('更新安装环境到 0.15.0', '正在更新', '安装环境已更新'))
+           for step in (m, {'tap': label})), {'tap': '重启'},
+-        errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'},
++        errors[0], {'tap': '重试'}, errors[1], {'tap': '关机'}, {'tap': '正在关机…'},
+         host_busy, {'tap': '电脑正在操作这台平板'}, {'tap': '请在电脑上查看进度，完成前不要关机。'},
+         *({'screen': s} for s in ('welcome', 'layouts', 'wifi', 'confirm', 'progress', 'done', 'error', 'bogus')),
+         {'screen': 7}, 'not json', '[1,2]',
+@@ -142,6 +142,14 @@ def main():
+                                capture_output=True)
+         if check.returncode != 3:
+             sys.exit(f'{label} on the host_busy screen: exit {check.returncode}\n{check.stderr}')
++    for steps, gone in (
++        ([{'screen': 'done', 'reboot_in': 2}, {'tap': '重启进入 macOS'}, {'tap': '2 秒后自动重启'}], '2 秒后自动重启'),
++        ([{'screen': 'done', 'reboot_in': 2}, {'wait': 2500}, {'tap': '1 秒后自动重启'}], '1 秒后自动重启'),
++    ):
++        check = subprocess.run(command, input='\n'.join(json.dumps(s, ensure_ascii=False) for s in steps) + '\n',
++                               text=True, capture_output=True)
++        if check.returncode != 3:
++            sys.exit(f'{gone} still shown after reboot started: exit {check.returncode}\n{check.stderr}')
+     print(f'{len(feed)} lines, {len(got)} actions as expected')
+ 
+ 
+diff --git a/boot/installer/ui/ui.c b/boot/installer/ui/ui.c
+index d680a8a4..53b7b03d 100644
+--- a/boot/installer/ui/ui.c
++++ b/boot/installer/ui/ui.c
+@@ -43,8 +43,9 @@ enum {
+     S_SIZES, S_CHANGE, S_LINUX_LATER, S_MINUTES, S_HOLD, S_STARTING, S_INSTALLING, S_UPDATING, S_RESTORING, S_ETA_MIN,
+     S_CHANGE_NETWORK, S_STOPPING_DOWNLOAD,
+     S_ETA_LESS, S_CHARGER, S_DONE, S_RESTORED, S_DONE_INSTALLER, S_INSTALLER_REBOOT_NOTE, S_REBOOT, S_REBOOT_ANDROID,
+-    S_REBOOT_MENU, S_REBOOT_IN, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR, S_ERR_TITLE, S_ERR_STEP,
+-    S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_HOST_BUSY_TITLE, S_HOST_BUSY_NOTE, S_COUNT
++    S_REBOOT_MENU, S_REBOOT_IN, S_REBOOTING, S_UNMARKED, S_CHECK_UPDATE, S_CHECKING, S_UP_TO_DATE, S_CHECK_ERR,
++    S_ERR_TITLE, S_ERR_STEP, S_ERR_HELP_LOG, S_ERR_HELP, S_RETRY, S_POWEROFF, S_POWERING_OFF, S_HOST_BUSY_TITLE,
++    S_HOST_BUSY_NOTE, S_COUNT
+ };
+ 
+ static const char *const STR[S_COUNT][2] = {
+@@ -140,6 +141,7 @@ static const char *const STR[S_COUNT][2] = {
+     [S_REBOOT_ANDROID] = { "重启进入 Android", "Restart into Android" },
+     [S_REBOOT_MENU] = { "重启", "Restart" },
+     [S_REBOOT_IN] = { "%d 秒后自动重启", "Restarting in %d s" },
++    [S_REBOOTING] = { "正在重启…", "Restarting…" },
+     [S_CHECK_UPDATE] = { "检查新版本", "Check for update" },
+     [S_CHECKING] = { "正在检查新版本…", "Checking for a new version…" },
+     [S_UP_TO_DATE] = { "当前已是最新版本 (%s)", "Already on the latest version (%s)" },
+@@ -156,6 +158,7 @@ static const char *const STR[S_COUNT][2] = {
+                      "Please open an issue at " REPO_URL "/issues with the reason above." },
+     [S_RETRY] = { "重试", "Try again" },
+     [S_POWEROFF] = { "关机", "Power off" },
++    [S_POWERING_OFF] = { "正在关机…", "Powering off…" },
+     [S_HOST_BUSY_TITLE] = { "电脑正在操作这台平板", "A computer is working on this tablet" },
+     [S_HOST_BUSY_NOTE] = { "请在电脑上查看进度，完成前不要关机。",
+                            "Follow progress on the computer. Do not power off until it finishes." },
+@@ -357,6 +360,7 @@ static lv_obj_t *ta, *proxy_ta, *kb, *focused_field;
+ static lv_obj_t *username, *password, *repeat_password;
+ static int countdown;
+ static lv_timer_t *done_timer;
++static lv_obj_t *done_reboot, *done_countdown;
+ static uint32_t hold_start;
+ static int hold_fired;
+ static lv_obj_t *hold_fill, *hold_label;
+@@ -431,13 +435,27 @@ static const char *change_text(const cJSON *m, char *out, size_t size)
+     return out;
+ }
+ 
++static void mark_busy(lv_obj_t *b, int label)
++{
++    lv_obj_set_clickable(b, false);
++    lv_label_set_text(lv_obj_get_child(b, 0), T(label));
++}
++
+ static void on_reboot(lv_event_t *e)
+ {
+-    (void)e;
+     countdown = 0;
++    if (done_countdown)
++        lv_label_set_text(done_countdown, "");
++    mark_busy(lv_event_get_target(e), S_REBOOTING);
+     send_action("reboot", NULL, NULL, NULL, NULL);
+ }
+ 
++static void on_poweroff(lv_event_t *e)
++{
++    mark_busy(lv_event_get_target(e), S_POWERING_OFF);
++    send_action("poweroff", NULL, NULL, NULL, NULL);
++}
++
+ static void battery_text(const cJSON *m, char *out, size_t size)
+ {
+     char value[16] = "—";
+@@ -1333,8 +1351,7 @@ static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_steps, *pg_battery, *pg_network;
+ static void on_change_network(lv_event_t *e)
+ {
+     (void)e;
+-    lv_obj_set_clickable(pg_network, false);
+-    lv_label_set_text(lv_obj_get_child(pg_network, 0), T(S_STOPPING_DOWNLOAD));
++    mark_busy(pg_network, S_STOPPING_DOWNLOAD);
+     send_action("change_network", NULL, NULL, NULL, NULL);
+ }
+ 
+@@ -1447,9 +1464,16 @@ static void done_tick(lv_timer_t *t)
+     (void)t;
+     if (strcmp(cur_screen, "done") || countdown <= 0)
+         return;
+-    if (--countdown == 0)
++    if (--countdown == 0) {
++        if (done_countdown)
++            lv_label_set_text(done_countdown, "");
++        if (done_reboot)
++            mark_busy(done_reboot, S_REBOOTING);
+         send_action("reboot", NULL, NULL, NULL, NULL);
+-    redraw();
++        return;
++    }
++    if (done_countdown)
++        lv_label_set_text_fmt(done_countdown, T(S_REBOOT_IN), countdown);
+ }
+ 
+ static void build_done(const cJSON *m)
+@@ -1470,7 +1494,7 @@ static void build_done(const cJSON *m)
+     }
+     if (countdown > 0) {
+         snprintf(a, sizeof a, T(S_REBOOT_IN), countdown);
+-        text(col, a, F52, C_MUTED, 0);
++        done_countdown = text(col, a, F52, C_MUTED, 0);
+     }
+     if (reserves_linux(m)) {
+         lv_obj_t *l = text(col, T(S_LINUX_LATER), F44, C_MUTED, 2400);
+@@ -1481,7 +1505,8 @@ static void build_done(const cJSON *m)
+         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+     }
+     box(col, 0, 0, 1, 60, -1, -1, 0, 0);
+-    button(col, 720, 150, T(restored ? S_REBOOT_ANDROID : installer ? S_REBOOT_MENU : S_REBOOT), 1, on_reboot, NULL);
++    done_reboot = button(col, 720, 150, T(restored ? S_REBOOT_ANDROID : installer ? S_REBOOT_MENU : S_REBOOT),
++                         1, on_reboot, NULL);
+ }
+ 
+ /* ---- error ---- */
+@@ -1512,7 +1537,7 @@ static void build_error(const cJSON *m)
+     box(card, 0, 0, 1, 40, -1, -1, 0, 0);
+     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 40);
+     button(row, 480, 150, T(S_RETRY), 1, on_action, "back");
+-    button(row, 400, 150, T(S_POWEROFF), 0, on_action, "poweroff");
++    button(row, 400, 150, T(S_POWEROFF), 0, on_poweroff, NULL);
+ }
+ 
+ /* ---- host busy ---- */
+@@ -1542,6 +1567,7 @@ static void draw(const cJSON *m, int entering)
+     lv_obj_clean(root);
+     pg_steps = NULL;
+     hold_fill = NULL;
++    done_reboot = done_countdown = NULL;
+     ta = proxy_ta = kb = NULL;
+     frame();
+     if (!strcmp(s, "welcome"))

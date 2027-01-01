@@ -1,0 +1,314 @@
+From 04b3c6045f3ce81f435ad96088708ffdaf2df6ac Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:05:23 +0800
+Subject: [PATCH] thermal, ufs: limit the Prime storage floor to its own
+ submissions
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adapt stmtc233's 1e69cfe2 from upstream #1078. Keep Perf available
+for completions and serialize Prime participation with hold release.
+Publish a single domain mask and preserve the missing-sensor gates.
+
+仅在 Prime 参与请求后才为它设置存储加速下限。复用 UFS 锁，
+保留 Perf 中断处理、温度失读保护和原有释放时机。补测跨簇提交。
+
+Co-Authored-By: Gemini 4 Neon (Medium) <noreply@google.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/thermal/Governor.h                |  4 +--
+ drivers/soc/thermal/SchedulerCallbacks.inc    | 17 +++++++---
+ drivers/soc/thermal/Sm8750Thermal.cpp         |  1 +
+ .../thermal/tests/registered_callbacks.inc    | 23 ++++++++++++--
+ drivers/soc/ufs/NativeUfs.cpp                 |  7 ++++-
+ drivers/soc/ufs/UfsCpuQos.h                   | 13 +++++---
+ drivers/soc/ufs/tests/async_queue.cpp         | 31 +++++++++++++++----
+ 7 files changed, 76 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
+index 29d3dede..beac2dbb 100644
+--- a/drivers/soc/thermal/Governor.h
++++ b/drivers/soc/thermal/Governor.h
+@@ -156,7 +156,7 @@ class Tracker {
+   uint64_t halfLife = 0;   // timestamp units
+   uint64_t base = 0;       // a timestamp before the first switch
+   uint64_t inputBoostUntilAbs = 0;
+-  bool storageBusy = false;
++  uint32_t storageDomains = 0;   // Perf serves the UFS IRQ. Prime joins on its first submission.
+   bool missingTsens[2]{};
+ 
+   void setTsensAvailable(unsigned domain, bool available)
+@@ -181,7 +181,7 @@ class Tracker {
+ 
+   uint32_t boostFloorKhz(unsigned domain, uint64_t now) const
+   {
+-    if (__atomic_load_n(&storageBusy, __ATOMIC_ACQUIRE)) return boostTargetKhz(domain);
++    if (__atomic_load_n(&storageDomains, __ATOMIC_ACQUIRE) & (1u << domain)) return boostTargetKhz(domain);
+     const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
+     return (until && now < until) ? boostTargetKhz(domain) : 0u;
+   }
+diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
+index ec590ca7..8b2a1339 100644
+--- a/drivers/soc/thermal/SchedulerCallbacks.inc
++++ b/drivers/soc/thermal/SchedulerCallbacks.inc
+@@ -125,8 +125,9 @@ bool governing(const CallbackScope &scope) {
+     return scope.admitted && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) == 2;
+ }
+-void raiseToBoost(uint64_t now) {
++void raiseToBoost(uint64_t now, unsigned domains) {
+     for (unsigned d = 0; d < 2; ++d) {
++        if (!(domains & (1u << d))) continue;
+         const auto &dom = schedState.domains[d];
+         if (!dom.count || !schedState.fcSet[d].ready() || !schedState.fcLock[d]) continue;
+         auto &ds = schedState.sched[d];
+@@ -154,13 +155,21 @@ void boostInputNow() {
+     const uint64_t now = mach_absolute_time();
+     tracker.boostInput(now, duration);
+     __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
+-    raiseToBoost(now);
++    raiseToBoost(now, 3u);
+ }
+ // The next context switches lower the clock again.
+ void boostStorage(bool busy) {
+     CallbackScope scope;
+-    __atomic_store_n(&tracker.storageBusy, busy, __ATOMIC_RELEASE);
+-    if (busy && governing(scope)) raiseToBoost(mach_absolute_time());
++    if (!scope.admitted) return;
++    __atomic_store_n(&tracker.storageDomains, busy ? 1u : 0u, __ATOMIC_RELEASE);
++    if (busy && governing(scope)) raiseToBoost(mach_absolute_time(), 1u);
++}
++// The UFS hold lock serializes both writers, including the last release.
++void boostStoragePrime() {
++    CallbackScope scope;
++    if (!scope.admitted || __atomic_load_n(&tracker.storageDomains, __ATOMIC_RELAXED) != 1u) return;
++    __atomic_store_n(&tracker.storageDomains, 3u, __ATOMIC_RELEASE);
++    if (governing(scope)) raiseToBoost(mach_absolute_time(), 2u);
+ }
+ struct sched_perfcontrol_callbacks callbacks;
+ 
+diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
+index 9912b7f5..93a92dbd 100644
+--- a/drivers/soc/thermal/Sm8750Thermal.cpp
++++ b/drivers/soc/thermal/Sm8750Thermal.cpp
+@@ -175,6 +175,7 @@ extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint6
+ }
+ extern "C" void sm8750_cpu_input_boost(void) { boostInputNow(); }
+ extern "C" void sm8750_cpu_storage_boost(bool busy) { boostStorage(busy); }
++extern "C" void sm8750_cpu_storage_prime(void) { boostStoragePrime(); }
+ 
+ class Sm8750Thermal : public IOService {
+     OSDeclareDefaultStructors(Sm8750Thermal)
+diff --git a/drivers/soc/thermal/tests/registered_callbacks.inc b/drivers/soc/thermal/tests/registered_callbacks.inc
+index 6843e24b..4068e2f1 100644
+--- a/drivers/soc/thermal/tests/registered_callbacks.inc
++++ b/drivers/soc/thermal/tests/registered_callbacks.inc
+@@ -277,6 +277,8 @@ void testMissingTsens()
+     tracker.setTsensAvailable(1, true);
+     clockNow += 10000;
+     boostStorage(true);
++    CHECK(!hw.mmio && !hw.mmio1);
++    boostStoragePrime();
+     CHECK(!hw.mmio && hw.mmio1 && !schedState.levelChanges[0]);
+     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15]) == 0);
+     tracker.setTsensAvailable(0, true);
+@@ -345,23 +347,38 @@ void testStorageBoost()
+     // The floor holds for as long as commands are in flight, and the next switch after them lowers the clock.
+     clockNow = 500000;
+     boostStorage(true);
+-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
++    CHECK(hw.mmio == perf.levels[wantPerf].key && !hw.mmio1 && !tracker.boostFloorKhz(1, clockNow));
+     governor::ThreadLoad light{clockNow, 0, 0, 0, 0};
+     perfcontrol_thread_data waiter{PERFCONTROL_CLASS_NONUI, &light};
+     clockNow += 5000000;
+     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &waiter, nullptr, nullptr);
+     CHECK(schedState.sched[0].nextLevel == wantPerf);
++
++    // Prime joins with its first command; the next ones write nothing.
++    boostStoragePrime();
++    CHECK(hw.mmio1 == prime.levels[wantPrime].key && tracker.boostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
++    boostStoragePrime();
++    CHECK(schedState.levelChanges[1] == 1);
++
+     boostStorage(false);
+     CHECK(schedState.sched[0].nextLevel == wantPerf && tracker.boostFloorKhz(0, clockNow) == 0u);
++    CHECK(tracker.boostFloorKhz(1, clockNow) == 0u);
+     clockNow += 10000;
+     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &waiter, nullptr, nullptr, nullptr);
+     CHECK(schedState.sched[0].nextLevel < wantPerf);
+ 
++    // Prime's commands do not carry over to the next hold.
++    boostStorage(true);
++    CHECK(tracker.boostFloorKhz(0, clockNow) && !tracker.boostFloorKhz(1, clockNow));
++    boostStorage(false);
++
+     // Not while the governor is off.
+     cpuMode = 1;
+-    hw.mmio = 0;
++    schedState.sched[0].nextLevel = schedState.sched[1].nextLevel = 0;
++    hw.mmio = hw.mmio1 = 0;
+     boostStorage(true);
+-    CHECK(hw.mmio == 0);
++    boostStoragePrime();
++    CHECK(hw.mmio == 0 && hw.mmio1 == 0);
+     boostStorage(false);
+     cpuMode = 2;
+ }
+diff --git a/drivers/soc/ufs/NativeUfs.cpp b/drivers/soc/ufs/NativeUfs.cpp
+index 770d6b55..4762b209 100644
+--- a/drivers/soc/ufs/NativeUfs.cpp
++++ b/drivers/soc/ufs/NativeUfs.cpp
+@@ -53,6 +53,7 @@ extern "C" {
+ int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
+ void sm8750_cpuidle_latency_release (int handle);
+ void sm8750_cpu_storage_boost (bool busy);
++void sm8750_cpu_storage_prime (void);
+ }
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
+@@ -503,6 +504,7 @@ struct XnuCpuQosPort {
+     }
+     return handle;
+   }
++  void boostPrime () { sm8750_cpu_storage_prime (); }
+   void release (int handle) {
+     sm8750_cpu_storage_boost (false);
+     sm8750_bandwidth (SM8750_BANDWIDTH_STORAGE, 0, 0);
+@@ -526,7 +528,10 @@ static void hostCpuQosTimerFn (thread_call_param_t, thread_call_param_t)
+ }
+ static void hostCpuQosBegin (void)
+ {
+-  if (gCpuQosLock) ufsCpuQosBegin (gCpuQosPort, gCpuQos);
++  if (!gCpuQosLock) return;
++  // MPIDR Aff2 selects the SCMI domain, as in Sm8750Thermal::prepareHardware.
++  const unsigned domain = (__builtin_arm_rsr64 ("MPIDR_EL1") >> 16) & 255;
++  ufsCpuQosBegin (gCpuQosPort, gCpuQos, domain == 1);
+ }
+ static void hostCpuQosEnd (void)
+ {
+diff --git a/drivers/soc/ufs/UfsCpuQos.h b/drivers/soc/ufs/UfsCpuQos.h
+index 1c7b9c36..5411c641 100644
+--- a/drivers/soc/ufs/UfsCpuQos.h
++++ b/drivers/soc/ufs/UfsCpuQos.h
+@@ -8,6 +8,7 @@
+ //   uint64_t now();
+ //   uint64_t ticks(uint32_t us);
+ //   int hold(uint32_t limitUs);     // < 0 if unavailable
++//   void boostPrime();            // under the hold lock, for a Prime submitter
+ //   void release(int handle);
+ //   bool wanted();                  // true while interrupt-mode commands are active
+ //   void arm(uint64_t delayTicks);  // one-shot timer calling ufsCpuQosTimer
+@@ -57,14 +58,18 @@ static inline void ufsCpuQosGiveLocked (Port &port, UfsCpuQos &q)
+   if (t > q.since) q.heldTicks += t - q.since;
+ }
+ 
+-// Command entered flight (thread context). Fast path: one atomic add + one atomic load.
++// Perf needs no extra vote. Serialize Prime with a timer releasing and retaking the hold.
+ template <class Port>
+-static inline void ufsCpuQosBegin (Port &port, UfsCpuQos &q)
++static inline void ufsCpuQosBegin (Port &port, UfsCpuQos &q, bool prime)
+ {
+   __atomic_add_fetch (&q.inflight, 1U, __ATOMIC_SEQ_CST);
+-  if (__atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0 || !__atomic_load_n (&q.limitUs, __ATOMIC_RELAXED)) return;
++  if (!prime && __atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0) return;
++  if (!__atomic_load_n (&q.limitUs, __ATOMIC_RELAXED)) return;
+   port.lock ();
+-  if (__atomic_load_n (&q.inflight, __ATOMIC_SEQ_CST) > 0) ufsCpuQosTakeLocked (port, q);
++  if (__atomic_load_n (&q.inflight, __ATOMIC_SEQ_CST) > 0) {
++    ufsCpuQosTakeLocked (port, q);
++    if (prime && __atomic_load_n (&q.handle, __ATOMIC_SEQ_CST) >= 0) port.boostPrime ();
++  }
+   port.unlock ();
+ }
+ 
+diff --git a/drivers/soc/ufs/tests/async_queue.cpp b/drivers/soc/ufs/tests/async_queue.cpp
+index bc2baf7e..61f2a0e0 100644
+--- a/drivers/soc/ufs/tests/async_queue.cpp
++++ b/drivers/soc/ufs/tests/async_queue.cpp
+@@ -628,6 +628,7 @@ struct FakeQosPort {
+   int activeHandle = -1;
+   uint32_t lastLimit = 0;
+   unsigned holdCalls = 0;
++  unsigned primeCalls = 0;
+   unsigned releaseCalls = 0;
+   unsigned lockCalls = 0;
+   unsigned armCalls = 0;
+@@ -644,6 +645,11 @@ struct FakeQosPort {
+     activeHandle = nextHandle++;
+     return activeHandle;
+   }
++  void boostPrime ()
++  {
++    assert (locked && activeHandle >= 0);
++    ++primeCalls;
++  }
+   void release (int handle)
+   {
+     assert (locked && handle == activeHandle);
+@@ -771,10 +777,10 @@ static void testCpuQosLifecycle ()
+   UfsCpuQos q;
+ 
+   // First command acquires latency hold; second concurrent command takes lockless fast path.
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   assert (port.holdCalls == 1 && port.lastLimit == kUfsCpuQosLimitUs && port.activeHandle >= 0);
+   const unsigned locksAfterFirst = port.lockCalls;
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   assert (port.holdCalls == 1 && port.lockCalls == locksAfterFirst);
+ 
+   // First command completes while second is still in flight -> no linger timer armed yet.
+@@ -789,7 +795,7 @@ static void testCpuQosLifecycle ()
+ 
+   // New command runs within linger window -> fast path, no re-hold; early timer firing re-arms remaining window.
+   port.nowUs += 4000;
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   port.nowUs += 100;
+   ufsCpuQosEnd (port, q);
+   assert (port.holdCalls == 1 && port.armCalls == 1);
+@@ -805,19 +811,19 @@ static void testCpuQosLifecycle ()
+ 
+   // Re-acquires on next burst, then quiesce immediately releases and suppresses holds during sleep.
+   port.nowUs += 50000;
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   assert (port.holdCalls == 2 && port.activeHandle >= 0);
+   ufsCpuQosEnd (port, q);
+   ufsCpuQosQuiesce (port, q);
+   assert (port.releaseCalls == 2 && port.activeHandle < 0 && port.cancelCalls == 1);
+ 
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   assert (port.holdCalls == 2 && port.activeHandle < 0); // suppressed while quiesced
+   ufsCpuQosEnd (port, q);
+ 
+   // Resume re-enables holds.
+   ufsCpuQosResume (port, q);
+-  ufsCpuQosBegin (port, q);
++  ufsCpuQosBegin (port, q, false);
+   assert (port.holdCalls == 3 && port.activeHandle >= 0);
+   ufsCpuQosEnd (port, q);
+   ufsCpuQosQuiesce (port, q);
+@@ -904,6 +910,19 @@ int main ()
+     assert (!liveRec.called);
+   }
+   testCpuQosLifecycle ();
++  {
++    FakeQosPort port;
++    UfsCpuQos q;
++    ufsCpuQosBegin (port, q, false);
++    ufsCpuQosBegin (port, q, true);
++    ufsCpuQosBegin (port, q, true);
++    assert (port.holdCalls == 1 && port.primeCalls == 2 && port.lockCalls == 3);
++    for (unsigned i = 0; i < 3; ++i) ufsCpuQosEnd (port, q);
++    ufsCpuQosQuiesce (port, q);
++    ufsCpuQosBegin (port, q, true);
++    assert (port.primeCalls == 2 && port.activeHandle < 0);
++    ufsCpuQosEnd (port, q);
++  }
+   std::printf ("ufs-async-queue: all tests passed\n");
+   return 0;
+ }

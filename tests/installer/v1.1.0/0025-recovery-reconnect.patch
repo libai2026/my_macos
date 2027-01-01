@@ -1,0 +1,139 @@
+From 0a4efb3c9b61dfd30f44e671f6a716109f55b386 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:32:42 +0800
+Subject: [PATCH] installer: keep the restore plan across a boot reconnect
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Retain the table used to plan restore and compare Android slot and
+vendor_boot expectation across the host reconnect. Verify GPT health
+again before accepting either an edit or an unchanged layout. Exercise
+all four changes and ensure no further table write, erase or reboot.
+
+保留恢复计划依据的原分区表，重连后复核 Android 槽位和启动镜像预期。
+需要改表和沿用原布局时均复核 GPT，覆盖八种异常组合并阻止后续擦除。
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_install.py | 39 +++++++++++++++++++++++++++++++++
+ tools/installer/main.py         | 14 ++++++++----
+ tools/installer/tablet.py       |  3 ++-
+ 3 files changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/tests/installer/test_install.py b/tests/installer/test_install.py
+index 92c4eb0d..3fa497f8 100644
+--- a/tests/installer/test_install.py
++++ b/tests/installer/test_install.py
+@@ -2989,6 +2989,45 @@ class Acceptance(unittest.TestCase):
+                     self.run_app(app)
+                 self.assertFalse(self.writes(app))
+ 
++    def test_restore_rechecks_the_plan_after_boot_reconnect(self):
++        installed = self.app(apply=True, table=stock_table())
++        self.run_app(installed)
++        for unchanged in (False, True):
++            for change, reason in (('partition', 'GPT changed since planning'), ('health', 'GPT verification failed'),
++                                   ('android', 'Android slot changed'), ('descriptor', 'vendor_boot expectation changed')):
++                with self.subTest(unchanged=unchanged, change=change):
++                    table = stock_table() if unchanged else installed.channel.table
++                    app = self.app(action='restore-android', apply=True, table=table)
++                    app.args.backup = installed.work / 'backup'
++                    channel = app.channel
++                    run = channel.run
++
++                    def damaged(command, **kwargs):
++                        if command.startswith('sgdisk --verify '):
++                            return 'Main header: ERROR\nNo problems found. 1230 free sectors available.'
++                        return run(command, **kwargs)
++
++                    def changed():
++                        if change == 'partition':
++                            parts = [replace(p, guid=GUID[:-1] + '2') if p.name == 'userdata' else p for p in table.parts]
++                            channel.table = replace(table, parts=parts)
++                        elif change == 'health':
++                            channel.run = damaged
++                        elif change == 'android':
++                            channel.slots = slots_line(channel.live['vendor_boot_a'], android='b')
++                        else:
++                            channel.slots = slots_line(b'new expectation')
++                        app.connect()
++
++                    app.reconnect = changed
++                    with self.assertRaisesRegex(ValueError, reason):
++                        self.run_app(app)
++                    self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c],
++                                     ['init_boot_a', 'vendor_boot_a', 'boot_a'])
++                    self.assertFalse([c for c in app.fb.commands if c[0] in ('erase', 'reboot')])
++                    self.assertEqual(channel.commands.count('reboot-bootloader'), 1)
++                    self.assertFalse([c for c in channel.commands if '--setrw' in c or '--delete=' in c])
++
+     def test_restore_and_readonly_restore(self):
+         app = self.app(apply=True)
+         self.run_app(app)
+diff --git a/tools/installer/main.py b/tools/installer/main.py
+index 8fbbd088..dfeb5a8a 100644
+--- a/tools/installer/main.py
++++ b/tools/installer/main.py
+@@ -666,6 +666,7 @@ class Installer:
+ 
+     def write_table(self, original, new, cmd):
+         """Write the planned GPT over the one read at planning, and require the kernel to read back the plan."""
++        self.verify_gpt()
+         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+         if cmd:
+             self.channel.run('blockdev --setrw ' + CFG['disk'])
+@@ -1469,8 +1470,8 @@ class Installer:
+         for name in ('userdata', 'metadata'):
+             self.fb.run('erase', name)
+ 
+-    def restore_table(self, original):
+-        self.write_table(self.table, original, commands(self.table, original))
++    def restore_table(self, planned_from, original):
++        self.write_table(planned_from, original, commands(planned_from, original))
+         self.to_bootloader()
+         self.erase_android(original)
+         if self.android == 'b':
+@@ -1485,7 +1486,9 @@ class Installer:
+         record = json.loads((backup / 'backup.json').read_text())
+         original = self.original_table(backup, record)
+         images = self.original_boot(backup, record)
+-        cmd = commands(self.table, original)
++        # restore_boot reconnects and replaces the inspected table and slot report.
++        planned_from = self.table
++        cmd = commands(planned_from, original)
+         show(original)
+         if images:
+             for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
+@@ -1498,8 +1501,11 @@ class Installer:
+             print('Read-only recovery plan. Add --erase-android to restore and erase Android data.')
+             return
+         if images:
++            android, wanted = self.android, self.wanted
+             self.restore_boot(images)
+-        self.restore_table(original)
++            need(self.android == android, 'Android slot changed during restore')
++            need(self.wanted == wanted, 'vendor_boot expectation changed during restore')
++        self.restore_table(planned_from, original)
+         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
+ 
+ 
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 7b33a276..7fbdfcd5 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -976,12 +976,13 @@ class TabletInstaller(main.Installer):
+         self.check_power()
+         need(self.has_esp(), 'Backup ESP no longer present; stop and keep any independent backup')
+         backup, record = self.load_backup()
++        planned_from = self.table
+         original, images = self.original_table(backup, record), self.original_boot(backup, record)
+         self.events.step('boot')
+         if images:
+             self.restore_boot(images)
+         self.events.step('partition')
+-        self.restore_table(original)
++        self.restore_table(planned_from, original)
+ 
+     def run(self):
+         try:

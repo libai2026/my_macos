@@ -1,0 +1,248 @@
+From 17824f716af9c888af24d592a88162835fc24a9c Mon Sep 17 00:00:00 2001
+From: lester2pastm <25032501+lester2pastm@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:27:48 +0800
+Subject: [PATCH] thermal: require both CPU domains for the ordinary peak
+ reading
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+适配 lester2pastm 的 #1181，沿用已有 TSENS 读取和升频保护。普通轮次
+缺少任一簇时撤下总峰值，独立刷新各温度域，保留临界关机顺序。
+
+Adapt lester2pastm's e27f5d86f130fde2a979e7627a8f686e28eab9e3.
+Refresh individual readings even without SCMI tables and after requesting
+a critical halt. Keep the trip threshold and test incomplete, recovered
+and critical snapshots against a host registry.
+
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: GPT-6.2 Astra <noreply@openai.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ drivers/soc/thermal/Sm8750Thermal.cpp         | 29 ++++-----
+ drivers/soc/thermal/ThermalEnvelope.h         | 25 ++++++++
+ .../soc/thermal/tests/envelope_governor.cpp   | 63 +++++++++++++++++++
+ 3 files changed, 99 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
+index 93a92dbd..8ea83cef 100644
+--- a/drivers/soc/thermal/Sm8750Thermal.cpp
++++ b/drivers/soc/thermal/Sm8750Thermal.cpp
+@@ -195,7 +195,6 @@ class Sm8750Thermal : public IOService {
+     int appliedClassPolicy = -1;
+     void applyClassPolicy();
+     envelope::Zones zones{};
+-    int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
+     envelope::GpuVote gpuVote{};
+     int publishedThermalState = -1;
+     uint32_t publishedWarningLevel = UINT32_MAX;
+@@ -389,9 +388,7 @@ void Sm8750Thermal::publishThermalPressure(envelope::Stage stage, uint32_t speed
+     setProperty("thermal-state", uint64_t(uint32_t(stateVal)), 32);
+     setProperty("thermal-warning-level", warnLevel, 32);
+     setProperty("cpu-speed-limit", speedLimitPct, 32);
+-    if (peakCpuDeciC > -2049)
+-        setProperty("hottest-cpu-deci-c", uint64_t(uint32_t(peakCpuDeciC)), 32);
+-    else removeProperty("hottest-cpu-deci-c");
++    envelope::TemperatureReadings::publish(*this, "hottest-cpu-deci-c", peakCpuDeciC);
+ 
+     IOPMrootDomain *root = getPMRootDomain();
+     if (root && symThermalWarning && warnLevel != publishedWarningLevel) {
+@@ -525,9 +522,6 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
+     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
+     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+-    snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+-    if (hottestDeciC[d] > -2049) setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
+-    else removeProperty(name);
+     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
+     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
+     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
+@@ -554,10 +548,10 @@ void Sm8750Thermal::poll() {
+     if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
+     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
+     bool critical = false;
+-    for (auto &peak : hottestDeciC) peak = -2049;
++    envelope::TemperatureReadings readings;
+     for (unsigned c = 0; c < 4; ++c) {
+         if (!tm[c].base) continue;
+-        int peak = -2049, passivePeak = -2049;
++        int peak = envelope::kNoTemperature, passivePeak = envelope::kNoTemperature;
+         unsigned hottest = 0, valid = 0;
+         for (unsigned s = 0; s < erhai::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
+             int temp;
+@@ -566,9 +560,9 @@ void Sm8750Thermal::poll() {
+             ++valid;
+             if (temp * 100 >= erhai::criticalMilliC) critical = true;
+             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
+-            if (c < 3 && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
++            if (c < envelope::kCdevs && s >= 1 && s <= erhai::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
+         }
+-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
++        if (c < envelope::kCdevs) readings.domain[c] = passivePeak;
+         if (doLog || critical) {
+             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
+             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
+@@ -576,7 +570,7 @@ void Sm8750Thermal::poll() {
+     }
+     if (fastSwitchReady) {
+         for (unsigned d = 0; d < 2; ++d) {
+-            const bool available = hottestDeciC[d] > -2049;
++            const bool available = readings.domain[d] != envelope::kNoTemperature;
+             if (tracker.allowBoost(d) == available) continue;
+             FcGuard guard(schedState.fcLock[d]);
+             tracker.setTsensAvailable(d, available);
+@@ -600,9 +594,11 @@ void Sm8750Thermal::poll() {
+             IOLog("Sm8750Thermal: critical trip, requesting halt\n");
+             thread_call_enter(shutdownCall);
+         }
++        readings.publishDomains(*this);
+         timer->setTimeoutMS(1000);
+         return;
+     }
++    readings.publishDomains(*this);
+     if (doXo) {
+         adc::Reading reading;
+         auto err = adc.convert(adc::xo, reading);
+@@ -641,15 +637,12 @@ void Sm8750Thermal::poll() {
+     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
+     setProperty("gpu-cooling-state", gpuState, 32);
+     setProperty("gpu-ceiling-khz", gpuCap, 32);
+-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
+-    else removeProperty("gpu-temp-deci-c");
+-    const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
+     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+-    publishThermalPressure(zones.stage(), speedPct, peakCpu);
++    publishThermalPressure(zones.stage(), speedPct, readings.cpuPeak());
+     if (doLog)
+         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
+-              sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
+-              hottestDeciC[2], gpuState, gpuCap);
++              sm8750_thermal_state, readings.domain[envelope::kCpu0], readings.domain[envelope::kCpu1],
++              zones.cdev[0].state, zones.cdev[1].state, readings.domain[envelope::kGpu], gpuState, gpuCap);
+     timer->setTimeoutMS(kThermalPeriodMs);
+ }
+ 
+diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
+index 14489b78..5c6f3a39 100644
+--- a/drivers/soc/thermal/ThermalEnvelope.h
++++ b/drivers/soc/thermal/ThermalEnvelope.h
+@@ -36,6 +36,31 @@ template <class Read> bool readTsens(Read read, int &deciC)
+ enum class Stage : uint8_t { Nominal = 0, Fair = 1, Serious = 2, Critical = 3 };
+ 
+ enum Cdev : uint8_t { kCpu0, kCpu1, kGpu, kCdevs };
++
++// Outside the signed 12-bit TSENS range; a missing sample is not a temperature.
++constexpr int kNoTemperature = -2049;
++struct TemperatureReadings {
++    int domain[kCdevs] = {kNoTemperature, kNoTemperature, kNoTemperature};
++
++    int cpuPeak() const
++    {
++        if (domain[kCpu0] == kNoTemperature || domain[kCpu1] == kNoTemperature) return kNoTemperature;
++        return domain[kCpu0] > domain[kCpu1] ? domain[kCpu0] : domain[kCpu1];
++    }
++
++    template <typename Sink> static void publish(Sink &sink, const char *key, int value)
++    {
++        if (value == kNoTemperature) sink.removeProperty(key);
++        else sink.setProperty(key, uint64_t(uint32_t(value)), 32);
++    }
++
++    template <typename Sink> void publishDomains(Sink &sink) const
++    {
++        publish(sink, "cpu0-temp-deci-c", domain[kCpu0]);
++        publish(sink, "cpu1-temp-deci-c", domain[kCpu1]);
++        publish(sink, "gpu-temp-deci-c", domain[kGpu]);
++    }
++};
+ constexpr int kNoTarget = -1;   // THERMAL_NO_TARGET
+ enum class Trend : uint8_t { stable, raising, dropping };
+ 
+diff --git a/drivers/soc/thermal/tests/envelope_governor.cpp b/drivers/soc/thermal/tests/envelope_governor.cpp
+index cfe2b900..71a079c1 100644
+--- a/drivers/soc/thermal/tests/envelope_governor.cpp
++++ b/drivers/soc/thermal/tests/envelope_governor.cpp
+@@ -10,6 +10,8 @@
+ #include <cstdlib>
+ #include <future>
+ #include <mutex>
++#include <map>
++#include <string>
+ 
+ #define CHECK(cond)                                                                                    \
+     do {                                                                                               \
+@@ -67,6 +69,66 @@ void sampleCluster(Zones &z, unsigned cluster, int milliC, uint64_t ms)
+     for (unsigned s = 1; s <= erhai::tsens[cluster].passiveLast; ++s) z.sample(z.tsens[cluster][s], milliC, ms);
+ }
+ 
++void testTemperatureReadings()
++{
++    struct Registry {
++        std::map<std::string, uint64_t> values;
++        void setProperty(const char *key, uint64_t value, unsigned bits)
++        {
++            CHECK(bits == 32);
++            values[key] = value;
++        }
++        void removeProperty(const char *key) { values.erase(key); }
++    } registry;
++    const auto publish = [&](const TemperatureReadings &r) {
++        r.publishDomains(registry);
++        TemperatureReadings::publish(registry, "hottest-cpu-deci-c", r.cpuPeak());
++    };
++    const auto absent = [&](const char *key) { CHECK(registry.values.count(key) == 0); };
++    const auto value = [&](const char *key, int expected) {
++        CHECK(registry.values.count(key) == 1 && registry.values.at(key) == uint32_t(expected));
++    };
++
++    TemperatureReadings first{{1040, 610, 600}};
++    publish(first);
++    value("hottest-cpu-deci-c", 1040);
++    value("cpu0-temp-deci-c", 1040);
++
++    TemperatureReadings partial;
++    partial.domain[kCpu1] = 650;
++    partial.domain[kGpu] = 602;
++    publish(partial);
++    absent("cpu0-temp-deci-c");
++    absent("hottest-cpu-deci-c");
++    value("cpu1-temp-deci-c", 650);
++    value("gpu-temp-deci-c", 602);
++
++    publish(TemperatureReadings{});
++    CHECK(registry.values.empty());
++
++    TemperatureReadings recovered{{0, -2048, 520}};
++    publish(recovered);
++    value("cpu0-temp-deci-c", 0);
++    value("cpu1-temp-deci-c", -2048);
++    value("hottest-cpu-deci-c", 0);
++    value("gpu-temp-deci-c", 520);
++
++    // Missing Prime must not make the Perf reading the reported CPU peak.
++    TemperatureReadings missingPrime;
++    missingPrime.domain[kCpu0] = 630;
++    publish(missingPrime);
++    value("cpu0-temp-deci-c", 630);
++    absent("cpu1-temp-deci-c");
++    absent("hottest-cpu-deci-c");
++    absent("gpu-temp-deci-c");
++
++    // Critical pressure publishes the trip threshold before refreshing the individual domains.
++    TemperatureReadings::publish(registry, "hottest-cpu-deci-c", erhai::criticalMilliC / 100);
++    TemperatureReadings{}.publishDomains(registry);
++    CHECK(registry.values.size() == 1);
++    value("hottest-cpu-deci-c", erhai::criticalMilliC / 100);
++}
++
+ void testCpuFullSpeedBelowPassiveTrip()
+ {
+     const scmi::Domain prime = makeDomain(kPrimeOpps);
+@@ -664,6 +726,7 @@ int main()
+         CHECK(!sample(100, 200, 100) && sensor.hotState.reached && temp == 1200);
+         CHECK(sample(300, 300, 300) && zones.sample(sensor, temp * 100, 1000) && !sensor.hotState.reached);
+     }
++    testTemperatureReadings();
+     testCpuFullSpeedBelowPassiveTrip();
+     testCpuStepsAtPassiveTrip();
+     testCpuZonesShareTheCluster();

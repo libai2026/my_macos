@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Use the same host doubles and real driver sources as gpu-opp-policy.
+set -euo pipefail
+cd "$(dirname "$0")/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$out/IOKit" "$out/kern"
+for h in IOKit/{IOTypes,IOReturn,IOBufferMemoryDescriptor,IOLib}.h kern/task.h; do
+    echo '#include "XnuMemoryFixture.h"' > "$out/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$out/kern/clock.h"
+flags=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+       -I"$a/platform/sm8750" -I"$a" -Idrivers/common/include)
+cc -std=c11 "${flags[@]}" -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$out/tsens.o"
+c++ -std=c++23 -Wall -Wextra "${flags[@]}" -DGPU_HOST_TEST -I"$out" -I"$a/tests" \
+    -Idrivers/common/scm -Idrivers/board/erhai/gpu -Idrivers/soc/gpu/tests \
+    ../tests/gpu/video-cadence.cpp "$a"/{A830Dcvs,A830PowerState,A830Recovery}.cpp "$out/tsens.o" -o "$out/video"
+"$out/video"

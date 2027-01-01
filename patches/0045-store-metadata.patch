@@ -1,0 +1,217 @@
+From f454e90c1cd09aba04160bb8a740698d255fb9b5 Mon Sep 17 00:00:00 2001
+From: John962-65 <73239766+John962-65@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:23:04 +0800
+Subject: [PATCH] installer: verify system disk metadata before advancing
+ in-place assembly
+
+The installer ignores the byte count when clearing and publishing the
+store header, writing the bitmap and finishing the backup GPT. This lets
+a partial write count as a completed installation step.
+
+Check page ranges and each write count. Keep the existing sync points
+and read back each stage before starting the next. Propagate failures
+so that the installer leaves assembly pending and preserves its backup
+and resume record.
+
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ image/system_disk.py                | 20 +++++++--
+ tests/image/test_tablet_assembly.py | 64 +++++++++++++++++++++++++++++
+ tests/installer/test_tablet.py      | 27 ++++++++++++
+ tools/build-support/tablet.py       | 11 +++--
+ 4 files changed, 113 insertions(+), 9 deletions(-)
+
+diff --git a/image/system_disk.py b/image/system_disk.py
+index eba28ea0..8db0f25a 100644
+--- a/image/system_disk.py
++++ b/image/system_disk.py
+@@ -190,6 +190,22 @@ def gpt_pages(logical, start):
+     return pages
+ 
+ 
++def write_metadata(fd, blocks):
++    """Write and verify one stage of in-place assembly. BLOCKS maps each first page to one or more whole pages."""
++    size = os.lseek(fd, 0, os.SEEK_END)
++    for page, data in blocks.items():
++        if page < 0 or not data or len(data) % PAGE or page * PAGE + len(data) > size:
++            raise ValueError(f'invalid metadata range at page {page}: {len(data)} bytes on a {size}-byte device')
++    for page, data in blocks.items():
++        written = os.pwrite(fd, data, page * PAGE)
++        if written != len(data):
++            raise OSError(f'short write at page {page}: {written} of {len(data)} bytes')
++    os.fsync(fd)
++    for page, data in blocks.items():
++        if os.pread(fd, len(data), page * PAGE) != data:
++            raise OSError(f'metadata at page {page} reads back differently')
++
++
+ def finish(disk, mkapfs):
+     """Grow the main container of a disk assemble() laid out smaller to its whole partition and write the end of the partition
+     table. Returns the pages it wrote, each written whole."""
+@@ -203,9 +219,7 @@ def finish(disk, mkapfs):
+     written = {main[0] // PAGE + block for block in image.changed}
+     pages = gpt_pages(logical, main[0] + main[1])
+     with open(disk, 'r+b') as handle:
+-        for page, data in pages.items():
+-            os.pwrite(handle.fileno(), data, page * PAGE)
+-        os.fsync(handle.fileno())
++        write_metadata(handle.fileno(), pages)
+     return written | set(pages)
+ 
+ 
+diff --git a/tests/image/test_tablet_assembly.py b/tests/image/test_tablet_assembly.py
+index ae026e00..78a31fd2 100644
+--- a/tests/image/test_tablet_assembly.py
++++ b/tests/image/test_tablet_assembly.py
+@@ -48,6 +48,58 @@ class StoreCommit(unittest.TestCase):
+             self.assertEqual(have, set(range(70000)) | {pages - 1, 70001})
+             self.assertEqual(read([0])[0], system_disk.store_header(pages, present))
+ 
++    def test_short_bitmap_or_header_fails_the_commit(self):
++        pages = 8 * PAGE + 1   # the last bit needs a second bitmap block
++        pwrite = os.pwrite
++        for at in (PAGE, 0):
++            with self.subTest(offset=at), tempfile.TemporaryDirectory() as folder:
++                partition = Path(folder) / 'macos'
++                partition.write_bytes(bytes(3 * PAGE))
++
++                def short(fd, data, offset):
++                    return pwrite(fd, data[:len(data) // 2] if offset == at else data, offset)
++
++                with mock.patch.object(os, 'pwrite', short), self.assertRaisesRegex(OSError, 'short write'):
++                    TABLET['store_commit'](partition, pages, (1, {pages - 1}))
++                if at == PAGE:
++                    self.assertEqual(partition.read_bytes()[:PAGE], bytes(PAGE))
++
++    def test_bitmap_must_read_back_before_the_header(self):
++        with tempfile.TemporaryDirectory() as folder:
++            partition = Path(folder) / 'macos'
++            for result in (b'', bytes(PAGE)):
++                with self.subTest(length=len(result)):
++                    partition.write_bytes(bytes(2 * PAGE))
++                    with mock.patch.object(os, 'pread', return_value=result), self.assertRaisesRegex(OSError, 'read'):
++                        TABLET['store_commit'](partition, 1, (1, set()))
++                    self.assertEqual(partition.read_bytes()[:PAGE], bytes(PAGE))
++
++    def test_invalid_bitmap_ranges_write_nothing(self):
++        with tempfile.TemporaryDirectory() as folder:
++            partition = Path(folder) / 'macos'
++            for present in ((-1, set()), (2, set()), (0, {-1}), (0, {1})):
++                with self.subTest(present=present):
++                    partition.write_bytes(bytes(2 * PAGE))
++                    with self.assertRaises(ValueError):
++                        TABLET['store_commit'](partition, 1, present)
++                    self.assertEqual(partition.read_bytes(), bytes(2 * PAGE))
++            partition.write_bytes(bytes(PAGE))
++            with self.assertRaises(ValueError):
++                TABLET['store_commit'](partition, 1, (1, set()))
++            self.assertEqual(partition.read_bytes(), bytes(PAGE))
++
++    def test_failed_header_clear_stops_before_zeroing(self):
++        with tempfile.TemporaryDirectory() as folder:
++            partition = Path(folder) / 'macos'
++            with partition.open('wb') as handle:
++                handle.truncate(64 << 30)
++            assemble = TABLET['assemble']
++            zero = mock.Mock(side_effect=AssertionError('zeroed the workspace'))
++            with mock.patch.dict(assemble.__globals__, zero=zero), mock.patch.object(TABLET['subprocess'], 'run'), \
++                    mock.patch.object(os, 'pwrite', return_value=0), self.assertRaisesRegex(OSError, 'short write'):
++                assemble(partition, 'macos', None, folder, out=folder)
++            zero.assert_not_called()
++
+ 
+ class Workspace(unittest.TestCase):
+     def test_the_least_partition_holds_the_disk_and_the_downloads(self):
+@@ -96,6 +148,18 @@ class DiskCopy(unittest.TestCase):
+ 
+ 
+ class PartitionTableEnd(unittest.TestCase):
++    def test_short_backup_page_stops_the_remaining_writes(self):
++        with tempfile.TemporaryDirectory() as folder:
++            disk = Path(folder) / 'disk'
++            with disk.open('wb') as handle:
++                handle.truncate(64 << 30)
++            with mock.patch.object(system_disk, 'volume_tools') as tools, \
++                    mock.patch.object(os, 'pwrite', return_value=PAGE - 1) as write:
++                tools.return_value.Image.return_value.changed = set()
++                with self.assertRaisesRegex(OSError, 'short write'):
++                    system_disk.finish(disk, None)
++                write.assert_called_once()
++
+     def test_whole_pages_of_the_backup(self):
+         logical = 64 << 30
+         _, main = system_disk.geometry(logical)
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index c241789e..8899b344 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -736,6 +736,33 @@ class TabletFlows(unittest.TestCase):
+                     self.assertEqual(app.channel.commands[-1], 'umount ' + tablet.ESP_MOUNT)
+                     self.assertFalse(app.path(tablet.ESP_MOUNT).is_symlink())
+ 
++    def test_failed_store_readback_leaves_assembly_pending(self):
++        t = self.tablet()
++        assemble, pread = t.assembly.assemble, os.pread
++
++        def bad_header(**kwargs):
++            def read(fd, length, offset):
++                return pread(fd, length, offset) if offset else bytes(length)
++            with mock.patch.object(os, 'pread', read):
++                ASSEMBLY['store_commit'](t.macos(), 1, (1, set()))
++            return assemble(**kwargs)
++
++        with mock.patch.object(t.assembly, 'assemble', bad_header), self.assertRaisesRegex(OSError, 'read'):
++            self.install('macos', t)
++        esp = t.esp()
++        completed = json.loads(esp[tablet.STATE])['completed']
++        self.assertEqual(completed[-1], 'environment:macos_esp')
++        self.assertNotIn('assemble:macos', completed)
++        self.assertNotIn('EFI/DARWIN/BOOT.BIN', esp)
++        self.assertEqual(self.boot_a(t), self.android_boot)
++        backup = self.backup(t)
++        self.assertEqual(backup[tablet.BACKUP + '/gpt.bin'], json.loads(esp[tablet.BACKUP + '/backup.json'])['gpt_sha256'])
++        again = self.installer(t, 'install', 'macos', run=1)
++        self.run_installer(again)
++        self.assertTrue(again.resumed)
++        self.assertEqual(self.backup(t), backup)
++        self.check_installed(t, 'macos')
++
+     def test_a_stop_after_every_write_resumes(self):
+         layout = 'android-linux-macos'
+         reference, _ = self.install(layout, self.tablet(name='reference'))
+diff --git a/tools/build-support/tablet.py b/tools/build-support/tablet.py
+index 7cd845c6..d9ad37ba 100644
+--- a/tools/build-support/tablet.py
++++ b/tools/build-support/tablet.py
+@@ -549,6 +549,8 @@ def esp_tree(esp, layout_name, output, payload, version, scan):
+ def store_commit(partition, pages, present_pages):
+     """The bitmap marking PRESENT_PAGES (a set and a [0, n) prefix), then the header: the store opens only once both are in."""
+     prefix, extra = present_pages
++    if not 0 <= prefix <= pages or any(not 0 <= page < pages for page in extra):
++        raise ValueError(f'bitmap range outside the {pages}-page system disk')
+     bitmap = bytearray(system_disk.bitmap_blocks(pages) * PAGE)
+     bitmap[:prefix // 8] = b'\xff' * (prefix // 8)
+     for page in [*range(prefix // 8 * 8, prefix), *extra]:
+@@ -556,10 +558,8 @@ def store_commit(partition, pages, present_pages):
+     present = sum(bin(b).count('1') for b in bitmap)   # int.bit_count needs 3.10; this is fine for a ~3 MiB bitmap
+     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
+     try:
+-        os.pwrite(fd, bytes(bitmap), PAGE)
+-        os.fsync(fd)
+-        os.pwrite(fd, system_disk.store_header(pages, present), 0)
+-        os.fsync(fd)
++        system_disk.write_metadata(fd, {1: bitmap})
++        system_disk.write_metadata(fd, {0: system_disk.store_header(pages, present)})
+     finally:
+         os.close(fd)
+     return present
+@@ -715,8 +715,7 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
+     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only
+     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
+     try:
+-        os.pwrite(fd, bytes(PAGE), 0)
+-        os.fsync(fd)
++        system_disk.write_metadata(fd, {0: bytes(PAGE)})
+     finally:
+         os.close(fd)
+     stats['zeroed'] = zero(partition, first * PAGE, workspace * PAGE)

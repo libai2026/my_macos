@@ -1,0 +1,280 @@
+From 05af91571a2021e5b3ad3b736f1467fde78085ec Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:11:33 +0800
+Subject: [PATCH] video: autosuspend the resident VPU after the last lease
+
+Defer collapse by the Iris autosuspend interval and recheck ownership under CoreHold. Resume on demand, handle a latched watchdog after IRQ drain and leave a busy core powered until a later attempt.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/Sm8750Video.cpp        | 76 ++++++++++++++++++++----
+ drivers/soc/video/VideoBringup.h         | 21 +++++--
+ drivers/soc/video/tests/bringup_host.cpp | 30 ++++++++++
+ 3 files changed, 113 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/soc/video/Sm8750Video.cpp b/drivers/soc/video/Sm8750Video.cpp
+index ad88d3fc..6b04b5dd 100644
+--- a/drivers/soc/video/Sm8750Video.cpp
++++ b/drivers/soc/video/Sm8750Video.cpp
+@@ -44,6 +44,7 @@
+ #include <libkern/libkern.h>
+ #include <libkern/crypto/sha2.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <kern/sched_prim.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+@@ -950,6 +951,28 @@ struct NativeEncOwner {
+ };
+ IOLock *gCoreLock;
+ bool gSystemSleeping;
++thread_call_t gIdleCall;
++
++// CoreHold serializes timer state with admission, final release and system sleep.
++void cancelIdle()
++{
++  gBringup.idleDeadline = 0;
++  if (gIdleCall) thread_call_cancel(gIdleCall);
++}
++void armIdle()
++{
++  if (!gIdleCall || gSystemSleeping || !gBringup.canIdle()) return;
++  clock_interval_to_deadline(kIdleCollapseMs, kMillisecondScale, &gBringup.idleDeadline);
++  thread_call_enter_delayed(gIdleCall, gBringup.idleDeadline);
++}
++int releaseLease(Lease &lease)
++{
++  const bool admitted = lease.admitted;
++  const int rc = gBringup.releaseResidentSession(lease);
++  if (!rc && admitted) armIdle();
++  return rc;
++}
++
+ bool gPmJoined;
+ vload::Sessions gSessions;
+ NativeOwner *gDecoders[vload::kMaxSessions];
+@@ -1047,6 +1070,7 @@ int bringUp(Lease &lease, uint32_t sid)
+   auto &core = gBringup;
+   if (core.failure) return core.failure;
+   int rc = core.admit(lease);
++  if (!rc) cancelIdle();
+   const bool resident = core.firstHfi;
+   if (!rc && !resident) {
+     Options options; options.level = 6; options.mmcxFloor = gArgs.mmcxFloor;
+@@ -1066,6 +1090,7 @@ int coreError()
+ // session starts it from cold. False when it did not go off: then what it may still write to stays, and no session opens.
+ bool restartCore(int rc)
+ {
++  cancelIdle();
+   auto &core = gBringup;
+   irisIrqDisable(core);
+   for (auto *o : gDecoders)
+@@ -1287,6 +1312,26 @@ static void freeZeroCopyPin(void *h)
+   }
+   delete pin;
+ }
++
++static int suspendCore(bool runtime)
++{
++  auto &core = gBringup;
++  irisIrqDisable(core);
++  // No session worker remains to collect a watchdog latched by the last IRQ.
++  core.watchdogSeen |= __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
++  const int rc = core.watchdogSeen ? kErrWatchdog : core.suspendResident(freeZeroCopyPin, runtime);
++  if (core.watchdogSeen || core.failure) (void)restartCore(rc);
++  else if (rc != kOk && !core.residentCollapsed && core.domainPowerReady()) irisIrqEnable();
++  return rc;
++}
++
++static void idleVideo(thread_call_param_t, thread_call_param_t)
++{
++  CoreHold hold;
++  if (!gIdleCall || gSystemSleeping || !gBringup.takeIdle(mach_absolute_time())) return;
++  if (suspendCore(true) == kErrPc) armIdle();
++}
++
+ extern "C" bool sm8750_video_native_layout(uint32_t sid, native::Layout *out)
+ {
+   if (!out || !gCoreLock) return false;
+@@ -1517,10 +1562,10 @@ extern "C" int sm8750_video_native_close(uint32_t sid)
+          sid, rc, sessionRc, unsigned(owner->gone), owner->tx.r.decoded, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
+          (unsigned long long)((nowUs() - owner->openedUs) / 1000));
+     if (!rc) {
+-      rc = core.releaseResidentSession(owner->lease);
++      rc = releaseLease(owner->lease);
+       if (rc) {
+         nativeSnapshot(*owner, false);
+-        if (restartCore(rc)) rc = core.releaseResidentSession(owner->lease);
++        if (restartCore(rc)) rc = releaseLease(owner->lease);
+       }
+     }
+     if (!rc) {
+@@ -1719,8 +1764,8 @@ extern "C" int sm8750_video_native_enc_close(uint32_t sid)
+          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
+          unsigned(owner->tx.stats.closeAck));
+     if (!rc) {
+-      rc = core.releaseResidentSession(owner->lease);
+-      if (rc && restartCore(rc)) rc = core.releaseResidentSession(owner->lease);
++      rc = releaseLease(owner->lease);
++      if (rc && restartCore(rc)) rc = releaseLease(owner->lease);
+     }
+     if (!rc) { delete owner; gEncoders[index] = nullptr; }
+   }
+@@ -1771,6 +1816,8 @@ bool Sm8750Video::start(IOService *provider)
+       note("V11 boot core reservation skipped: sm8750-video-vt=0, no session can open");
+     } else if ((gBringup.dmaHeld = gHw.dmaAllocCore(gBringup.dma))) {
+       gHw.dmaOwners("core-ready");
++      gIdleCall = thread_call_allocate_with_options(idleVideo, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++      if (!gIdleCall) note("VPU autosuspend unavailable: thread call allocation failed");
+       note("V11 boot core-only DMA ready (no session arena allocated at idle)");
+     } else {
+       note("V11 boot core reservation failed no-decoders 1");
+@@ -1806,6 +1853,17 @@ bool Sm8750Video::start(IOService *provider)
+ 
+ void Sm8750Video::stop(IOService *provider)
+ {
++  if (gCoreLock) {
++    IOLockLock(gCoreLock);
++    thread_call_t call = gIdleCall;
++    gIdleCall = nullptr;
++    cancelIdle();
++    IOLockUnlock(gCoreLock);
++    if (call) {
++      thread_call_cancel_wait(call);
++      thread_call_free(call);
++    }
++  }
+   if (gPmJoined) {
+     PMstop();
+     gPmJoined = false;
+@@ -1820,17 +1878,15 @@ IOReturn Sm8750Video::setPowerState(unsigned long state, IOService *)
+   IOLockLock(gCoreLock);
+   if (state == sm8750power::kOff) {
+     gSystemSleeping = true;
++    cancelIdle();
+     int rc = kOk;
+-    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.failure) {
+-      irisIrqDisable(gBringup);
+-      rc = gBringup.suspendResident(freeZeroCopyPin);
+-      if (gBringup.failure) (void)restartCore(rc);
+-      else if (rc != kOk && !gBringup.residentCollapsed && gBringup.domainPowerReady()) irisIrqEnable();
+-    }
++    if (gBringup.firstHfi && !gBringup.residentCollapsed && !gBringup.failure) rc = suspendCore(false);
+     note("sleep: kOff resident=%u collapsed=%u sessions=%u rc=%d", unsigned(gBringup.firstHfi),
+          unsigned(gBringup.residentCollapsed), gBringup.leaseCount(), rc);
+   } else {
++    const bool waking = gSystemSleeping;
+     gSystemSleeping = false;
++    if (waking) armIdle();   // PM may have found the idle firmware busy before sleep
+     int rc = kOk;
+     if (gBringup.leaseCount() && gBringup.residentCollapsed) {
+       rc = gBringup.resumeResident();
+diff --git a/drivers/soc/video/VideoBringup.h b/drivers/soc/video/VideoBringup.h
+index e8d87e01..69dbfdc8 100644
+--- a/drivers/soc/video/VideoBringup.h
++++ b/drivers/soc/video/VideoBringup.h
+@@ -164,6 +164,18 @@ class Bringup {
+   int failure = kOk;   // level 6: no session until teardown() has turned the core off
+   bool firstHfi = false;
+   bool residentCollapsed = false;
++  uint64_t idleDeadline = 0;   // absolute ticks, zero when cancelled; serialized with admissions by CoreHold
++  bool canIdle() const
++  {
++    return opt.level == 6 && firstHfi && fst.loaded && !failure && !residentCollapsed && !leaseCount() && domainPowerReady();
++  }
++  bool takeIdle(uint64_t now)
++  {
++    // A callback already waiting for the lock may belong to a previous close.
++    if (!idleDeadline || now < idleDeadline) return false;
++    idleDeadline = 0;
++    return canIdle();
++  }
+   session::Result v4;
+   unsigned lifecycleEvent = 0;
+   // Levels 1-5 are the ladder and their log is its output; level 6, the running system, writes a line only when something fails.
+@@ -1092,7 +1104,7 @@ class Bringup {
+     return checkFault();
+   }
+   // iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + the power-off: the firmware stays.
+-  int collapse()
++  int collapse(bool runtime = false)
+   {
+     hw.stage(kStepPcPrep, "prepare power collapse");
+     bool ready = false;
+@@ -1105,6 +1117,7 @@ class Bringup {
+         break;
+       }
+       if (!wfi || !(s & kCtrlStatusIdle)) {   // Linux: "skip power collapse" (-EAGAIN), tried again later
++        if (runtime) return kErrPc;   // rearm autosuspend instead of sleeping under the session lock
+         hw.note("hfi: not idle yet (ctrl %08x, wfi %u): collapse tried again in 100 ms", s, wfi);
+         hw.sleepMs(100);
+         continue;
+@@ -1157,9 +1170,9 @@ class Bringup {
+     if (opt.level != 6) hw.note("V3 resume ping PASS cycle %u version %u", rep.resumesOk + 1, unsigned(r.version));
+     return kOk;
+   }
+-  // Linux iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + iris_vpu_power_off: collapse idle resident VPU on system sleep.
++  // Linux iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + iris_vpu_power_off: collapse idle resident VPU on system sleep or after last close.
+   template <class ReleaseFn>
+-  int suspendResident(ReleaseFn &&releaseHandle)
++  int suspendResident(ReleaseFn &&releaseHandle, bool runtime = false)
+   {
+     if (opt.level != 6 || !firstHfi || !fst.loaded || residentCollapsed || failure) return kOk;
+     // Never unmap L1[1] or power off VPU while firmware still holds an external buffer.
+@@ -1168,7 +1181,7 @@ class Bringup {
+     for (Lease *l : leases)
+       if (l && l->extSlots.activeCount())
+         if (const int zcRc = unbindAllExternalBuffers(*l, releaseHandle, false)) return zcRc;
+-    const int rc = collapse();
++    const int rc = collapse(runtime);
+     if (rc == kOk) {
+       residentCollapsed = true;
+       return kOk;
+diff --git a/drivers/soc/video/tests/bringup_host.cpp b/drivers/soc/video/tests/bringup_host.cpp
+index 2734af14..f98877ca 100644
+--- a/drivers/soc/video/tests/bringup_host.cpp
++++ b/drivers/soc/video/tests/bringup_host.cpp
+@@ -2204,6 +2204,35 @@ static void testIdleClock()
+   CHECK(c.leftUs(1000) == 0);
+ }
+ 
++static void testLastClose()
++{
++  Run x(6);
++  auto &m = *x.m;
++  auto &b = *x.b;
++  Lease a, other;
++  CHECK(a.layout.initCodec(caps::CodecId::Avc, 1920, 1088, 8));
++  CHECK(other.layout.initCodec(caps::CodecId::Avc, 1920, 1088, 8));
++  CHECK(b.admit(a) == kOk && x.go() == kOk && b.prepareResidentSession(a) == kOk);
++  CHECK(b.admit(other) == kOk && b.prepareResidentSession(other) == kOk);
++  CHECK(b.releaseResidentSession(a) == kOk && !b.canIdle());
++  CHECK(b.releaseResidentSession(other) == kOk && b.canIdle() && b.pst.on);
++  b.idleDeadline = kIdleCollapseMs;
++  CHECK(!b.takeIdle(kIdleCollapseMs - 1));
++  CHECK(b.admit(a) == kOk && !b.takeIdle(kIdleCollapseMs));
++  CHECK(b.prepareResidentSession(a) == kOk && b.releaseResidentSession(a) == kOk);
++  b.idleDeadline = 2 * kIdleCollapseMs;
++  CHECK(!b.takeIdle(kIdleCollapseMs) && b.takeIdle(2 * kIdleCollapseMs) && !b.takeIdle(2 * kIdleCollapseMs));
++  m.fw.wfi = m.fw.idle = m.fw.pcReady = false;
++  const auto start = m.nowUs();
++  CHECK(b.suspendResident([](void *) {}, true) == kErrPc && b.canIdle() && m.nowUs() == start);
++  CHECK(b.suspendResident() == kErrPc && b.canIdle() && m.nowUs() > start);
++  m.fw.wfi = m.fw.idle = true;
++  CHECK(b.suspendResident([](void *) {}, true) == kOk && !b.canIdle());
++  CHECK(b.residentCollapsed && m.allOff() && m.fw.authed && b.rep.collapses == 1);
++  CHECK(b.admit(a) == kOk && b.prepareResidentSession(a) == kOk && b.pst.on && !b.residentCollapsed);
++  CHECK(b.releaseResidentSession(a) == kOk && b.teardown() == kOk && !b.canIdle() && m.violations.empty());
++}
++
+ static void testResidentSleepResume()
+ {
+   // The sleep and wake the kernel performs at level 6 write no line on success: Linux logs the power sequence with
+@@ -2566,6 +2595,7 @@ int main()
+   testSmmuPieces();
+   testPoweredVerdict();
+   testIdleClock();
++  testLastClose();
+   testResidentSleepResume();
+   testFwLines();
+   testQuietSessionPrepare();

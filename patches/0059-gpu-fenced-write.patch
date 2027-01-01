@@ -1,0 +1,182 @@
+From 31d1200333c28bf2cf97de4641ff71198221a638 Mon Sep 17 00:00:00 2001
+From: stmtc233 <stmtc233@163.com>
+Date: Mon, 28 Dec 2026 10:42:01 +0000
+Subject: [PATCH] gpu: check the AHB fence after each half of a 64-bit register
+
+A dropped low word can wake GX. A successful high word then hides
+the drop. Check each word separately as in Linux a6xx_fenced_write
+and stop on the first error.
+
+Adapt stmtc233's c15f066a from #1036. Split the two widths explicitly,
+reuse the existing drop injection and test both retry and timeout
+on each word. The write count now records individual fenced words.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp |  6 +-
+ .../Sm8750Gpu/adreno830/NativeAdrenoRing.cpp  | 12 +++-
+ .../Sm8750Gpu/adreno830/NativeAdrenoRing.h    |  5 +-
+ drivers/soc/gpu/tests/a830-rings.cpp          | 62 ++++++++++++++++++-
+ 4 files changed, 76 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
+index 362d95d0..272372d0 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp
+@@ -166,12 +166,12 @@ IOReturn A830Rings::leave(unsigned to)
+     if(working_ && to!=Desktop)__atomic_store_n(&used_[to],used_[to]+GpuNsToAbs(InterruptNs),__ATOMIC_RELAXED);
+     record_[to]->wptr=ring_[to].give();
+     if(io_.barrier(io_.cookie) || io_.write32(io_.cookie,A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE,1))return kIOReturnIOError;
+-    IOReturn status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,smmu_iova_,2,A830_AHB_FENCE_STATUS_WRITEDROPPED1);
+-    if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,record_iova_[to],2,
++    IOReturn status=ring.writeFenced64(A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,smmu_iova_,A830_AHB_FENCE_STATUS_WRITEDROPPED1);
++    if(!status)status=ring.writeFenced64(A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,record_iova_[to],
+         A830_AHB_FENCE_STATUS_WRITEDROPPED1);
+     asked_=GpuNow();
+     __atomic_store_n(&switching_,1u,__ATOMIC_RELEASE);
+-    if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_CNTL,A830_CP_CONTEXT_SWITCH_CNTL_VALUE,1,
++    if(!status)status=ring.writeFenced(A8XX_CP_CONTEXT_SWITCH_CNTL,A830_CP_CONTEXT_SWITCH_CNTL_VALUE,
+         A830_AHB_FENCE_STATUS_WRITEDROPPED1);
+     return status;
+ }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.cpp
+index ff8dbb3a..86ee4e63 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.cpp
+@@ -73,11 +73,11 @@ IOReturn NativeAdrenoRing::poison()
+ /* KGSL gen8_fenced_write (ARCHITECTURE 4.13.2): a write that arrives while the GX domain is not ready is dropped and flagged. It is
+  * then given again after 10 us, at most 200 times; more than 100 tries is recorded, the 200th failure is an error and poisons the
+  * ring (the device goes to recovery). The status is not cleared between tries, as in KGSL and Linux. */
+-IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped)
++IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint32_t value,uint32_t dropped)
+ {
+     ++wptr_.writes;
+     for(uint32_t tries=0;;++tries) {
+-        for(unsigned i=0;i<words;++i)if(io_.write32(io_.cookie,reg+i,uint32_t(value>>(32*i))))return poison();
++        if(io_.write32(io_.cookie,reg,value))return poison();
+         if(!io_.fence_status)return kIOReturnSuccess;
+         uint32_t status=0;
+         if(io_.barrier(io_.cookie) || io_.fence_status(io_.fence_cookie,0,&status))return poison();
+@@ -95,11 +95,17 @@ IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned word
+         ++wptr_.retries;
+     }
+ }
++/* Linux a6xx_fenced_write: the low word can wake GX but be lost. A successful high write would hide that drop. */
++IOReturn NativeAdrenoRing::writeFenced64(uint32_t reg,uint64_t value,uint32_t dropped)
++{
++    const IOReturn status=writeFenced(reg,uint32_t(value),dropped);
++    return status?status:writeFenced(reg+1,uint32_t(value>>32),dropped);
++}
+ IOReturn NativeAdrenoRing::catchUp()
+ {
+     const uint32_t to=writeIndex();
+     if(to==given_)return kIOReturnSuccess;
+-    const IOReturn status=writeFenced(regs_.wptr,to,1,A830_AHB_FENCE_STATUS_WRITEDROPPED0);
++    const IOReturn status=writeFenced(regs_.wptr,to,A830_AHB_FENCE_STATUS_WRITEDROPPED0);
+     if(!status)given_=to;
+     return status;
+ }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.h
+index bc3c05f2..eae04718 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoRing.h
+@@ -52,7 +52,7 @@ struct NativeAdrenoRingRegs {
+ };
+ extern const NativeAdrenoRingRegs NativeAdrenoRingGen8Regs;
+ struct NativeAdrenoRingWptrStats {
+-    uint32_t writes;     /* fenced WPTR writes */
++    uint32_t writes;     /* fenced 32-bit writes, including switch registers */
+     uint32_t dropped;    /* writes the fence dropped at least once */
+     uint32_t retries;    /* repeated writes in total */
+     uint32_t slow;       /* writes that needed more than NativeAdrenoRingWptrSlowAfter retries (recorded, ARCHITECTURE 4.13.2) */
+@@ -118,7 +118,8 @@ public:
+     /* After packets without a fence, once jobs may come: an idle CP leaves its ring only if a yield was the last thing both its threads read. */
+     IOReturn rest();
+     /* A write to registers behind the GMU's AHB fence; dropped: the fence status bit that says it did not arrive. */
+-    IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped);
++    IOReturn writeFenced(uint32_t reg,uint32_t value,uint32_t dropped);
++    IOReturn writeFenced64(uint32_t reg,uint64_t value,uint32_t dropped);
+     /* While the CP runs this ring: its write pointer, unless it has that. */
+     IOReturn catchUp();
+     /* The CP is about to take the write pointer from the ring's record. */
+diff --git a/drivers/soc/gpu/tests/a830-rings.cpp b/drivers/soc/gpu/tests/a830-rings.cpp
+index 291642a4..5f2ffd7f 100644
+--- a/drivers/soc/gpu/tests/a830-rings.cpp
++++ b/drivers/soc/gpu/tests/a830-rings.cpp
+@@ -139,6 +139,66 @@ static void asleep()
+     CHECK((rig.ran==Tags{1,2}) && !rig.rings.failed());
+ }
+ 
++/* Only repeat the word that was dropped. A failed low word must stop the pair. */
++static void fencedPair()
++{
++    constexpr uint32_t lo=A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR;
++    constexpr uint32_t mask=A830_AHB_FENCE_STATUS_WRITEDROPPED1;
++    struct Bus {
++        unsigned target,losses;
++        unsigned writes[2]={},reads=0;
++        uint32_t status=0;
++    };
++    for(unsigned target:{0u,1u})for(unsigned losses:{1u,unsigned(NativeAdrenoRingWptrRetries)}) {
++        Bus bus{target,losses};
++        NativeAdrenoRingIo io{};
++        io.cookie=io.fence_cookie=&bus;
++        io.write32=[](void *c,uint32_t reg,uint32_t word) {
++            auto &b=*static_cast<Bus *>(c);
++            const unsigned i=reg-lo;
++            if(i>1)return 1;
++            CHECK(word==(i?0x12345678u:0x9ABCDEF0u));
++            ++b.writes[i];
++            b.status=i==b.target && b.writes[i]<=b.losses?mask:0;
++            return 0;
++        };
++        io.read32=[](void *,uint32_t,uint32_t *) {return 1;};
++        io.barrier=[](void *) {return 0;};
++        io.fence_status=[](void *c,int clear,uint32_t *status) {
++            auto &b=*static_cast<Bus *>(c);
++            CHECK(!clear);
++            *status=b.status;
++            ++b.reads;
++            return 0;
++        };
++        io.more=[](void *) -> IOReturn {return kIOReturnSuccess;};
++        NativeAdrenoRing ring;
++        uint32_t words[2048],fence[16];
++        CHECK(!ring.attach(&io,words,sizeof words,0x2000,fence,sizeof fence,0x4000,{}));
++        const bool timeout=losses==NativeAdrenoRingWptrRetries;
++        const auto result=ring.writeFenced64(lo,UINT64_C(0x123456789ABCDEF0),mask);
++        CHECK(result==(timeout?kIOReturnTimeout:kIOReturnSuccess) && ring.poisoned()==timeout);
++        CHECK(bus.writes[target]==(timeout?losses:2u) && bus.writes[1-target]==(timeout && !target?0u:1u));
++        CHECK(bus.reads==bus.writes[0]+bus.writes[1]);
++    }
++}
++
++/* The GMU took GX while the CP was idle on one ring, and the next job is on another. */
++static void collapsed()
++{
++    Rig rig;
++    Client a(rig,"a"),server(rig,"server",true);
++    const auto aq=a.queue(),sq=server.queue();
++    rig.drops=1;
++    a.submit(aq.handle,{{a.ib(1)}});
++    rig.run();
++    CHECK(rig.ran==Tags{1} && rig.changes==1);
++    rig.drops=1;
++    server.submit(sq.handle,{{server.ib(2)}});
++    rig.run();
++    CHECK((rig.ran==Tags{1,2}) && rig.changes==2 && !rig.rings.failed());
++}
++
+ /* What the CP writes, 10 s ahead of the CPU, against the moment it wrote it. */
+ static void clocks()
+ {
+@@ -261,7 +321,7 @@ static void switching()
+ int main()
+ {
+     std::setvbuf(stdout,nullptr,_IONBF,0);
+-    shares();desktop();stuckSwitches();ticks();asleep();clocks();switching();
++    shares();desktop();stuckSwitches();ticks();asleep();fencedPair();collapsed();clocks();switching();
+     HostShutdown();
+     if(!failures)std::puts("a830 rings: ok");
+     return failures!=0;

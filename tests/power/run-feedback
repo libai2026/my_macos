@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream/drivers/soc/thermal"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+# Observe the same MMIO boundary on both sides of 0086. Keep the real
+# fast-channel read, key lookup, writer, lock guard and sample accounting.
+python3 - "$out" <<'PY'
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+_, scale = Path('Sm8750Thermal.cpp').read_text().split('void Sm8750Thermal::scaleCpu(')
+scale, _ = scale.split('void Sm8750Thermal::poll()')
+sample, _ = scale.split('    char name[48];')
+# Make the original implicit conversion explicit for GCC -Wsign-compare.
+sample = sample.replace('publishedTarget == dom.count - 1)', 'publishedTarget == unsigned(dom.count - 1))')
+(out / 'sample.inc').write_text(sample[sample.index('    int status = 0;'):])
+_, guard = Path('SchedulerCallbacks.inc').read_text().split('struct FcGuard {')
+(out / 'guard.inc').write_text('struct FcGuard {' + guard.split('\n};', 1)[0] + '\n};\n')
+scmi = Path('Scmi.h').read_text()
+for marker, hook in [('    const uint32_t key = *chan;', 'afterRead();'),
+                     ('inline int indexOfKey(const Domain &d, uint32_t key)\n{', 'assert(!held);')]:
+    before, after = scmi.split(marker)
+    scmi = before + marker + '\n    ' + hook + after
+(out / 'Scmi.h').write_text(scmi)
+(out / 'Governor.h').write_bytes(Path('Governor.h').read_bytes())
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I. "$here/feedback.cpp" -o "$out/feedback"
+"$out/feedback"

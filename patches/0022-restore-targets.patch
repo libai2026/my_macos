@@ -1,0 +1,82 @@
+From aac78505f87d417eaa142fa5da3b3db63b1f83e1 Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:18:26 +0800
+Subject: [PATCH] installer: bind Android restore discards to the verified
+ internal layout
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+核实两份内核分区映射后再按原顺序擦除。 Check both kernel mappings before discarding either partition and retain the verified internal paths.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ tests/installer/test_tablet.py |  1 +
+ tools/installer/tablet.py      | 15 ++++++++++++++-
+ tools/installer/transport.py   |  6 +++---
+ 3 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
+index 57635b4d..2cfcb25a 100644
+--- a/tests/installer/test_tablet.py
++++ b/tests/installer/test_tablet.py
+@@ -133,6 +133,7 @@ class Tablet:
+             node.mkdir(parents=True)
+             (node / 'uevent').write_text(f'MAJOR=8\nMINOR={p.number}\nDEVNAME=sda{p.number}\nDEVTYPE=partition\n'
+                                          f'PARTN={p.number}\nPARTNAME={p.name}\n')
++            (node / 'start').write_text(f'{p.first * CFG["sector_bytes"] // 512}\n')
+             (node / 'size').write_text(f'{p.size // 512}\n')
+             device = self.root / f'dev/sda{p.number}'
+             if p.name in ('macos_esp', 'macos_nvram', MACOS_NAME, 'linux_rootfs', 'linux_data'):
+diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
+index 2d59bb35..45db780f 100644
+--- a/tools/installer/tablet.py
++++ b/tools/installer/tablet.py
+@@ -979,8 +979,21 @@ class TabletInstaller(main.Installer):
+             self.fb.flash(name, backup / 'android' / (name + '.img'))
+         self.events.step('partition')
+         self.write_table(self.table, original, commands(self.table, original))
++        # sgdisk reads the disk, but the kernel can still have the old partitions. Check both before either discard.
++        devices = []
+         for name in ('userdata', 'metadata'):
+-            self.fb.run('erase', name)
++            part = original.part(name)
++            node = self.path(CFG['disk'] + str(part.number)).resolve().name
++            block = self.path('/sys/class/block') / node
++            info = dict(line.split('=', 1) for line in (block / 'uevent').read_text().splitlines())
++            # Linux reports partition start and size in 512-byte units regardless of the logical sector size.
++            start, size = (int((block / key).read_text()) * 512 for key in ('start', 'size'))
++            need(info.get('DEVNAME') == node and info.get('PARTN') == str(part.number) and info.get('PARTNAME') == name
++                 and start == part.first * CFG['sector_bytes'] and size == part.size,
++                 f'Kernel partition differs from restored GPT: {name}')
++            devices.append('/dev/' + node)
++        for device in devices:
++            self.fb.discard(device)
+         print('Original Android boot and GPT restored. Complete Android setup again.', flush=True)
+         self.fb.run('reboot')
+ 
+diff --git a/tools/installer/transport.py b/tools/installer/transport.py
+index 2c208c81..cbfafe0d 100644
+--- a/tools/installer/transport.py
++++ b/tools/installer/transport.py
+@@ -358,7 +358,7 @@ class LocalFastboot:
+         if args[0] == 'getvar':
+             return f'{args[1]}: {self.variable(args[1])}\n'
+         if args[0] == 'erase':
+-            self.erase(args[1])
++            self.discard(self.device(args[1]))
+         elif 'flash' in args:
+             self.flash(args[-2], args[-1])
+         elif args[0] != 'reboot':
+@@ -408,9 +408,9 @@ class LocalFastboot:
+         node = re.search(r'^DEVNAME=(\S+)$', self.sysfs(name).joinpath('uevent').read_text(), re.M)[1]
+         return '/dev/' + node
+ 
+-    def erase(self, name):
++    def discard(self, device):
+         self.shell.run('blockdev --setrw ' + self.disk)
+-        self.shell.run('blkdiscard ' + quote(self.device(name)))
++        self.shell.run('blkdiscard ' + quote(device))
+ 
+     def flash(self, name, path):
+         self.shell.run('blockdev --setrw ' + self.disk)

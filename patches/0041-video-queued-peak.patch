@@ -1,0 +1,202 @@
+From cd252f7aa293f1a3a2a25bb60074bdfd53615b3a Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:23:36 +0800
+Subject: [PATCH] video: size decoder clock demand from owned input slots
+
+A large sample can keep the clock budget high long after firmware
+returns that input. As in iris_scale_clocks, take the largest queued
+payload at each admission. Include the first input before its ledger
+reservation and use input ownership even when output arrived earlier.
+
+Exercise out-of-order returns, backpressure and reuse after drain.
+Replay sparse and alternating large inputs to check both OPP selection
+and the increase in target changes when samples alternate.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/Sm8750Video.cpp       |  2 +-
+ drivers/soc/video/VideoLoad.h           |  4 +-
+ drivers/soc/video/VideoSession.h        | 12 +++-
+ drivers/soc/video/tests/stream_host.cpp | 78 +++++++++++++++++++++++--
+ 4 files changed, 86 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/video/Sm8750Video.cpp b/drivers/soc/video/Sm8750Video.cpp
+index 94bd5e98..ad88d3fc 100644
+--- a/drivers/soc/video/Sm8750Video.cpp
++++ b/drivers/soc/video/Sm8750Video.cpp
+@@ -1196,7 +1196,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
+   int rc = 0;
+   if (!owner->tx.r.etb) {
+     if (!owner->tx.nativeInput(sid, bytes, size, token, !shown)) return -22;
+-    owner->tx.accountInput(d, size);
++    owner->tx.accountInput(d, 0, size);
+     const uint64_t inputUs = nowUs();
+     rc = owner->tx.transaction();
+     if (rc)
+diff --git a/drivers/soc/video/VideoLoad.h b/drivers/soc/video/VideoLoad.h
+index beca8247..ab2fc6e2 100644
+--- a/drivers/soc/video/VideoLoad.h
++++ b/drivers/soc/video/VideoLoad.h
+@@ -29,10 +29,10 @@ struct Demand {
+   bool decoder = false, measured = false;
+   uint32_t counted = 0;
+   uint64_t windowUs = 0;
+-  void queued(uint64_t nowUs, uint32_t bytes)
++  void queued(uint64_t nowUs, uint32_t largestQueued)
+   {
+-    if (bytes > maxInput) maxInput = bytes;
+     if (!decoder) return;
++    maxInput = largestQueued;
+     if (!counted) windowUs = nowUs;
+     ++counted;
+     if (nowUs - windowUs < kOneSecondUs) return;
+diff --git a/drivers/soc/video/VideoSession.h b/drivers/soc/video/VideoSession.h
+index b6cb8dbc..151e7f00 100644
+--- a/drivers/soc/video/VideoSession.h
++++ b/drivers/soc/video/VideoSession.h
+@@ -233,6 +233,7 @@ public:
+     return true;
+   }
+   stream::Ledger ledger;
++  uint32_t inputBytes[stream::Inputs] = {};
+   struct OutputFrame { uint64_t token = 0; unsigned index = 0; uint32_t bytes = 0; int zeroCopySlot = -1; };
+   OutputFrame outputs[stream::Credits] = {};
+   unsigned outputHead = 0, outputCount = 0;
+@@ -1098,10 +1099,15 @@ public:
+     return 0;
+   }
+   // iris_vb2.c:332-335, iris_vdec.c:448-466: scale once per admitted input, before sending it to firmware.
+-  void accountInput(vload::Demand &d, uint32_t size)
++  void accountInput(vload::Demand &d, unsigned index, uint32_t size)
+   {
+     const uint64_t cycles = d.cycles();
+-    d.queued(o.hw.nowUs(), size);
++    // iris_power.c:100-119 takes the maximum over queued source buffers. The first input precedes ledger.submit.
++    inputBytes[index] = size;
++    uint32_t largest = size;
++    for (unsigned i = 0; i < stream::Inputs; ++i)
++      if (ledger.inputOwned[i] && inputBytes[i] > largest) largest = inputBytes[i];
++    d.queued(o.hw.nowUs(), largest);
+     if (d.cycles() != cycles) (void)o.retune();
+   }
+   int streamSubmit(vload::Demand &d, const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
+@@ -1124,7 +1130,7 @@ public:
+     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
+     Buffer &b=*layout.find(Bitstream,unsigned(index));
+     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
+-    accountInput(d, size);
++    accountInput(d, unsigned(index), size);
+     memcpy(const_cast<uint8_t *>(layout.cpu) + b.off, bytes, size);
+     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
+     return buffer(b,false,size);
+diff --git a/drivers/soc/video/tests/stream_host.cpp b/drivers/soc/video/tests/stream_host.cpp
+index 34300116..a7841691 100644
+--- a/drivers/soc/video/tests/stream_host.cpp
++++ b/drivers/soc/video/tests/stream_host.cpp
+@@ -168,10 +168,10 @@ struct Fixture {
+   Peer peer;Layout layout;SelfTest<Peer> tx;vload::Demand demand;
+   uint32_t sid=0x56361234;
+   Fixture():tx(peer,layout) {CHECK(layout.init());layout.cpu=peer.arena.data();tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+-  void start(uint64_t token=0x100000001ull) {
++  void start(uint64_t token=0x100000001ull,const uint8_t *bytes=kAccessUnit,uint32_t size=sizeof kAccessUnit) {
+     demand.decoder=true;demand.fps=vload::kMaximumFps;
+-    CHECK(tx.nativeInput(sid,kAccessUnit,sizeof kAccessUnit,token));
+-    tx.accountInput(demand,sizeof kAccessUnit);
++    CHECK(tx.nativeInput(sid,bytes,size,token));
++    tx.accountInput(demand,0,size);
+     CHECK(tx.transaction()==0);
+     CHECK(tx.r.psc==1&&peer.opens==1&&peer.drains==0&&peer.decodeOrderProperties==1);
+   }
+@@ -544,7 +544,7 @@ static void demandTest(unsigned inputs,unsigned retries,unsigned peak,unsigned o
+   CHECK(d.counted==inputs-1&&f.tx.ledger.freeInput()<0);
+   const unsigned retunes=f.peer.retunes;
+   const uint32_t previousMax=d.maxInput;
+-  sample.resize(previousMax+1);
++  sample.resize(peak+1);
+   CHECK(f.tx.streamSubmit(d,nullptr,sample.size(),inputs)==-22&&d.counted==inputs-1);
+   for(unsigned i=0;i<retries;++i){
+     if(i+1==retries)f.peer.hw.clock=d.windowUs+vload::kOneSecondUs;
+@@ -569,6 +569,74 @@ static void demandTest(unsigned inputs,unsigned retries,unsigned peak,unsigned o
+   for(unsigned t=inputs-stream::Inputs;t<=inputs;++t){f.peer.output(t);f.pump();f.releaseAll();}
+   f.close();
+ }
++// Output delivery need not return the compressed input. Only EBD makes its size irrelevant.
++static void inputOwnershipTests() {
++  Fixture f;
++  auto &d=f.demand;
++  std::vector<uint8_t> large(1000000);
++  f.peer.autoEbd=false;
++  f.start(1,large.data(),large.size());f.pump();
++  CHECK(d.maxInput==large.size()&&f.tx.ledger.inputOwned[0]);
++  f.peer.output(1);f.pump();f.releaseAll();
++  const uint32_t small=sizeof kAccessUnit;
++  CHECK(f.tx.streamSubmit(d,kAccessUnit,small,2)==0&&d.maxInput==large.size());
++  const unsigned before=f.peer.retunes;
++  CHECK(f.tx.streamSubmit(d,kAccessUnit,small,3)==1&&d.counted==2);
++  f.peer.ebd(1);f.pump();
++  CHECK(f.tx.streamSubmit(d,large.data(),500000,3)==0&&d.maxInput==large.size());
++  f.peer.ebd(0);f.pump();
++  CHECK(d.maxInput==large.size()&&f.peer.retunes==before);
++  CHECK(f.tx.streamSubmit(d,kAccessUnit,small,4)==0&&d.maxInput==500000);
++  CHECK(f.peer.retunes==before+1&&f.peer.etbsAtRetune==3);
++  f.peer.ebd(1);f.pump();
++  CHECK(f.tx.streamSubmit(d,kAccessUnit,small,5)==0&&d.maxInput==small);
++  f.peer.ebd(0);f.peer.ebd(1);f.pump();
++  for(unsigned t=2;t<=5;++t){f.peer.output(t);f.pump();f.releaseAll();}
++  f.peer.autoEbd=true;
++  CHECK(f.tx.streamSubmit(d,large.data(),large.size(),6)==0&&d.maxInput==large.size());
++  f.peer.output(6);f.pump();f.releaseAll();f.drain();
++  CHECK(f.tx.streamSubmit(d,kAccessUnit,small,7)==0&&d.maxInput==small&&d.counted==7);
++  f.peer.output(7);f.pump();f.releaseAll();f.close();
++}
++
++// Small scripted HFI frames with a 4K60 budget. Count OPP decisions, not time at frequency.
++static void peakReplay(unsigned interval) {
++  Fixture f;
++  auto &d=f.demand;
++  d.mbpf=vload::mbpf(3840,2160);
++  f.start(1);f.pump();f.peer.output(1);f.pump();f.releaseAll();
++  for(unsigned t=2;t<=60;++t){
++    f.peer.hw.clock=d.windowUs+(t-1)*vload::kOneSecondUs/59;
++    CHECK(f.tx.streamSubmit(d,kAccessUnit,sizeof kAccessUnit,t)==0);
++    f.peer.output(t);f.pump();f.releaseAll();
++  }
++  CHECK(d.measured&&d.fps==60&&!d.counted);
++  vload::Demand other;
++  other.mbpf=d.mbpf;other.fps=60;
++  vload::Budget budget;
++  CHECK(budget.add(&d)&&budget.add(&other));
++  std::vector<uint8_t> large(1000000);
++  unsigned high=0,changes=0,prior=vload::oppFor(d.cycles());
++  const unsigned before=f.peer.retunes;
++  CHECK(prior==0);
++  for(unsigned i=0;i<60;++i){
++    f.peer.hw.clock+=vload::kOneSecondUs/60;
++    const bool big=interval&&i%interval==0;
++    const uint32_t size=big?large.size():sizeof kAccessUnit;
++    CHECK(f.tx.streamSubmit(d,big?large.data():kAccessUnit,size,61+i)==0);
++    const unsigned opp=vload::oppFor(d.cycles());
++    high+=opp!=0;
++    changes+=opp!=prior;
++    prior=opp;
++    CHECK(d.maxInput==size&&kVideoOpps[opp].coreMHz==(big?338u:240u));
++    CHECK(kVideoOpps[vload::oppFor(budget.cycles())].coreMHz==(big?420u:240u));
++    f.peer.output(61+i);f.pump();f.releaseAll();
++  }
++  CHECK(f.peer.etbs==120&&f.tx.r.decoded==120&&f.tx.ledger.inputsEmpty()&&!f.tx.ledger.pending);
++  CHECK(f.peer.retunes==before+changes);
++  std::printf("Decoder peak interval=%u above240=%u/60 changes=%u decoded=%u\n",interval,high,changes,f.tx.r.decoded);
++  f.close();
++}
+ static void creditDemandTests() {
+   Fixture f;f.start(1);f.pump();
+   for(unsigned t=2;t<=stream::Credits;++t){CHECK(f.tx.streamSubmit(f.demand,kAccessUnit,sizeof kAccessUnit,t)==0);f.pump();}
+@@ -750,6 +818,8 @@ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTest
+   // At 60 inputs the bitstream size puts VSP just below 240 MHz. At 120 the picture rate drives VPP.
+   demandTest(60,0,950000,45);demandTest(60,2,950000,45);
+   demandTest(120,0,1024,30);demandTest(120,8,1024,30);
++  inputOwnershipTests();
++  for(unsigned interval:{0u,60u,15u,2u,1u})peakReplay(interval);
+   creditDemandTests();
+   firstTimeoutObservationTests();passiveHardwareTests();
+   ancillaryPictureTests();

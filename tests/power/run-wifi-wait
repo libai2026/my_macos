@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+src=userland/wifi-services/sm8750-wifi-supplicant
+# Keep the production wait, LINK transitions and exit paths. Omit profile handling
+# and other message handlers so no Apple framework or network is needed.
+python3 - "$src/sm8750-wifi-supplicant.c" "$out/run.inc" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+if 'SO_RCVTIMEO' in source:
+    raise ValueError('fixed receive timeout still installed')
+
+def part(start, end):
+    if source.count(start) != 1:
+        raise ValueError('missing or ambiguous marker: ' + start)
+    i = source.index(start)
+    return source[i:source.index(end, i)]
+
+code = (part('struct handshake {', '// Sends one message') +
+        part('static bool link_arms_handshake(', 'static int run(') +
+        'static int replay(bool once) {\n' +
+        part('  struct handshake h = {0};\n  struct sae_ctx sae', '  bool menu_profile_valid') +
+        part('  uint32_t menu_profile_generation = 0;', '  uint32_t nopmk_generation').split('\n', 1)[1] +
+        part('  uint32_t nopmk_generation = 0;', '    if (hd.type == SM8750_WIFI_8021X_PROFILE').split('\n', 1)[1] +
+        '    ' + part('if (hd.type == SM8750_WIFI_8021X_LINK &&', '            bool cred_ok = false;') +
+        part('          }\n        } else {\n          associated_at_ms = 0;', '    } else if (hd.type == SM8750_WIFI_8021X_PMK') +
+        '    }\n    assert(!sae_pmk_ready && !sae_pmk_generation);\n' +
+        part('    wipe(msg, sizeof msg);\n  }\n  sae_ctx_wipe', '// -----'))
+Path(sys.argv[2]).write_text(code)
+PY
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$out" -I"$src" "$here/wifi-wait.c" -o "$out/replay"
+"$out/replay"

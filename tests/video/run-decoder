@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+video=drivers/soc/video
+# Keep the worker's choice of deadline, wait and both outcomes together.
+python3 - "$video/vt/Sm8750VideoVTHost.cpp" > "$out/wait.inc" <<'PY'
+from pathlib import Path
+import sys
+_, worker = Path(sys.argv[1]).read_text().split('void worker(void *arg,wait_result_t){')
+_, wait = worker.split('    // Block until decoder IRQ,')
+body, _ = wait.split('\n  }\n  // Cancellation suppresses success')
+print(body[body.index('    const uint64_t nativeDeadlineUs='):])
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$out" -I"$video" "$here/decoder-wait.cpp" -o "$out/decoder"
+"$out/decoder"

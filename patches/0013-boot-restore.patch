@@ -1,4 +1,4 @@
-From b4fc93a8c09157e0d8340b4723602665ea5bd0a3 Mon Sep 17 00:00:00 2001
+From 0469ff1708fa2ad410f7ef0ade2944836ac53a6a Mon Sep 17 00:00:00 2001
 From: libai2026 <230111213+libai2026@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 22:13:23 +0800
 Subject: [PATCH] installer: attempt boot_a recovery even if ESP restoration
@@ -13,10 +13,10 @@ Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
  2 files changed, 32 insertions(+), 3 deletions(-)
 
 diff --git a/tests/installer/test_tablet.py b/tests/installer/test_tablet.py
-index a7a293ba..6f98992f 100644
+index a5a65f82..a8034770 100644
 --- a/tests/installer/test_tablet.py
 +++ b/tests/installer/test_tablet.py
-@@ -1213,6 +1213,32 @@ def collapse(items):
+@@ -1255,6 +1255,32 @@ def collapse(items):
      return out
  
  
@@ -50,10 +50,10 @@ index a7a293ba..6f98992f 100644
      def test_raw_fill_and_dont_care_are_written_and_read_back(self):
          with tempfile.TemporaryDirectory() as directory:
 diff --git a/tools/installer/tablet.py b/tools/installer/tablet.py
-index 464e7c57..dd6d3dd5 100644
+index 6ab7cadc..ec189637 100644
 --- a/tools/installer/tablet.py
 +++ b/tools/installer/tablet.py
-@@ -855,9 +855,12 @@ class TabletInstaller(main.Installer):
+@@ -908,9 +908,12 @@ class TabletInstaller(main.Installer):
          try:
              self.fb.flash('boot_a', sealed)
          except (ValueError, OSError):

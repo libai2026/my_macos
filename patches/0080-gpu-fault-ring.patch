@@ -1,0 +1,267 @@
+From 97f4c928fe565dc997e2094dded82fb2d189da36 Mon Sep 17 00:00:00 2001
+From: stmtc233 <69023595+stmtc233@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:51:29 +0800
+Subject: [PATCH] gpu: log the ring and IRQ fences on SMMU faults
+
+The owner lookup cannot identify work behind an out-of-range access.
+Keep the software ring selected for the existing IRQ fence reads and
+print all three values on the same line as the fault address. Do not
+substitute later readings when the fault worker runs.
+
+Related to #802.
+
+Co-Authored-By: GPT-6 <noreply@openai.com>
+---
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Smmu.cpp  | 21 ++++++------
+ .../soc/gpu/Sm8750Gpu/adreno830/A830Smmu.h    | 24 +++++++-------
+ .../Sm8750Gpu/adreno830/Adreno830Start.cpp    | 16 +++++----
+ .../Sm8750Gpu/adreno830/tests/A830SmmuModel.h | 10 ++++--
+ .../adreno830/tests/test_a830smmu.cpp         | 33 ++++++++++++++++---
+ 5 files changed, 67 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.cpp
+index af6b502d..6cc519af 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.cpp
+@@ -637,16 +637,14 @@ bool A830Smmu::pushFault(const A830SmmuFault &fault)
+         }
+     }
+ }
+-void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued)
++void A830Smmu::recordFault(Bank &b,uint32_t fsr,A830SmmuFault &fault)
+ {
+     const uint32_t off=cbOffset(b.cb);
+-    A830SmmuFault fault{};
+     uint32_t far_lo=0,far_hi=0,frsynra=0;
+     (void)read32(off+A830_SMMU_CB_FAR,&far_lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&far_hi);
+     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
+     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
+-    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
+-    fault.sampled=sampled;fault.completed=completed;fault.issued=issued;
++    fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;
+     (void)pushFault(fault);
+     /* Written back to clear; a stalled transaction (stall mode only) is terminated. */
+     (void)write32(off+A830_SMMU_CB_FSR,fsr);
+@@ -676,11 +674,10 @@ void A830Smmu::contextIrq(void *context)
+     Bank *b=static_cast<Bank *>(context);
+     if(!b || !b->owner)return;
+     A830Smmu *s=b->owner;
+-    /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
+-     * few microseconds since the fault. */
+-    uint32_t completed=0,issued=0;
+-    const bool sampled=s->config_.platform.fences!=nullptr;
+-    if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&completed,&issued);
++    /* Sample before any register read. The GMU has no job on the GPU rings. */
++    A830SmmuFault fault{};
++    if(b->cb==s->config_.cb_gpu && s->config_.platform.fences)
++        fault.sampled=s->config_.platform.fences(s->config_.platform.cookie,fault);
+     const uint32_t off=s->cbOffset(b->cb);
+     __atomic_fetch_add(&b->irqs,uint64_t(1),__ATOMIC_RELAXED);
+     uint32_t fsr=0;
+@@ -689,7 +686,7 @@ void A830Smmu::contextIrq(void *context)
+         /* A value from before this driver enabled the bank: cleared, neither recorded nor counted. */
+         (void)s->write32(off+A830_SMMU_CB_FSR,fsr);(void)s->barrier();
+     } else {
+-        s->recordFault(*b,fsr,false,sampled,completed,issued);
++        s->recordFault(*b,fsr,fault);
+         if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
+     }
+     uint32_t again=0;
+@@ -726,7 +723,9 @@ void A830Smmu::poll()
+         uint32_t fsr=0;
+         if(read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))continue;
+         if(__atomic_load_n(&b.enabled,__ATOMIC_ACQUIRE)) {
+-            recordFault(b,fsr,true);
++            A830SmmuFault fault{};
++            fault.polled=true;
++            recordFault(b,fsr,fault);
+             if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
+         } else {(void)write32(off+A830_SMMU_CB_FSR,fsr);(void)barrier();}
+     }
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.h
+index 1bcecbca..58e39179 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Smmu.h
+@@ -63,14 +63,12 @@ struct A830SmmuFault {
+     uint8_t cb;
+     uint8_t polled;                   /* 1: found by poll(), not by the interrupt */
+     uint8_t sampled;                  /* 1: the interrupt read the ring's fences below before anything else (platform.fences) */
+-    uint32_t completed,issued;        /* the completed fence and the last one issued then: the jobs in flight at the fault (M14 P0) */
++    uint8_t ring;                     /* software ring selected at IRQ entry */
++    uint32_t completed,issued;        /* separate reads, not proof of which job faulted */
+ };
+ enum : unsigned {A830SmmuFaultRing=32};
+-/* One fault in a log line (the bottom half's sink, the first A830SmmuFaultLines of a boot of the GPU's bank and of the others', adreno830_status_diag_lines:
+- * nothing in a log counts CB2's faults, so whether it has harmless ones is unknown and they must not use up the lines): the pf counts of the meter line
+- * cannot tell a high address word lost from a mapping past its window or a page never mapped, FAR does, and without it a fault past 4 GiB would take
+- * another boot. "gpu fault cb<n> far 0x<far> fsr 0x<fsr> syn 0x<fsynr0> 0x<fsynr1> sid 0x<sid>", at most 90 characters. */
+-enum : unsigned {A830SmmuFaultLines=8,A830SmmuFaultLineBytes=92};
++/* First faults of a boot. Sm8750Gpu.cpp RingBytes includes the "gpu " prefix and the terminator. */
++enum : unsigned {A830SmmuFaultLines=8,A830SmmuFaultLineBytes=160};
+ static inline void A830SmmuFaultLine(char *line,const A830SmmuFault &fault)
+ {
+     unsigned at=0;
+@@ -93,6 +91,11 @@ static inline void A830SmmuFaultLine(char *line,const A830SmmuFault &fault)
+     text(" fsr");hex(fault.fsr);
+     text(" syn");hex(fault.fsynr0);hex(fault.fsynr1);
+     text(" sid");hex(fault.sid);
++    if(fault.sampled) {
++        text(" ring");hex(fault.ring);
++        text(" completed");hex(fault.completed);
++        text(" issued");hex(fault.issued);
++    }
+     line[at]=0;
+ }
+ /* Steps of 4.5.3/4.5.4 the failure record and the status page use. */
+@@ -125,9 +128,8 @@ struct A830SmmuPlatform {
+     void (*fault_notify)(void *cookie);
+     /* CP_SMMU_APERTURE_ID for a bank (Sm8750ScmSetGpuSmmuAperture); x0 out. Null: grantAperture records "not run". */
+     int (*aperture)(void *cookie,uint32_t context_bank,int64_t *x0);
+-    /* Optional (M14 P0): the ring's completed fence (memptrs + 4) and the last fence issued, read lock-free at the top of contextIrq,
+-     * so the bottom half can name the jobs that were in flight at the fault. Interrupt context: loads only. Null: faults carry none. */
+-    void (*fences)(void *cookie,uint32_t *completed,uint32_t *issued);
++    /* Optional GPU bank sample at IRQ entry. Loads only. False until the ring is attached. */
++    bool (*fences)(void *cookie,A830SmmuFault &fault);
+ };
+ struct A830SmmuConfig {
+     const ArmSmmu4KIo *io;            /* the whole 0x40000-byte window */
+@@ -195,7 +197,7 @@ private:
+     int streamIndex(const A830SmmuStream &stream) const;
+     IOReturn tlbSyncAt(uint32_t cb_offset);
+     IOReturn stopBank(unsigned cb);
+-    void recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled=false,uint32_t completed=0,uint32_t issued=0);
++    void recordFault(Bank &bank,uint32_t fsr,A830SmmuFault &fault);
+     bool pushFault(const A830SmmuFault &fault);
+     void noteSticky(unsigned cb,uint32_t fsr);
+     void stormGuard(Bank &bank,bool progress);
+@@ -264,7 +266,7 @@ public:
+     /* 4.12.3 (context = the Bank): FSR & 0xC00001FE == 0 returns; a bank not yet enabled only writes FSR back; otherwise FAR,
+      * FSYNR0/1, the SID from CBFRSYNRA go to the fault ring, FSR is written back, RESUME = 1 if FSR.SS, smmu_faults += 1 and the
+      * platform's fault_notify runs. 64 handlings in a row without progress clear SCTLR.CFIE, disable the SPI, set irq_off. Before
+-     * any register read it takes the ring's fences (platform.fences, when bound) for the fault record (sampled). */
++     * any register read on the GPU bank it asks platform.fences, when bound, for an IRQ sample. */
+     static void contextIrq(void *context);
+     /* 4.12.3 (context = the A830Smmu; written, not attached in the first version): records sGFSR/sGFSYNR0-2/sGFAR, writes
+      * back. */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+index 37372ea2..fb7f275c 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp
+@@ -785,13 +785,15 @@ int smmuAperture(void *,uint32_t bank,int64_t *x0)
+     if(x0)*x0=result.x0;
+     return status==Sm8750ScmOk?0:int(status);
+ }
+-/* The jobs in flight at a context fault, for its top half (M14 P0): the completed and the last fence of the ring the CP runs (0 and 0
+- * before S4 bound them: nothing in flight). */
+-void smmuFences(void *,uint32_t *completed,uint32_t *issued)
+-{
+-    const NativeAdrenoRing &ring=g830.rings[g830.rings.current()];
+-    *completed=ring.attached()?ring.completed():0;
+-    *issued=ring.lastSubmitted();
++/* The SMMU interrupt is wired before the rings are attached. */
++bool smmuFences(void *,A830SmmuFault &fault)
++{
++    fault.ring=uint8_t(g830.rings.current());
++    const NativeAdrenoRing &ring=g830.rings[fault.ring];
++    if(!ring.attached())return false;
++    fault.completed=ring.completed();
++    fault.issued=ring.lastSubmitted();
++    return true;
+ }
+ /* The SMMU fault bottom half (ARCHITECTURE 4.12.3). The first faults of a boot get a line with the syndrome: FSYNR0/1 say read or write and
+  * which GPU client, the SID which stream. */
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830SmmuModel.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830SmmuModel.h
+index b47fa7f9..6eb50a9c 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830SmmuModel.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/A830SmmuModel.h
+@@ -171,13 +171,17 @@ struct A830SmmuHostPlatform {
+     }
+     static void notify(void *cookie) {++static_cast<A830SmmuHostPlatform *>(cookie)->notifies;}
+     /* The ring's fences a context fault's top half reads (M14 P0): bound when fenced is set, counted per read. */
+-    bool fenced=false;
++    bool fenced=false,attached=true;
++    uint8_t ring=0;
+     uint32_t completed=0,issued=0;
+     unsigned fence_reads=0;
+-    static void fences(void *cookie,uint32_t *completed,uint32_t *issued)
++    static bool fences(void *cookie,A830SmmuFault &fault)
+     {
+         auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
+-        ++p->fence_reads;*completed=p->completed;*issued=p->issued;
++        ++p->fence_reads;
++        if(!p->attached)return false;
++        fault.ring=p->ring;fault.completed=p->completed;fault.issued=p->issued;
++        return true;
+     }
+     static int aperture(void *cookie,uint32_t cb,int64_t *x0)
+     {
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830smmu.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830smmu.cpp
+index 552387db..f26c15b4 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830smmu.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830smmu.cpp
+@@ -153,7 +153,7 @@ static void faultAndReleaseCases()
+ {
+     Adreno830Status status{};
+     A830SmmuHostPlatform host;
+-    host.fenced=true;host.completed=7;host.issued=9;
++    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;
+     model.boot(31);
+     A830Smmu smmu;
+     CHECK(smmu.init(A830SmmuBoardConfig(model,host,&status))==0 && smmu.survey(nullptr)==0);
+@@ -173,12 +173,33 @@ static void faultAndReleaseCases()
+ 
+     model.fault(0,0x2,0x123456000,1);
+     CHECK(host.fire(710)==1 && status.smmu_faults==1 && host.notifies==1);
++    host.ring=0;host.completed=host.issued=0;   /* another ring by the time the worker drains */
+     std::vector<A830SmmuFault> seen;
+     CHECK(smmu.drainFaults(fault,&seen)==1 && seen.size()==1 && smmu.drainFaults(fault,&seen)==0);
+     CHECK(seen[0].far==0x123456000 && (seen[0].fsr&2) && seen[0].cb==0 && seen[0].sid==1 && !seen[0].polled);
+     CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9);
+     char line[A830SmmuFaultLineBytes];
+-    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0});
++    A830SmmuFaultLine(line,seen[0]);
++    CHECK(std::strstr(line," ring 0x2 completed 0x7 issued 0x9"));
++
++    model.fault(0,0x2,0x1000,0);
++    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
++    A830SmmuFaultLine(line,seen.back());
++    CHECK(std::strstr(line," ring 0x0 completed 0x0 issued 0x0"));
++    host.attached=false;
++    model.fault(0,0x2,0x1000,0);
++    CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
++    A830SmmuFaultLine(line,seen.back());
++    CHECK(!seen.back().sampled && !std::strstr(line," ring"));
++    host.attached=true;
++    model.fault(2,0x2,0x1000,5);
++    CHECK(host.fire(712)==1 && smmu.drainFaults(fault,&seen)==1 && host.fence_reads==3);
++    CHECK(!seen.back().sampled);
++
++    A830SmmuFaultLine(line,{UINT64_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT16_MAX,255,0,1,255,UINT32_MAX,UINT32_MAX});
++    CHECK(!std::strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff"
++        " ring 0xff completed 0xffffffff issued 0xffffffff"));
++    A830SmmuFaultLine(line,{0x123456000,0x40000402,0x11,0,1,0,0,0,0,0,0});
+     CHECK(!std::strcmp(line,"gpu fault cb0 far 0x123456000 fsr 0x40000402 syn 0x11 0x0 sid 0x1"));
+ 
+     /* The VM's transactions clear EPD1: still the same context. */
+@@ -211,6 +232,10 @@ static void stormAndPollCases()
+     A830SmmuReadback rb;
+     CHECK(smmu.programContext(0,image,0x303,0,&rb)==kIOReturnSuccess && !rb.mismatch && rb.sctlr==kSctlrRead && rb.tcr2==0x38071);
+     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
++    model.fault(0,0x2,0x1000,0);
++    CHECK(host.fire(710)==1);
++    std::vector<A830SmmuFault> seen;
++    CHECK(smmu.drainFaults(fault,&seen)==1 && !seen.back().sampled);
+     /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
+     CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
+     for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
+@@ -223,9 +248,7 @@ static void stormAndPollCases()
+     const uint32_t before=status.smmu_faults;
+     smmu.poll();
+     CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
+-    std::vector<A830SmmuFault> seen;
+-    smmu.drainFaults(fault,&seen);
+-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
++    CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && seen.back().far==0x2000 && !seen.back().sampled);
+     CHECK(smmu.restoreIrqs()==1 && host.lines[0].enabled && !(status.irq_off&A830SmmuIrqOffGpu) && host.enables==1);
+     CHECK(model.at(A830SmmuModel::cb(0))&A830_SMMU_SCTLR_CFIE);
+     /* No SPI interface: nothing wired, both banks polled. */

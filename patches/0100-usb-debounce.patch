@@ -1,0 +1,109 @@
+From 39e3ebbd451eb6cc98bb8e622716a70571cfd0a8 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:33:05 +0000
+Subject: [PATCH] kernel: an empty USB-C port no longer wakes the tablet
+
+With nothing plugged in the tablet could wake about ten seconds after it went
+to sleep, at the first look at the port (#1117). A port with nothing in it
+searches for a partner in both roles by turns, and its attached bit comes and
+goes with them. The kernel took "attached, and we supply" followed by "not
+attached" for a dock that was pulled.
+
+The same status byte has the answer: a partner that is there has passed the
+CC debounce, and power flows only with VBUS up. Only a port with all three
+bits takes or gives power now. A charger reads 0x29, a dock we supply 0x69,
+and an empty port none of the combinations.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ ...-when-the-USB-C-port-s-power-changes.patch | 23 ++++++++++++-------
+ tests/kernel/test_pm_wake_and_cancel.c        |  8 +++----
+ 2 files changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+index e70b7752..9607c0a5 100644
+--- a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
++++ b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+@@ -9,6 +9,11 @@ attach or detach and polled four times a second. It now wakes when power
+ starts to come in, or stops going out to a dock, and is read when the loop
+ runs anyway to feed the watchdog, every 10 s.
+ 
++Power flows when a partner is attached, has passed the CC debounce and VBUS
++is up. None of the port's bits says so alone: with nothing plugged in the
++port searches for a partner in both roles, and its attached bit comes and
++goes with them.
++
+ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+ 
+ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
+@@ -48,14 +53,15 @@ index d21df81..784d81a 100644
+  #define SM8750_WAKE_TIMER        6   /* sm8750-sleep-max */
+  #define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
+ diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+-index 72f6039..8b27322 100644
++index 72f6039..28954aa 100644
+ --- a/osfmk/arm64/sm8750_pm_policy.h
+ +++ b/osfmk/arm64/sm8750_pm_policy.h
+-@@ -117,17 +117,31 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
++@@ -117,17 +117,33 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+  #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
+  #define SM8750_PON_RESIN         0x40    /* volume-down */
+  #define SM8750_TLMM_RAW_STATUS   0x10    /* INTR_CFG: edges latched into INTR_STATUS */
+ +#define SM8750_TYPEC_ATTACHED    0x01    /* the charger PMIC's TYPE_C_MISC_STATUS */
+++#define SM8750_TYPEC_DEBOUNCED   0x08    /* TCCDEBOUNCE_DONE (Qualcomm's smb5-reg.h): the partner stayed */
+ +#define SM8750_TYPEC_VBUS        0x20
+ +#define SM8750_TYPEC_SOURCE      0x40    /* the port's role: it supplies the partner */
+  
+@@ -76,16 +82,17 @@ index 72f6039..8b27322 100644
+ +static inline void
+ +sm8750_pm_wake_usb(struct sm8750_pm_wake *b, uint8_t typec_misc)
+ +{
+-+	/* A port with nothing in it changes its role all the time: the other bits are of an attached partner. */
+-+	const bool attached = (typec_misc & SM8750_TYPEC_ATTACHED) != 0, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
+-+	b->power_in = attached && !source && (typec_misc & SM8750_TYPEC_VBUS) != 0;
+-+	b->power_out = attached && source;
+++	/* A port with nothing in it looks for a partner by turns: its role and its attached bit come and go. */
+++	const uint8_t partner = SM8750_TYPEC_ATTACHED | SM8750_TYPEC_DEBOUNCED | SM8750_TYPEC_VBUS;
+++	const bool powered = (typec_misc & partner) == partner, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
+++	b->power_in = powered && !source;
+++	b->power_out = powered && source;
+ +}
+ +
+  static inline void
+  sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+      bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+-@@ -137,7 +151,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
++@@ -137,7 +153,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+  	b->pon_known = pon_ok;
+  	b->power_down = pon_ok && (pon & SM8750_PON_KPDPWR) != 0;
+  	b->volume_down = pon_ok && (pon & SM8750_PON_RESIN) != 0;
+@@ -94,7 +101,7 @@ index 72f6039..8b27322 100644
+  	if (!pon_present) {
+  		b->src &= ~(uint32_t)(SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN);
+  	}
+-@@ -192,8 +206,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
++@@ -192,8 +208,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
+  	if ((b->src & SM8750_SRC_KEYBOARD) && (kbd_status & 1)) {
+  		return SM8750_PM_WAKE_KEYBOARD;
+  	}
+diff --git a/tests/kernel/test_pm_wake_and_cancel.c b/tests/kernel/test_pm_wake_and_cancel.c
+index 294bd0ce..545688f3 100644
+--- a/tests/kernel/test_pm_wake_and_cancel.c
++++ b/tests/kernel/test_pm_wake_and_cancel.c
+@@ -114,11 +114,11 @@ test_usb_power_wake(void)
+ 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, false, 0u);
+ 	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
+ 
+-	/* A port with nothing in it goes from one role to the other: that is no power. */
+-	static const uint8_t open_port[] = { 0x60u, 0x20u, 0x40u, 0x00u };
++	/* A port with nothing in it takes one role after the other, some with the attached bit for a moment: that is no power. */
++	static const uint8_t open_port[] = { 0x41u, 0x01u, 0x60u, 0x20u, 0x21u, 0x40u, 0x61u, 0x00u };
+ 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 0u, false, 0u, true, open_port[0]);
+-	for (unsigned i = 0; i < 8; i++) {
+-		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, open_port[i % 4]) == 0);
++	for (unsigned i = 0; i < 16; i++) {
++		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, open_port[i % 8]) == 0);
+ 	}
+ 	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+ }

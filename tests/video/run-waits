@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../upstream"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+video=drivers/soc/video
+python3 "$video/video-pin.py" boards/erhai/board.toml pins/vendor-firmware.lock.toml "$out/ErhaiVideoBoard.h"
+flags=(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$out" -I"$video" -I"$video/vt")
+mkdir -p "$out"/{IOKit,kern,pexpert}
+for header in IOKit/{IOLib,IOService,IOUserClient,IOMemoryDescriptor}.h kern/{task,thread,clock}.h pexpert/pexpert.h; do
+    echo '#include "EncHostFixture.h"' > "$out/$header"
+done
+c++ -std=c++17 "${flags[@]}" -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread \
+    -I"$video/tests" -Idrivers/soc/gpu -Idrivers/common/log "$here/encoder-wait.cpp" -o "$out/reply"
+"$out/reply"
+
+# Reuse the same CommonCrypto shim as the pinned bring-up suite.
+python3 - "$video" "$out" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+video, out = map(Path, sys.argv[1:])
+tests = tomllib.loads(Path("tests/host-tests.toml").read_text())["test"]
+run, = (t["run"] for t in tests if t["name"] == "video-bringup")
+shim = run.split('cat > "$OUT/shim/CommonCrypto/CommonDigest.h" << \'EOF\'\n')[1].split("\nEOF\n")[0]
+(out / "CommonCrypto").mkdir()
+(out / "CommonCrypto/CommonDigest.h").write_text(shim + "\n")
+source = (video / "Sm8750Video.cpp").read_text()
+def section(first, following):
+    start = source.index(first)
+    return source[start:source.index(following, start)]
+(out / "service.inc").write_text(
+    section("bool gSystemSleeping;", "bool gPmJoined;") +
+    section("int bringUp(Lease &lease,", "int coreError()") +
+    section("static int suspendCore(", 'extern "C" bool sm8750_video_native_layout') +
+    section("IOReturn Sm8750Video::setPowerState(", "void Sm8750Video::thread("))
+PY
+cc "${flags[@]}" -Idrivers/common/mdt -c drivers/common/mdt/QcomMdt.c -o "$out/mdt.o"
+c++ -std=c++20 "${flags[@]}" -Idrivers/common/{mdt,scm,include,rpmh} \
+    "$here/resident.cpp" "$out/mdt.o" -lcrypto -o "$out/resident"
+"$out/resident"

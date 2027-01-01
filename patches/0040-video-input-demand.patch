@@ -1,0 +1,284 @@
+From 338421679fe30266ce4e1d33b71cd6a0fa38c46b Mon Sep 17 00:00:00 2001
+From: libai2026 <230111213+libai2026@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 10:46:31 +0800
+Subject: [PATCH] video: count decoder inputs only after admission
+
+The VT worker keeps a compressed frame queued when the decoder has no
+input slot or picture credit. Counting each attempt before streamSubmit
+then inflates the measured rate and can change the clock or exclude a
+second session without the firmware receiving any additional work.
+
+Account a validated first input and each subsequent reservation before
+dispatch. Preserve the existing shared clock calculation. Exercise both
+forms of backpressure and compare rate, OPP and admission with unblocked
+inputs at the same window boundary.
+
+Co-Authored-By: OpenAI Codex (GPT-6) <noreply@openai.com>
+---
+ drivers/soc/video/Sm8750Video.cpp        |  6 +-
+ drivers/soc/video/VideoSession.h         | 11 ++-
+ drivers/soc/video/tests/session_host.cpp |  7 +-
+ drivers/soc/video/tests/stream_host.cpp  | 93 +++++++++++++++++++++---
+ 4 files changed, 98 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/soc/video/Sm8750Video.cpp b/drivers/soc/video/Sm8750Video.cpp
+index 37e3bb9a..94bd5e98 100644
+--- a/drivers/soc/video/Sm8750Video.cpp
++++ b/drivers/soc/video/Sm8750Video.cpp
+@@ -1193,12 +1193,10 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
+   NativeOwner *owner = decoder(sid);
+   if (!owner || !owner->prepared || owner->error || size > owner->lease.layout.inputBytes()) return -22;
+   auto &d = owner->lease.demand;
+-  const uint64_t cycles = d.cycles();
+-  d.queued(nowUs(), size);
+-  if (d.cycles() != cycles) (void)gBringup.retune();
+   int rc = 0;
+   if (!owner->tx.r.etb) {
+     if (!owner->tx.nativeInput(sid, bytes, size, token, !shown)) return -22;
++    owner->tx.accountInput(d, size);
+     const uint64_t inputUs = nowUs();
+     rc = owner->tx.transaction();
+     if (rc)
+@@ -1207,7 +1205,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
+     if (!rc) gSessions.start(sid);
+     if (rc) { owner->error = rc; nativeSnapshot(*owner, false); }
+   } else {
+-    rc = owner->tx.streamSubmit(bytes, size, token, !shown);
++    rc = owner->tx.streamSubmit(d, bytes, size, token, !shown);
+   }
+   return rc;
+ }
+diff --git a/drivers/soc/video/VideoSession.h b/drivers/soc/video/VideoSession.h
+index 26703ca7..b6cb8dbc 100644
+--- a/drivers/soc/video/VideoSession.h
++++ b/drivers/soc/video/VideoSession.h
+@@ -12,6 +12,7 @@
+ #include "VideoBuffers.h"
+ #include "VideoFixture.h"
+ #include "VideoStreamState.h"
++#include "VideoLoad.h"
+ #include "VideoDiagnostics.h"
+ namespace sm8750video
+ {
+@@ -1096,7 +1097,14 @@ public:
+               unsigned(r.drainAck), unsigned(r.last), psc.n);
+     return 0;
+   }
+-  int streamSubmit(const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
++  // iris_vb2.c:332-335, iris_vdec.c:448-466: scale once per admitted input, before sending it to firmware.
++  void accountInput(vload::Demand &d, uint32_t size)
++  {
++    const uint64_t cycles = d.cycles();
++    d.queued(o.hw.nowUs(), size);
++    if (d.cycles() != cycles) (void)o.retune();
++  }
++  int streamSubmit(vload::Demand &d, const uint8_t *bytes, uint32_t size, uint64_t t, bool expectNoShow = false) {
+     if (!streaming || !rawStarted || cleanup || r.error || !bytes || !size || size > layout.inputBytes()) return -22;
+     if (ledger.paused) {
+       const uint32_t cause=Drain;
+@@ -1116,6 +1124,7 @@ public:
+     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
+     Buffer &b=*layout.find(Bitstream,unsigned(index));
+     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
++    accountInput(d, size);
+     memcpy(const_cast<uint8_t *>(layout.cpu) + b.off, bytes, size);
+     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
+     return buffer(b,false,size);
+diff --git a/drivers/soc/video/tests/session_host.cpp b/drivers/soc/video/tests/session_host.cpp
+index 1397ea91..87f40188 100644
+--- a/drivers/soc/video/tests/session_host.cpp
++++ b/drivers/soc/video/tests/session_host.cpp
+@@ -72,6 +72,7 @@ struct TestOps {
+   uint32_t rd(uint64_t pa) { return pa == kIris + kWrapperIntrStatus ? (watchdog ? 8 : 0) : (fault && (pa & 4095) == vsmmu::kFsr ? 2 : 0); }
+ };
+ struct Peer {
++  void retune() {}
+   TestHw hw;
+   TestOps ops;
+   vsmmu::Plan plan;
+@@ -898,7 +899,8 @@ static void zeroCopySessionRoutingTests() {
+   CHECK(tx.pump() == 0 && tx.drainStatus() == 1);
+   CHECK(tx.requeueRaw(0, zcIova, 3) == 0); // drainAck && last skips buffer() while leaving extIova set until Resume clears it
+   p.expectedToken = 400;
+-  CHECK(tx.streamSubmit(kAccessUnit, sizeof kAccessUnit, 400) == 0);
++  vload::Demand demand;
++  CHECK(tx.streamSubmit(demand, kAccessUnit, sizeof kAccessUnit, 400) == 0);
+   for (unsigned i = 0; i < tx.rawQueueCount(); ++i) {
+     const auto *br = layout.find(Raw, i);
+     CHECK(br->queued && br->extIova == 0 && br->extSlot == -1 && br->iova() == kArenaBase + br->off);
+@@ -965,7 +967,8 @@ static void directZeroWarmupTests() {
+   CHECK(tx.pump() == 0 && tx.drainStatus() == 1);
+   CHECK(tx.requeueRaw(0, zcIova2, 2) == 0);
+   p.expectedToken = 500;
+-  CHECK(tx.streamSubmit(kAccessUnit, sizeof kAccessUnit, 500) == 0);
++  vload::Demand demand;
++  CHECK(tx.streamSubmit(demand, kAccessUnit, sizeof kAccessUnit, 500) == 0);
+   CHECK(!b0->queued && b0->extIova == 0 && b0->extSlot == -1 && tx.findFreeRaw() == 0);
+   CHECK(tx.requeueRaw(0, zcIova1, 3) == 0 && b0->queued && b0->iova() == zcIova1 && b0->extSlot == 3);
+   CHECK(tx.pump() == 0 && tx.ledger.inputsEmpty());
+diff --git a/drivers/soc/video/tests/stream_host.cpp b/drivers/soc/video/tests/stream_host.cpp
+index a51c2a2c..34300116 100644
+--- a/drivers/soc/video/tests/stream_host.cpp
++++ b/drivers/soc/video/tests/stream_host.cpp
+@@ -44,6 +44,8 @@ struct Registers {
+ };
+ using Words=std::vector<uint32_t>;
+ struct Peer {
++  unsigned retunes=0,etbsAtRetune=0;
++  void retune() {++retunes;etbsAtRetune=etbs;}
+   Hardware hw;Registers ops;vsmmu::Plan plan;hfi::Mem mem;hfi::Ids ids;
+   uint32_t tx[hfi::kBufferWords]={},rx[hfi::kBufferWords]={};
+   struct {volatile uint8_t *arena=nullptr;} dma;
+@@ -163,10 +165,16 @@ struct Peer {
+   }
+ };
+ struct Fixture {
+-  Peer peer;Layout layout;SelfTest<Peer> tx;
++  Peer peer;Layout layout;SelfTest<Peer> tx;vload::Demand demand;
+   uint32_t sid=0x56361234;
+   Fixture():tx(peer,layout) {CHECK(layout.init());layout.cpu=peer.arena.data();tx.streaming=true;tx.checkGolden=false;tx.expectedPoc=0;tx.expectedProfile=2;tx.expectedLevel=4;tx.psc.poc=0;tx.psc.profile=2;tx.psc.level=4;}
+-  void start(uint64_t token=0x100000001ull) {CHECK(tx.nativeInput(sid,kAccessUnit,sizeof kAccessUnit,token));CHECK(tx.transaction()==0);CHECK(tx.r.psc==1&&peer.opens==1&&peer.drains==0&&peer.decodeOrderProperties==1);}
++  void start(uint64_t token=0x100000001ull) {
++    demand.decoder=true;demand.fps=vload::kMaximumFps;
++    CHECK(tx.nativeInput(sid,kAccessUnit,sizeof kAccessUnit,token));
++    tx.accountInput(demand,sizeof kAccessUnit);
++    CHECK(tx.transaction()==0);
++    CHECK(tx.r.psc==1&&peer.opens==1&&peer.drains==0&&peer.decodeOrderProperties==1);
++  }
+   void pump() {CHECK(tx.pump()==0);}
+   void releaseAll() {SelfTest<Peer>::OutputFrame f;while(tx.popOutput(f))CHECK(tx.releaseOutput(f.index,f.token)==0);}
+   void drain() {CHECK(tx.beginDrain()==0);pump();CHECK(tx.drainStatus()==1);}
+@@ -362,10 +370,10 @@ static void persistentTests() {
+   CHECK(f.peer.comvCounts==std::vector<uint32_t>({4,4})&&f.peer.comvSizes==std::vector<uint32_t>({172544,172544}));
+   f.peer.autoEbd=false;
+   const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000002ull)==0);
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000003ull)==0);
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000002ull)==0);
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000003ull)==0);
+   const auto etbs=f.tx.r.etb;
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==1&&f.tx.r.etb==etbs&&f.tx.ledger.pending==3);
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000004ull)==1&&f.tx.r.etb==etbs&&f.tx.ledger.pending==3);
+   f.peer.output(0x100000003ull,4);f.peer.output(0x100000002ull,2);f.peer.output(0x100000001ull,1);f.pump();
+   CHECK(f.tx.r.decoded==3&&f.tx.outputCount==3&&f.tx.r.ebd==1);
+   SelfTest<Peer>::OutputFrame a,b,c;
+@@ -375,17 +383,18 @@ static void persistentTests() {
+   CHECK(f.tx.releaseOutput(b.index,b.token)==0&&f.tx.releaseOutput(c.index,c.token)==0);
+   // FBD never frees an input slot. Both DMA slots stay read-only to the host
+   // until their independent, timestamp-free EBDs are parsed.
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==1);
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000004ull)==1);
+   f.peer.ebd(1);f.pump();CHECK(f.tx.r.ebd==2&&f.tx.ledger.inputOwned[0]&&!f.tx.ledger.inputOwned[1]);
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000004ull)==0);f.peer.output(0x100000004ull,2);f.pump();
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000004ull)==0);f.peer.output(0x100000004ull,2);f.pump();
+   CHECK(f.tx.ledger.rawHeld[a.index]&&f.tx.ledger.pending==2);
+   f.peer.hw.hashActive(f.peer.dma.arena+held->off,after);CHECK(!std::strcmp(before,after));
+   f.releaseAll();CHECK(f.tx.releaseOutput(a.index,a.token)==0);
+   f.peer.ebd(0);f.peer.ebd(1);f.pump();CHECK(f.tx.r.ebd==4&&f.tx.r.decoded==4);
+   f.drain();CHECK(f.tx.r.drainAck&&f.tx.r.last&&f.peer.drains==1);
+   CHECK(f.tx.beginDrain()==0&&f.tx.drainStatus()==1&&f.peer.drains==1);
+-  CHECK(f.tx.streamSubmit(au,sizeof au,0x100000005ull)==0);
++  CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,0x100000005ull)==0);
+   CHECK(f.peer.drainInputResume==1&&f.peer.drainRawResume==1&&!f.tx.r.last&&!f.tx.r.drainAck);
++  CHECK(f.demand.counted==5);
+   f.peer.output(0x100000005ull,2);f.peer.ebd(0);f.pump();f.releaseAll();f.drain();
+   CHECK(f.peer.opens==1&&f.peer.dpbs==4&&f.peer.settingsResume==1&&f.tx.r.psc==1);
+   CHECK(f.tx.ledger.inputReuse>0&&f.tx.ledger.rawReuse>0&&f.tx.ledger.pending==0&&f.tx.ledger.loansEmpty());
+@@ -478,7 +487,7 @@ static void delayedGuestTests() {
+   SelfTest<Peer>::OutputFrame held;CHECK(f.tx.popOutput(held));
+   stream::Guest guest;CHECK(guest.begin(100,0x44627566,0));
+   const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+-  for(unsigned i=102;i<108;++i){CHECK(f.tx.streamSubmit(au,sizeof au,i)==0);if(i<105)f.peer.output(i,4);f.pump();}
++  for(unsigned i=102;i<108;++i){CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,i)==0);if(i<105)f.peer.output(i,4);f.pump();}
+   CHECK(f.tx.r.ebd==7&&f.tx.r.decoded==4&&f.tx.ledger.pending==7&&f.tx.ledger.rawHeld[held.index]);
+   // Guest has not replied, but HFI input ownership and output progress continue.
+   CHECK(guest.matches(100,0x44627566)&&!guest.expired(1999));
+@@ -507,7 +516,7 @@ static void corruptPictureTests() {
+   for(uint32_t info:{0x06000002u,0x06000004u}) {
+     Fixture f;f.start(91);f.peer.output(91,2);f.pump();f.releaseAll();
+     const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};SelfTest<Peer>::OutputFrame out;
+-    CHECK(f.tx.streamSubmit(au,sizeof au,92)==0&&f.tx.streamSubmit(au,sizeof au,93)==0);f.pump();
++    CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,92)==0&&f.tx.streamSubmit(f.demand,au,sizeof au,93)==0);f.pump();
+     f.peer.output(92,2,0,64,false,info);f.pump();
+     CHECK(f.tx.popOutput(out)&&out.token==92&&out.index!=~0u&&!out.bytes&&f.tx.releaseOutput(out.index,out.token)==0);
+     f.peer.output(93,2);f.pump();
+@@ -516,10 +525,66 @@ static void corruptPictureTests() {
+   }
+   Fixture f;f.start(94);f.peer.output(94,2,0,64,false,0x06000001);CHECK(f.tx.pump()!=0&&f.tx.r.error);f.tx.shutdown();
+ }
++// Synthetic 4K clock and admission budgets over the small HFI fixture. The other session fills the 8K60 limit exactly.
++static void demandTest(unsigned inputs,unsigned retries,unsigned peak,unsigned otherFps) {
++  Fixture f;
++  auto &d=f.demand;
++  d.mbpf=vload::mbpf(3840,2160);
++  f.start(1);f.pump();
++  CHECK(d.counted==1&&d.maxInput==sizeof kAccessUnit);
++  f.peer.output(1);f.pump();f.releaseAll();
++  std::vector<uint8_t> sample(peak);
++  for(unsigned t=2;t<inputs;++t){
++    f.peer.hw.clock=d.windowUs+(t-1)*vload::kOneSecondUs/inputs;
++    if(t==inputs-stream::Inputs)f.peer.autoEbd=false;
++    CHECK(f.tx.streamSubmit(d,t==2?sample.data():kAccessUnit,t==2?peak:sizeof kAccessUnit,t)==0);
++    f.pump();
++    if(f.peer.autoEbd){f.peer.output(t);f.pump();f.releaseAll();}
++  }
++  CHECK(d.counted==inputs-1&&f.tx.ledger.freeInput()<0);
++  const unsigned retunes=f.peer.retunes;
++  const uint32_t previousMax=d.maxInput;
++  sample.resize(previousMax+1);
++  CHECK(f.tx.streamSubmit(d,nullptr,sample.size(),inputs)==-22&&d.counted==inputs-1);
++  for(unsigned i=0;i<retries;++i){
++    if(i+1==retries)f.peer.hw.clock=d.windowUs+vload::kOneSecondUs;
++    CHECK(f.tx.streamSubmit(d,sample.data(),sample.size(),inputs)==1);
++    CHECK(d.counted==inputs-1&&!d.measured&&d.fps==vload::kMaximumFps);
++    CHECK(d.maxInput==previousMax&&f.peer.retunes==retunes);
++  }
++  f.peer.hw.clock=d.windowUs+vload::kOneSecondUs;
++  f.peer.ebd(1);f.pump();
++  CHECK(f.tx.streamSubmit(d,sample.data(),sample.size(),inputs)==0);
++  CHECK(d.measured&&d.fps==inputs&&!d.counted&&d.maxInput==sample.size());
++  CHECK(f.peer.retunes==retunes+1&&f.peer.etbsAtRetune==inputs-1&&f.peer.etbs==inputs);
++  vload::Budget budget;
++  vload::Demand other;
++  other.mbpf=vload::mbpf(7680,4320);other.fps=otherFps;
++  CHECK(budget.add(&d));
++  CHECK(budget.admit(other)==vload::Admit::Ok);
++  CHECK(vload::oppFor(budget.cycles())==0);
++  std::printf("Decoder input window: %u sent, %u blocked, %u fps, %u MHz before second session\n",
++              f.peer.etbs,retries,d.fps,kVideoOpps[vload::oppFor(budget.cycles())].coreMHz);
++  f.peer.ebd(0);f.peer.ebd(1);f.pump();
++  for(unsigned t=inputs-stream::Inputs;t<=inputs;++t){f.peer.output(t);f.pump();f.releaseAll();}
++  f.close();
++}
++static void creditDemandTests() {
++  Fixture f;f.start(1);f.pump();
++  for(unsigned t=2;t<=stream::Credits;++t){CHECK(f.tx.streamSubmit(f.demand,kAccessUnit,sizeof kAccessUnit,t)==0);f.pump();}
++  const unsigned next=stream::Credits+1;
++  CHECK(f.tx.ledger.inputsEmpty()&&f.tx.ledger.pending==stream::Credits);
++  CHECK(f.tx.streamSubmit(f.demand,kAccessUnit,sizeof kAccessUnit,next)==1&&f.demand.counted==stream::Credits);
++  f.peer.output(1);f.pump();f.releaseAll();
++  CHECK(f.tx.streamSubmit(f.demand,kAccessUnit,sizeof kAccessUnit,next)==0&&f.demand.counted==next);
++  f.pump();
++  for(unsigned t=2;t<=next;++t){f.peer.output(t);f.pump();f.releaseAll();}
++  f.close();
++}
+ static void capacityTests() {
+   Fixture f;f.start(1);f.pump();const uint8_t au[]={0,0,0,1,0x41,0x9a,0x22};
+-  for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(au,sizeof au,token)==0);f.pump();}
+-  CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(au,sizeof au,9)==1&&f.tx.r.etb==8);
++  for(unsigned token=2;token<=8;++token){CHECK(f.tx.streamSubmit(f.demand,au,sizeof au,token)==0);f.pump();}
++  CHECK(f.tx.ledger.pending==8&&f.tx.ledger.highWater==8&&f.tx.streamSubmit(f.demand,au,sizeof au,9)==1&&f.tx.r.etb==8);
+   // Credits count pictures, not EBDs. An idle but firmware-pending picture
+   // still has a deadline; a completely idle session does not.
+   CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);
+@@ -682,6 +747,10 @@ static void passiveHardwareTests() {
+ }
+ int main() { preparedInputTests();productionWorkTests();nativeCleanupFailureTests();
+   stockReplyWindowTests();
++  // At 60 inputs the bitstream size puts VSP just below 240 MHz. At 120 the picture rate drives VPP.
++  demandTest(60,0,950000,45);demandTest(60,2,950000,45);
++  demandTest(120,0,1024,30);demandTest(120,8,1024,30);
++  creditDemandTests();
+   firstTimeoutObservationTests();passiveHardwareTests();
+   ancillaryPictureTests();
+   finishDispositionTests();

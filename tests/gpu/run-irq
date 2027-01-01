@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+# Compile the transition from the actual service callback, up to the ordinary fault polls.
+src="$here/../../upstream/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp"
+python3 - "$src" > "$out/transition.inc" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = source.index('void dcvsPollFaults(void *)\n{\n')
+end = source.index('    if(g830.gmu.interruptsOff()', start)
+print(source[start:end] + '    ++faultPolls;\n}')
+PY
+c++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$out" "$here/irq-transition.cpp" -o "$out/transition"
+"$out/transition"
