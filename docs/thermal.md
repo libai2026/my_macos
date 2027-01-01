@@ -168,6 +168,22 @@ sh pad-thermal --bluetooth
 
 示例的 `observed_ms` 为 35932，关屏记录只有秒精度。最近一次 GPU 事件为 `slumber`，距末条记录 2159 ms。若随后出现 `wake`，间隔改从该次唤醒算起。没有事件时两项为 `null`。末行若为 `pmset Display is turned on`，则 `end` 为 `display_on`，否则为 `last_record`。只输出时长、次数与事件类别。末条日志可能早于故障，GPU 休眠也不等同于系统深睡。
 
+### 为什么息屏时只看到一条 GPU 唤醒
+
+[驱动筛选逻辑](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/v1.0.1/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Idle.h#L21-L28)分别为休眠和唤醒计数。每种事件只单独打印前 8 次及第 10、100、1000 次等。[周期报告](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/f54fbf6c57a8a744725562eb211d82712d6c9869/drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp#L1801-L1826)至少间隔 60 秒，只有发生过转换才会打印。v1.0.1 和 v1.2.0 的打印规则一致。
+
+例如在已发生 8 次唤醒后，下面的合成片段只有一次唤醒明细。
+
+```text
+21:42:33 pmset Display is turned off
+21:43:10 kernel (Sm8750Gpu) gpu wake after 200 ms asleep (#10)
+21:43:40 kernel (Sm8750Gpu) gpu idle last 60 s: slumbers 4, wakes 4, longest wake 2.415 ms
+```
+
+- `gpu_wakes` 和 `gpu_slumbers` 只统计明细。示例里分别是 1 和 0。`last_gpu_event` 也是最后一条明细，不能推断最终电源状态。
+- `gpu_idle_reports` 按打印顺序列出各周期。示例中 `at_ms=67000` 表示报告距关屏 67 秒，`window_s=60` 是驱动报告的整秒时长，`slumbers=4`、`wakes=4`，最长唤醒耗时 `longest_wake_us=2415`。没有唤醒的周期该值为 `null`。
+- 周期可能跨过关屏时刻，也可能已包含同一条明细。不要把两组次数相加，不能把周期内所有活动归为息屏活动。空列表只表示没读到汇总。汇总格式不完整、数值超出范围或两条汇总时间相同时退出 2。
+
 ## 待机前后对照
 
 仅在已经运行项目版 macOS、设备温度正常时使用。拔掉不需要的外设，执行一次命令。看到提示后正常锁屏，下次主动唤醒并解锁后，回到原终端按回车。脚本只读两次 `machdep.sm8750_sleep`，中间等键盘输入，不设置定时唤醒，不阻止系统休眠，也不保存日志。重启或关闭终端会结束这次对照。

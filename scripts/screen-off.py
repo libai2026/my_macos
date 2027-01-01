@@ -11,6 +11,8 @@ import sys
 STAMP = re.compile(r'((?:[0-9]{4}-[0-9]{2}-[0-9]{2} )?[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?)\s+(.+)')
 DISPLAY = re.compile(r'pmset\s+Display is turned (on|off)(?:\s.*)?')
 GPU = 'kernel (Sm8750Gpu) gpu '
+REPORT = re.compile(r'idle last ([0-9]{1,11}) s: slumbers ([0-9]{1,10}), wakes ([0-9]{1,10}), '
+                    r'longest wake ([0-9]{1,7})\.([0-9]{3}) ms')
 
 
 def elapsed_ms(start, end):
@@ -18,11 +20,28 @@ def elapsed_ms(start, end):
     return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
+def idle_report(detail, offset):
+    # reportSlumbers emits nonempty windows after >= 60 s, in whole seconds.
+    match = REPORT.fullmatch(detail)
+    if not match:
+        raise ValueError
+    seconds, slumbers, wakes, whole, fraction = map(int, match.groups())
+    longest = whole * 1000 + fraction
+    if (not 60 <= seconds <= (2**64 - 1) // 1_000_000_000 or
+            max(slumbers, wakes, longest) >= 2**32 or not (slumbers or wakes) or
+            (not wakes and longest)):
+        raise ValueError
+    return dict(at_ms=offset, window_s=seconds, slumbers=slumbers, wakes=wakes,
+                longest_wake_us=longest if wakes else None)
+
+
 def summarize(lines):
     start = last = transition = event = None
     closed = False
     dated = None
     wakes = slumbers = 0
+    reports = []
+    last_report = None
     for line in lines:
         if not line.strip():
             continue
@@ -56,6 +75,12 @@ def summarize(lines):
             elif re.match(r'wake after [0-9]+ ms asleep\b', detail):
                 event, transition = 'wake', now
                 wakes += 1
+            elif detail.startswith('idle last'):
+                # Windows include transitions also logged separately and can begin before display off.
+                if now == last_report:
+                    raise ValueError
+                reports.append(idle_report(detail, elapsed_ms(start, now)))
+                last_report = now
             elif detail.startswith(('idle ->', 'wake ')):
                 raise ValueError
         elif re.match(r'pmset\s+Display is turned', message):
@@ -63,7 +88,7 @@ def summarize(lines):
     if not start or last == start:
         raise ValueError
     return dict(end='display_on' if closed else 'last_record', observed_ms=elapsed_ms(start, last),
-                gpu_slumbers=slumbers, gpu_wakes=wakes, last_gpu_event=event,
+                gpu_slumbers=slumbers, gpu_wakes=wakes, gpu_idle_reports=reports, last_gpu_event=event,
                 last_gpu_event_to_end_ms=elapsed_ms(transition, last) if transition else None)
 
 

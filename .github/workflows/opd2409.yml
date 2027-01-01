@@ -34,6 +34,7 @@ jobs:
         run: |
           python3 tests/test_thermal.py -v
           python3 tests/test_cpu_residency.py -v
+          python3 tests/test_screen_off.py -v
       - name: Compare synthetic GPU counters with macOS awk
         run: python3 tests/test_gpu_sample.py -v
       - name: Cross-check panel intervals against the native frame trace analyzer
