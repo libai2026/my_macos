@@ -1,0 +1,217 @@
+From 64dbc16de23a9b8288b2f644fd93c9a7d1bc61d5 Mon Sep 17 00:00:00 2001
+From: cyq1017 <cyq1017@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:26:02 +0000
+Subject: [PATCH] bench: match fence predecessors across interleaved GPU rings
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Comparing only the immediately preceding global retirement drops overlap
+and tail samples when another ring interleaves. Record each submission's
+ring ID in the submit table and search for the predecessor by fence.
+
+Retire events carry no ring ID and a submit may be recorded late. Omit
+the split on competing submissions, overlapping retire ranges or tied
+retirement times. Keep the original submit-to-retire metric. Test both
+interleaved and ambiguous timelines.
+
+回移 #1240 的多环分析修正，保留总区间的原有选择规则。补测延迟记录、
+重复前驱、批量完成和同刻事件，证据冲突时不拆分区间。
+
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos/commit/939973a5833143c424f9747c66341e54a1c334b7
+Co-Authored-By: GPT-6.3 Astra <noreply@openai.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
+Co-Authored-By: Gemini Helium <noreply@google.com>
+Co-Authored-By: OpenAI Codex GPT-6 <noreply@openai.com>
+---
+ userland/bench/FrameTraceAnalyze.h     | 69 +++++++++++++++++---------
+ userland/bench/tests/test_bench_host.c | 67 +++++++++++++++++++++++++
+ 2 files changed, 112 insertions(+), 24 deletions(-)
+
+diff --git a/userland/bench/FrameTraceAnalyze.h b/userland/bench/FrameTraceAnalyze.h
+index 2430ad35..0125e3cf 100644
+--- a/userland/bench/FrameTraceAnalyze.h
++++ b/userland/bench/FrameTraceAnalyze.h
+@@ -183,6 +183,34 @@ typedef struct ErhaiContentRec {
+     int has_submit, has_program, has_fence_done, has_flip_req, has_flip_done, has_latch_us;
+ } ErhaiContentRec;
+ 
++typedef struct { uint32_t fence, ring; uint64_t t; } ErhaiGpuSub;
++typedef struct { uint32_t done, prev; uint64_t t; } ErhaiGpuRet;
++
++static inline int erhaiFenceInRange(uint32_t fence, uint32_t prev, uint32_t done) {
++    return (int32_t)(fence - prev) > 0 && (int32_t)(done - fence) >= 0;
++}
++
++// Only an isolated retirement with one unambiguous predecessor can be split. The ring skips zero.
++static inline const ErhaiGpuRet *erhaiTracePredecessor(const ErhaiGpuSub *sub, const ErhaiGpuRet *ret,
++                                                 const ErhaiGpuSub *subs, size_t n_sub, const ErhaiGpuRet *rets, size_t n_ret) {
++    if (!ret->prev || ret->done != (ret->prev == UINT32_MAX ? 1 : ret->prev + 1)) return NULL;
++    const ErhaiGpuRet *prior = NULL;
++    for (size_t i = 0; i < n_ret; ++i) {
++        const ErhaiGpuRet *other = &rets[i];
++        if (other == ret) continue;
++        // Retirements carry no ring ID. Another range may cover either number even inside a batch.
++        if (other->prev == ret->prev || erhaiFenceInRange(ret->done, other->prev, other->done)) return NULL;
++        if (!erhaiFenceInRange(ret->prev, other->prev, other->done)) continue;
++        if (prior || other->done != ret->prev || other->t >= ret->t) return NULL;
++        prior = other;
++    }
++    if (!prior) return NULL;
++    // A830Rings::submit can record the number after its retirement.
++    for (size_t i = 0; i < n_sub; ++i)
++        if (subs[i].ring != sub->ring && (subs[i].fence == ret->prev || subs[i].fence == ret->done)) return NULL;
++    return prior;
++}
++
+ // Analyze decoded GPU and display trace entries into a per-frame latency summary.
+ // refresh_hz defaults to 120.0 if <= 0; long frames are intervals strictly > 2 refresh periods.
+ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_gpu, int gpu_wrapped,
+@@ -219,10 +247,8 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
+     if (out->gpu_freq_samples) out->gpu_avg_busy_permille /= (double)out->gpu_freq_samples;
+ 
+     // Build compact tables of GPU submits and retires for fence matching.
+-    typedef struct { uint32_t fence; uint64_t t; } GpuSub;
+-    typedef struct { uint32_t done, prev; uint64_t t; } GpuRet;
+-    GpuSub *subs = n_sub ? (GpuSub *)malloc(n_sub * sizeof(GpuSub)) : NULL;
+-    GpuRet *rets = n_ret ? (GpuRet *)malloc(n_ret * sizeof(GpuRet)) : NULL;
++    ErhaiGpuSub *subs = n_sub ? (ErhaiGpuSub *)malloc(n_sub * sizeof(ErhaiGpuSub)) : NULL;
++    ErhaiGpuRet *rets = n_ret ? (ErhaiGpuRet *)malloc(n_ret * sizeof(ErhaiGpuRet)) : NULL;
+     if ((n_sub && !subs) || (n_ret && !rets)) {
+         free(subs); free(rets);
+         erhaiVecFree(&v_gfreq);
+@@ -230,8 +256,9 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
+     }
+     size_t si = 0, ri = 0;
+     for (size_t i = 0; i < n_gpu; ++i) {
+-        if (gpu[i].kind == kErhaiTraceGpuSubmit) { subs[si].fence = gpu[i].a; subs[si].t = gpu[i].t; ++si; }
+-        else if (gpu[i].kind == kErhaiTraceGpuRetire) {
++        if (gpu[i].kind == kErhaiTraceGpuSubmit) {
++            subs[si].fence = gpu[i].a; subs[si].ring = gpu[i].c; subs[si].t = gpu[i].t; ++si;
++        } else if (gpu[i].kind == kErhaiTraceGpuRetire) {
+             rets[ri].done = gpu[i].a; rets[ri].prev = gpu[i].b; rets[ri].t = gpu[i].t; ++ri;
+         }
+     }
+@@ -328,32 +355,26 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
+                         erhaiVecPush(&v_s2s, erhaiTicksToMs(e->t - c->submit_t, numer, denom));
+                     if (c->fence != 0 && n_sub && n_ret) {
+                         // Match GPU submit for c->fence (latest submit <= shown time) and earliest retire covering it.
+-                        uint64_t gsub_t = 0;
+-                        int found_sub = 0;
++                        const ErhaiGpuSub *gsub = NULL;
+                         for (size_t s = n_sub; s > 0; --s) {
+                             if (subs[s - 1].fence == c->fence && subs[s - 1].t <= e->t) {
+-                                gsub_t = subs[s - 1].t;
+-                                found_sub = 1;
++                                gsub = &subs[s - 1];
+                                 break;
+                             }
+                         }
+-                        if (found_sub) {
++                        if (gsub) {
++                            uint64_t gsub_t = gsub->t;
+                             for (size_t r = 0; r < n_ret; ++r) {
+-                                const GpuRet *ret = &rets[r];
+-                                // A830Fence::queuePass reports (prev, done], excluding recovery skips.
+-                                if (ret->t < gsub_t || (int32_t)(c->fence - ret->prev) <= 0 ||
+-                                    (int32_t)(ret->done - c->fence) < 0)
++                                const ErhaiGpuRet *ret = &rets[r];
++                                // A830Rings::look reports (prev, done] per ring, so other rings can retire in between.
++                                if (ret->t < gsub_t || !erhaiFenceInRange(c->fence, ret->prev, ret->done))
+                                     continue;
+                                 erhaiVecPush(&v_gpu, erhaiTicksToMs(ret->t - gsub_t, numer, denom));
+-                                // Only an isolated retirement with an observed predecessor has a split point.
+-                                // The ring's numbers skip zero at rollover.
+-                                uint32_t next = ret->prev == UINT32_MAX ? 1 : ret->prev + 1;
+-                                if (r && rets[r - 1].done == ret->prev && ret->done == next) {
+-                                    uint64_t prior = rets[r - 1].t;
+-                                    uint64_t split = prior > gsub_t ? prior : gsub_t;
+-                                    erhaiVecPush(&v_prior, erhaiTicksToMs(split - gsub_t, numer, denom));
+-                                    erhaiVecPush(&v_tail, erhaiTicksToMs(ret->t - split, numer, denom));
+-                                }
++                                const ErhaiGpuRet *prior = erhaiTracePredecessor(gsub, ret, subs, n_sub, rets, n_ret);
++                                if (!prior) break;
++                                uint64_t split = prior->t > gsub_t ? prior->t : gsub_t;
++                                erhaiVecPush(&v_prior, erhaiTicksToMs(split - gsub_t, numer, denom));
++                                erhaiVecPush(&v_tail, erhaiTicksToMs(ret->t - split, numer, denom));
+                                 break;
+                             }
+                         }
+diff --git a/userland/bench/tests/test_bench_host.c b/userland/bench/tests/test_bench_host.c
+index b608eb26..0b379b30 100644
+--- a/userland/bench/tests/test_bench_host.c
++++ b/userland/bench/tests/test_bench_host.c
+@@ -272,6 +272,73 @@ static void test_display_fence_intervals(void) {
+     gpu[3].b = UINT32_MAX;
+     assert(erhaiTraceAnalyzeEntries(gpu, 4, 0, retry, 4, 0, kNumer, kDenom, 120, &s) == 0);
+     assert(s.shown_frames == 1 && !s.gpu_render_ms.n);
++
++    /* A830Rings::attach starts application ring 1 at 1 << 30. Its retirement falls between WindowServer's. */
++    const uint32_t app = (1u << 30) + 100;
++    ErhaiTraceEntry interleaved[] = {
++        {ms_to_ticks(2), kErhaiTraceGpuSubmit, 101, 42, 0},
++        {ms_to_ticks(6), kErhaiTraceGpuRetire, 100, 99, 0},
++        {ms_to_ticks(7), kErhaiTraceGpuRetire, app, app - 1, 0},
++        {ms_to_ticks(9), kErhaiTraceGpuRetire, 101, 100, 0},
++    };
++    disp[0].b = 0;
++    disp[1].b = 101;
++    assert(erhaiTraceAnalyzeEntries(interleaved, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 7, 0.001));
++    assert(s.gpu_prior_overlap_ms.n == 1 && approx(s.gpu_prior_overlap_ms.mean, 4, 0.001));
++    assert(s.gpu_final_tail_ms.n == 1 && approx(s.gpu_final_tail_ms.mean, 3, 0.001));
++
++    /* After rollover, ring 3's fence 100 cannot establish a split for ring 0's (100, 101]. */
++    ErhaiTraceEntry rollover[] = {
++        {ms_to_ticks(1), kErhaiTraceGpuSubmit, 100, 43, 3},
++        interleaved[0], interleaved[1], interleaved[2], interleaved[3],
++    };
++    assert(erhaiTraceAnalyzeEntries(rollover, 5, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 7, 0.001));
++    assert(!s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++
++    /* A submit can be traced after the hardware already retired its fence. */
++    ErhaiTraceEntry conflict[] = {
++        interleaved[0], interleaved[1], interleaved[2], interleaved[3],
++        {ms_to_ticks(12), kErhaiTraceGpuSubmit, 100, 43, 3},
++    };
++    for (unsigned i = 0; i < 2; ++i) {
++        conflict[4].a = 100 + i;
++        assert(erhaiTraceAnalyzeEntries(conflict, 5, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++        assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 7, 0.001));
++        assert(!s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++    }
++
++    /* The earlier (99,100] was already used by another ring before the observed submit. */
++    ErhaiTraceEntry consumed[] = {
++        {ms_to_ticks(1), kErhaiTraceGpuRetire, 100, 99, 0},
++        {ms_to_ticks(2), kErhaiTraceGpuRetire, 101, 100, 0},
++        {ms_to_ticks(3), kErhaiTraceGpuSubmit, 101, 42, 0},
++        interleaved[3],
++    };
++    assert(erhaiTraceAnalyzeEntries(consumed, 4, 1, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && approx(s.gpu_render_ms.mean, 6, 0.001));
++    assert(!s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++
++    /* A second range can also cover the target or its predecessor inside a batch. */
++    ErhaiTraceEntry batch[] = {
++        interleaved[0], {ms_to_ticks(3), kErhaiTraceGpuSubmit, 102, 42, 0},
++        interleaved[1], interleaved[2], interleaved[3],
++        {ms_to_ticks(10), kErhaiTraceGpuRetire, 102, 99, 0},
++    };
++    assert(erhaiTraceAnalyzeEntries(batch, 6, 1, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++    batch[5].b = 100;
++    assert(erhaiTraceAnalyzeEntries(batch, 6, 1, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++
++    interleaved[2] = interleaved[1];
++    assert(erhaiTraceAnalyzeEntries(interleaved, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
++    ErhaiTraceEntry tied[] = {interleaved[0], interleaved[1], interleaved[3]};
++    tied[1].t = tied[2].t;
++    assert(erhaiTraceAnalyzeEntries(tied, 3, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
++    assert(s.gpu_render_ms.n == 1 && !s.gpu_prior_overlap_ms.n && !s.gpu_final_tail_ms.n);
+ }
+ 
+ /* The pointer moves at every refresh, over frames at every second one. */
