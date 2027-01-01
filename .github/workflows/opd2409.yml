@@ -288,6 +288,12 @@ jobs:
           python3 tests/boot/test_boot_compose.py -v
           python3 tests/installer/test_erhai_net.py -v
           python3 tests/installer/test_network.py -v ReleaseAssets SelfImage
+      - name: Install the Stage 0 host test tools for the installer migration
+        run: |
+          sudo apt-get install -y --no-install-recommends clang llvm
+          clang --version
+          llvm-objdump --version
+          llvm-objcopy --version
       - name: Test v1.2.0 installer guards and replay v1.1.0 backup and slot migration
         run: tests/installer/run-migration
       - name: Exercise updates, insufficient space and recovery with fake partitions

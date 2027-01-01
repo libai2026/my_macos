@@ -54,6 +54,8 @@
 
 计数含重复回归。检查和写入之间仍可能发生变化，失败不会撤销早先的磁盘操作。GitHub Actions 分阶段执行定向回放，并在启动组装变更后和最终候选上运行上游按文件选取的主机测试。旧版 v1.1.0 队列独立执行。
 
+0028 改动了启动组装工具，上游检查因此也会编译 Stage 0，检查重定位、节区和指令，并提取二进制。Ubuntu 运行器需安装 `clang` 和 `llvm`，确保 `llvm-objdump`、`llvm-objcopy` 这两个无版本后缀的命令可用。
+
 ## AI 协助 / AI assistance
 
 OpenAI Codex GPT-6 协助迁移、测试、说明与独立审查。原候选署名为 OpenAI Codex (GPT-6)。
