@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compare the write boundary in two pinned installers using only their fake serial channels."""
+"""Compare the GPT write boundary on fake serial channels, including the patched release candidate."""
 import contextlib
 from dataclasses import replace
 import io
@@ -10,7 +10,8 @@ import unittest
 
 tree = Path(sys.argv.pop(1)).resolve()
 version = (tree / 'VERSION').read_text().strip()
-if version not in ('1.0.1', '1.2.0'):
+role = sys.argv.pop(1)
+if version != {'release': '1.2.0', 'candidate': '1.2.0', 'downstream': '1.0.1'}.get(role):
     raise ValueError('unexpected installer version')
 sys.path.insert(0, str(tree / 'tests/installer'))
 import test_install as sim  # noqa: E402
@@ -19,6 +20,7 @@ import layout  # noqa: E402
 CLEAN = 'No problems found. 1230 free sectors available.'
 MIXED = 'Main header: ERROR\n' + CLEAN
 BAD = 'Problem: The secondary header\'s alternate LBA pointer is incorrect.\nIdentified 1 problems!'
+GUARDED = role != 'release'
 VERIFY = 'sgdisk --verify ' + layout.CFG['disk']
 
 
@@ -51,7 +53,7 @@ class WriteBoundary(unittest.TestCase):
         self.assertEqual(self.serial.table, self.new if written else self.old)
         operations = [c.split()[1].split('=')[0] for c in self.serial.commands
                       if c.startswith(('sgdisk ', 'blockdev '))]
-        expected = ['--verify'] if version == '1.0.1' else []
+        expected = ['--verify'] if GUARDED else []
         if written:
             expected.extend(['--setrw', '--set-alignment', '--verify'])
         self.assertEqual(operations, expected)
@@ -60,13 +62,13 @@ class WriteBoundary(unittest.TestCase):
         self.replay(CLEAN, CLEAN, stops=False, written=True)
 
     def test_bad_alternate_lba_on_both_reads(self):
-        self.replay(BAD, BAD, stops=True, written=version == '1.2.0')
+        self.replay(BAD, BAD, stops=True, written=not GUARDED)
 
     def test_mixed_diagnostic_before_write(self):
-        self.replay(MIXED, CLEAN, stops=version == '1.0.1', written=version == '1.2.0')
+        self.replay(MIXED, CLEAN, stops=GUARDED, written=not GUARDED)
 
     def test_mixed_diagnostic_after_write(self):
-        self.replay(CLEAN, MIXED, stops=version == '1.0.1', written=True)
+        self.replay(CLEAN, MIXED, stops=GUARDED, written=True)
 
 
 if __name__ == '__main__':

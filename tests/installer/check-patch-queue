@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Check textual compatibility only. Never stage the trial queue in the build checkout.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+release=${1:?expected the pinned upstream commit}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+git -C upstream archive "$release" | tar -x -C "$work"
+git -C "$work" init -q
+direct=0 reverse=0 review=0
+for patch in "$PWD"/patches/*.patch; do
+    if git -C "$work" apply --check --whitespace=error "$patch" 2>"$work/.git/problem"; then
+        git -C "$work" apply --whitespace=error "$patch"
+        echo "applies ${patch##*/}"
+        ((direct+=1))
+    elif git -C "$work" apply --reverse --check "$patch" 2>/dev/null; then
+        echo "reverse ${patch##*/}"
+        ((reverse+=1))
+    else
+        echo "review ${patch##*/} $(head -1 "$work/.git/problem")"
+        ((review+=1))
+    fi
+done
+echo "Patch compatibility $release applies=$direct reverse=$reverse review=$review"
